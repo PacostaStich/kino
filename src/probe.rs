@@ -1,6 +1,8 @@
 #[cfg(test)]
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 #[cfg(test)]
 use std::process::Command;
 
@@ -80,6 +82,7 @@ fn resolve_program(program: &str) -> PathBuf {
     PathBuf::from(program)
 }
 
+#[cfg(test)]
 pub fn probe_media(path: &Path) -> Result<MediaInfo, String> {
     crate::ffmpeg_ffi::probe_file(path)
 }

@@ -1,10 +1,28 @@
 use crate::audio::{AudioEngine, EqBands, MAX_SPEED, MIN_SPEED};
 use crate::ffmpeg_ffi::DemuxerContext;
-use crate::probe::{probe_media, MediaInfo};
+use crate::probe::MediaInfo;
 use crate::video::{VideoDecoder, VideoFrame};
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
 use std::time::Instant;
+
+#[cfg(target_os = "windows")]
+fn trim_process_memory() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetProcessHeap() -> isize;
+        fn HeapCompact(h_heap: isize, dw_flags: u32) -> usize;
+    }
+    unsafe {
+        let heap = GetProcessHeap();
+        if heap != 0 {
+            let _ = HeapCompact(heap, 0);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn trim_process_memory() {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlayerState {
@@ -179,10 +197,10 @@ impl Player {
 
     pub fn open(&mut self, path: PathBuf, autoplay: bool) {
         self.stop_pipelines();
-        match probe_media(&path) {
-            Ok(info) => {
+        match DemuxerContext::open_and_probe(&path, 0.0) {
+            Ok((demux, info)) => {
                 self.media = Some(info);
-                if let Err(err) = self.start_from(0.0, autoplay) {
+                if let Err(err) = self.start_from_with_demux(0.0, autoplay, Some(demux)) {
                     self.state = PlayerState::Error(err);
                 }
             }
@@ -214,6 +232,7 @@ impl Player {
         self.media = None;
         self.wall_clock = WallClock::new(0.0, false, self.speed);
         self.state = PlayerState::Idle;
+        trim_process_memory();
     }
 
     pub fn seek(&mut self, target_secs: f64) {
@@ -343,6 +362,15 @@ impl Player {
     }
 
     fn start_from(&mut self, start_secs: f64, play: bool) -> Result<(), String> {
+        self.start_from_with_demux(start_secs, play, None)
+    }
+
+    fn start_from_with_demux(
+        &mut self,
+        start_secs: f64,
+        play: bool,
+        existing_demux: Option<DemuxerContext>,
+    ) -> Result<(), String> {
         self.stop_pipelines();
 
         let info = self
@@ -355,12 +383,15 @@ impl Player {
         self.video_finished = info.video.is_none();
         self.need_preview_frame = info.video.is_some();
 
-        let demux = DemuxerContext::open(
-            &info.path,
-            start_secs,
-            info.video.is_some(),
-            info.audio.is_some(),
-        )?;
+        let demux = match existing_demux {
+            Some(d) => d,
+            None => DemuxerContext::open(
+                &info.path,
+                start_secs,
+                info.video.is_some(),
+                info.audio.is_some(),
+            )?,
+        };
 
         if info.audio.is_some() {
             if self.audio.is_none() {
@@ -461,7 +492,7 @@ pub fn format_time(secs: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::hidden_command;
+    use crate::probe::{hidden_command, probe_media};
     use std::process::Stdio;
     use std::time::Duration;
 
@@ -608,7 +639,11 @@ mod tests {
         let uhd_frame = uhd_frame.expect("nessun frame 2560x1440 ricevuto da ffmpeg");
         assert_eq!((uhd_frame.width, uhd_frame.height), (2560, 1440));
 
-        // 4. Verifica che un FLAC in pausa non richieda preview video e chiuda senza deadlock su Condvar
+        // 4. Verifica open_and_probe (singola apertura) + FLAC in pausa senza deadlock su Condvar
+        let (_demux_mkv, probed_mkv) =
+            DemuxerContext::open_and_probe(&mkv, 0.0).expect("open_and_probe mkv fallito");
+        assert!(probed_mkv.video.is_some() && probed_mkv.audio.is_some());
+
         let mut p = Player::new();
         p.open(flac.clone(), false);
         assert!(!p.needs_preview_frame());

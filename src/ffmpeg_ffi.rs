@@ -37,6 +37,7 @@ struct KinoProbeResult {
 }
 
 extern "C" {
+    #[cfg(test)]
     fn kino_probe_file(
         path: *const c_char,
         out: *mut KinoProbeResult,
@@ -52,6 +53,13 @@ extern "C" {
         err_buf: *mut c_char,
         err_len: c_int,
     ) -> *mut c_void;
+
+    fn kino_demuxer_probe(
+        d: *mut c_void,
+        out: *mut KinoProbeResult,
+        err_buf: *mut c_char,
+        err_len: c_int,
+    ) -> c_int;
 
     fn kino_demuxer_release(d: *mut c_void);
 
@@ -148,31 +156,7 @@ fn cbuf_to_opt_string(buf: &[c_char]) -> Option<String> {
     }
 }
 
-pub fn probe_file(path: &Path) -> Result<MediaInfo, String> {
-    if !path.exists() {
-        return Err(format!("File not found: {}", path.display()));
-    }
-    let c_path = path_to_cstring(path)?;
-    let mut raw: KinoProbeResult = unsafe { std::mem::zeroed() };
-    let mut err_buf = [0 as c_char; 256];
-
-    let rc = unsafe {
-        kino_probe_file(
-            c_path.as_ptr(),
-            &mut raw,
-            err_buf.as_mut_ptr(),
-            err_buf.len() as c_int,
-        )
-    };
-    if rc < 0 {
-        let msg = cbuf_to_string(&err_buf);
-        return Err(if msg.is_empty() {
-            "Failed to probe media file.".to_string()
-        } else {
-            msg
-        });
-    }
-
+fn probe_result_to_media_info(path: &Path, raw: &KinoProbeResult) -> MediaInfo {
     let video = if raw.has_video != 0 {
         Some(VideoInfo {
             width: raw.video_width.max(2) as u32,
@@ -213,14 +197,43 @@ pub fn probe_file(path: &Path) -> Result<MediaInfo, String> {
             None
         };
 
-    Ok(MediaInfo {
+    MediaInfo {
         path: path.to_path_buf(),
         duration_secs,
         format_name: cbuf_to_string(&raw.format_name),
         video,
         audio,
         subtitles,
-    })
+    }
+}
+
+#[cfg(test)]
+pub fn probe_file(path: &Path) -> Result<MediaInfo, String> {
+    if !path.exists() {
+        return Err(format!("File not found: {}", path.display()));
+    }
+    let c_path = path_to_cstring(path)?;
+    let mut raw: KinoProbeResult = unsafe { std::mem::zeroed() };
+    let mut err_buf = [0 as c_char; 256];
+
+    let rc = unsafe {
+        kino_probe_file(
+            c_path.as_ptr(),
+            &mut raw,
+            err_buf.as_mut_ptr(),
+            err_buf.len() as c_int,
+        )
+    };
+    if rc < 0 {
+        let msg = cbuf_to_string(&err_buf);
+        return Err(if msg.is_empty() {
+            "Failed to probe media file.".to_string()
+        } else {
+            msg
+        });
+    }
+
+    Ok(probe_result_to_media_info(path, &raw))
 }
 
 /// Demuxer condiviso (un solo `AVFormatContext` per video + audio).
@@ -259,6 +272,33 @@ impl DemuxerContext {
             });
         }
         Ok(Self { ptr })
+    }
+
+    /// Apre il demuxer ed estrae i metadati in un solo passaggio (evita la doppia apertura di FFmpeg).
+    pub fn open_and_probe(path: &Path, start_secs: f64) -> Result<(Self, MediaInfo), String> {
+        if !path.exists() {
+            return Err(format!("File not found: {}", path.display()));
+        }
+        let demux = Self::open(path, start_secs, true, true)?;
+        let mut raw: KinoProbeResult = unsafe { std::mem::zeroed() };
+        let mut err_buf = [0 as c_char; 256];
+        let rc = unsafe {
+            kino_demuxer_probe(
+                demux.ptr,
+                &mut raw,
+                err_buf.as_mut_ptr(),
+                err_buf.len() as c_int,
+            )
+        };
+        if rc < 0 {
+            let msg = cbuf_to_string(&err_buf);
+            return Err(if msg.is_empty() {
+                "Failed to probe media file.".to_string()
+            } else {
+                msg
+            });
+        }
+        Ok((demux, probe_result_to_media_info(path, &raw)))
     }
 }
 

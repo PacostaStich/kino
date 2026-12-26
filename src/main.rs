@@ -159,7 +159,7 @@ fn main() -> eframe::Result<()> {
         .with_inner_size([1100.0, 700.0])
         .with_min_inner_size([640.0, 420.0])
         .with_decorations(false)
-        .with_transparent(true)
+        .with_transparent(!cfg!(target_os = "windows"))
         .with_resizable(true)
         .with_drag_and_drop(true)
         .with_icon(Arc::new(egui::IconData::default()));

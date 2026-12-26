@@ -30,6 +30,8 @@
 #define KINO_MAX_SUBS 32
 #define KINO_GPU_SLOTS 2
 #define KINO_NEED_CPU_BUF (-2)
+#define KINO_PKT_QUEUE_MAX_LEN 512
+#define KINO_PKT_QUEUE_MAX_BYTES (16 * 1024 * 1024)
 
 #ifdef _WIN32
 typedef SRWLOCK KinoMutex;
@@ -123,26 +125,8 @@ static double pick_fps(AVRational r) {
     return 0.0;
 }
 
-int kino_probe_file(const char *path, KinoProbeResult *out, char *err_buf, int err_len) {
-    init_av_once();
-    if (!path || !out) return -1;
+static int fill_probe_result(AVFormatContext *fmt, KinoProbeResult *out, char *err_buf, int err_len) {
     memset(out, 0, sizeof(*out));
-
-    AVFormatContext *fmt = NULL;
-    int ret = avformat_open_input(&fmt, path, NULL, NULL);
-    if (ret < 0) {
-        write_av_err(err_buf, err_len, "Failed to open media", ret);
-        return ret;
-    }
-
-    fmt->probesize = 2 * 1024 * 1024;
-    fmt->max_analyze_duration = 2 * AV_TIME_BASE;
-    ret = avformat_find_stream_info(fmt, NULL);
-    if (ret < 0) {
-        write_av_err(err_buf, err_len, "Failed to read stream info", ret);
-        avformat_close_input(&fmt);
-        return ret;
-    }
 
     if (fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0) {
         out->has_duration = 1;
@@ -193,12 +177,37 @@ int kino_probe_file(const char *path, KinoProbeResult *out, char *err_buf, int e
         }
     }
 
-    avformat_close_input(&fmt);
     if (!out->has_video && !out->has_audio) {
         copy_str(err_buf, (size_t)err_len, "No playable audio or video track found in this file.");
         return -1;
     }
     return 0;
+}
+
+int kino_probe_file(const char *path, KinoProbeResult *out, char *err_buf, int err_len) {
+    init_av_once();
+    if (!path || !out) return -1;
+    memset(out, 0, sizeof(*out));
+
+    AVFormatContext *fmt = NULL;
+    int ret = avformat_open_input(&fmt, path, NULL, NULL);
+    if (ret < 0) {
+        write_av_err(err_buf, err_len, "Failed to open media", ret);
+        return ret;
+    }
+
+    fmt->probesize = 2 * 1024 * 1024;
+    fmt->max_analyze_duration = 2 * AV_TIME_BASE;
+    ret = avformat_find_stream_info(fmt, NULL);
+    if (ret < 0) {
+        write_av_err(err_buf, err_len, "Failed to read stream info", ret);
+        avformat_close_input(&fmt);
+        return ret;
+    }
+
+    ret = fill_probe_result(fmt, out, err_buf, err_len);
+    avformat_close_input(&fmt);
+    return ret;
 }
 
 /* ==================== SHARED DEMUXER (single AVFormatContext) ==================== */
@@ -209,6 +218,7 @@ typedef struct {
     int head;
     int tail;
     int len;
+    size_t bytes;
 } PktQueue;
 
 static void pkt_queue_clear(PktQueue *q) {
@@ -221,6 +231,12 @@ static void pkt_queue_clear(PktQueue *q) {
     }
     q->head = 0;
     q->tail = 0;
+    q->bytes = 0;
+    if (q->cap > 32) {
+        free(q->items);
+        q->items = NULL;
+        q->cap = 0;
+    }
 }
 
 static void pkt_queue_free(PktQueue *q) {
@@ -231,8 +247,14 @@ static void pkt_queue_free(PktQueue *q) {
 }
 
 static int pkt_queue_push(PktQueue *q, AVPacket *src_move) {
+    size_t pkt_bytes = src_move->size > 0 ? (size_t)src_move->size : 0;
+    if (q->len >= KINO_PKT_QUEUE_MAX_LEN ||
+        (q->len > 0 && q->bytes + pkt_bytes > KINO_PKT_QUEUE_MAX_BYTES)) {
+        return -1;
+    }
     if (q->len == q->cap) {
         int new_cap = q->cap > 0 ? q->cap * 2 : 16;
+        if (new_cap > KINO_PKT_QUEUE_MAX_LEN) new_cap = KINO_PKT_QUEUE_MAX_LEN;
         AVPacket **next = (AVPacket **)calloc((size_t)new_cap, sizeof(AVPacket *));
         if (!next) return -1;
         for (int i = 0; i < q->len; i++) {
@@ -250,6 +272,7 @@ static int pkt_queue_push(PktQueue *q, AVPacket *src_move) {
     q->items[q->tail] = slot;
     q->tail = (q->tail + 1) % q->cap;
     q->len++;
+    q->bytes += pkt_bytes;
     return 0;
 }
 
@@ -259,6 +282,8 @@ static int pkt_queue_pop(PktQueue *q, AVPacket *dst) {
     q->items[q->head] = NULL;
     q->head = (q->head + 1) % q->cap;
     q->len--;
+    size_t pkt_bytes = (p && p->size > 0) ? (size_t)p->size : 0;
+    q->bytes = q->bytes >= pkt_bytes ? (q->bytes - pkt_bytes) : 0;
     av_packet_move_ref(dst, p);
     av_packet_free(&p);
     return 1;
@@ -358,6 +383,11 @@ KinoDemuxer *kino_demuxer_open(
     }
 
     return d;
+}
+
+int kino_demuxer_probe(KinoDemuxer *d, KinoProbeResult *out, char *err_buf, int err_len) {
+    if (!d || !d->fmt || !out) return -1;
+    return fill_probe_result(d->fmt, out, err_buf, err_len);
 }
 
 static void kino_demuxer_retain(KinoDemuxer *d) {
@@ -729,7 +759,15 @@ static int open_video_codec(KinoVideoCtx *v, const AVCodec *dec, AVCodecParamete
         return ret;
     }
 
-    c->thread_count = try_hw ? 1 : 2;
+    if (try_hw) {
+        c->thread_count = 1;
+    } else {
+        int64_t pixels = (int64_t)v->out_w * (int64_t)v->out_h;
+        c->thread_count = (pixels > 1920LL * 1080LL) ? 2 : 1;
+        if (c->thread_count == 1) {
+            c->thread_type = FF_THREAD_SLICE;
+        }
+    }
     v->hw_active = 0;
 
 #ifdef _WIN32

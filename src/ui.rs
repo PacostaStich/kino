@@ -768,6 +768,8 @@ impl MediaPlayerApp {
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let corner_radius = if self.fullscreen || is_maximized {
             CornerRadius::ZERO
+        } else if cfg!(target_os = "windows") {
+            CornerRadius::same(8)
         } else {
             CornerRadius::same(14)
         };
@@ -2346,7 +2348,11 @@ impl MediaPlayerApp {
 
 impl eframe::App for MediaPlayerApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        egui::Rgba::TRANSPARENT.to_array()
+        if cfg!(target_os = "windows") {
+            BG_CINEMA.to_normalized_gamma_f32()
+        } else {
+            egui::Rgba::TRANSPARENT.to_array()
+        }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
