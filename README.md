@@ -98,7 +98,6 @@ Kino saves your preferences automatically as a JSON file at:
 
 ## Known Limitations (v0.1.0)
 
-- Requires a separate FFmpeg installation (`ffmpeg` and `ffprobe`) available in `PATH`.
 - Subtitle tracks and playlist queues are not included yet.
 - Videos wider than `1920px` are automatically scaled down to `1920px` during playback for smooth decoding.
 
