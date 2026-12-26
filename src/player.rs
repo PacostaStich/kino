@@ -110,6 +110,10 @@ impl Player {
         self.state == PlayerState::Playing
     }
 
+    pub fn needs_preview_frame(&self) -> bool {
+        self.need_preview_frame
+    }
+
     pub fn volume(&self) -> f32 {
         self.volume
     }
@@ -545,6 +549,15 @@ mod tests {
             "passo PTS errato a 4x: {:?}",
             fast_pts
         );
+
+        // 3. Verifica che un FLAC in pausa non richieda preview video e chiuda senza deadlock su Condvar
+        let mut p = Player::new();
+        p.open(flac.clone(), false);
+        assert!(!p.needs_preview_frame());
+        assert_eq!(*p.state(), PlayerState::Paused);
+        std::thread::sleep(Duration::from_millis(80));
+        p.close();
+        assert_eq!(*p.state(), PlayerState::Idle);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

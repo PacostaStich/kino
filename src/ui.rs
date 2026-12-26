@@ -689,9 +689,10 @@ impl MediaPlayerApp {
     fn is_animating(&self) -> bool {
         let hud_anim = self.hud_alpha > 0.0 && self.hud_alpha < 1.0;
         let morph_anim = self.play_morph > 0.01 && self.play_morph < 0.99;
+        let audio_anim = self.audio_energy > 0.0 || self.audio_bass > 0.0;
         let feedback_anim = self.feedback.is_some();
         let home_anim = self.home_enter_at.is_some();
-        hud_anim || morph_anim || feedback_anim || home_anim
+        hud_anim || morph_anim || audio_anim || feedback_anim || home_anim
     }
 
     fn render_viewport(&mut self, ctx: &egui::Context) {
@@ -872,6 +873,21 @@ impl MediaPlayerApp {
         rect: Rect,
         corner_radius: CornerRadius,
     ) {
+        let needs_redraw = self.ambient_texture.is_none()
+            || self.player.is_playing()
+            || self.audio_energy > 0.0
+            || self.audio_bass > 0.0;
+        if !needs_redraw {
+            if let Some(tex) = &self.ambient_texture {
+                ui.put(
+                    rect,
+                    egui::Image::new(egui::load::SizedTexture::new(tex.id(), rect.size()))
+                        .corner_radius(corner_radius),
+                );
+                return;
+            }
+        }
+
         let t = self.started_at.elapsed().as_secs_f32();
         let energy = self.audio_energy;
         let bass = self.audio_bass;
@@ -2088,7 +2104,7 @@ impl eframe::App for MediaPlayerApp {
 
         let needs_repaint = self.player.is_playing()
             || self.is_animating()
-            || (self.player.media().is_some() && self.video_texture.is_none());
+            || self.player.needs_preview_frame();
 
         if needs_repaint {
             ctx.request_repaint_after(Duration::from_millis(16));

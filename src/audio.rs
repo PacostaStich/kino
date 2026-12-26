@@ -5,9 +5,8 @@ use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 pub const MIN_SPEED: f64 = 0.5;
 pub const MAX_SPEED: f64 = 4.0;
@@ -217,6 +216,7 @@ impl ThreeBandEq {
 
 struct SharedAudio {
     buffer: Mutex<VecDeque<f32>>,
+    space_cv: Condvar,
     max_samples: usize,
     playing: AtomicBool,
     muted: AtomicBool,
@@ -236,6 +236,7 @@ impl SharedAudio {
         let max_samples = (sample_rate as usize * channels as usize / 2).max(4096);
         Self {
             buffer: Mutex::new(VecDeque::with_capacity(max_samples)),
+            space_cv: Condvar::new(),
             max_samples,
             playing: AtomicBool::new(false),
             muted: AtomicBool::new(false),
@@ -407,19 +408,17 @@ impl AudioEngine {
                         }
                         leftover.extend_from_slice(rem);
 
-                        // Push con backpressure se il buffer è pieno
+                        // Push con backpressure su Condvar (0 wake-up in pausa)
                         let mut idx = 0;
-                        while idx < samples.len() && !stop_clone.load(Ordering::Relaxed) {
-                            let pushed = {
-                                let mut buf = shared_clone.buffer.lock().unwrap();
-                                let free = shared_clone.max_samples.saturating_sub(buf.len());
+                        let mut buf = shared_clone.buffer.lock().unwrap();
+                        while idx < samples.len() && !stop_clone.load(Ordering::Acquire) {
+                            let free = shared_clone.max_samples.saturating_sub(buf.len());
+                            if free > 0 {
                                 let take = free.min(samples.len() - idx);
                                 buf.extend(&samples[idx..idx + take]);
-                                take
-                            };
-                            idx += pushed;
-                            if idx < samples.len() {
-                                thread::sleep(Duration::from_millis(5));
+                                idx += take;
+                            } else {
+                                buf = shared_clone.space_cv.wait(buf).unwrap();
                             }
                         }
                     }
@@ -441,8 +440,12 @@ impl AudioEngine {
     }
 
     pub fn stop(&mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        self.stop_flag.store(true, Ordering::Release);
         self.shared.playing.store(false, Ordering::Relaxed);
+        {
+            let _guard = self.shared.buffer.lock().unwrap();
+            self.shared.space_cv.notify_all();
+        }
         if let Some(mut c) = self.child.lock().unwrap().take() {
             let _ = c.kill();
             let _ = c.wait();
@@ -576,7 +579,10 @@ where
                     }
                 }
 
+                drop(buf);
+
                 if consumed > 0 {
+                    shared.space_cv.notify_one();
                     shared.samples_played.fetch_add(consumed, Ordering::Relaxed);
                     let rms = (sum_sq / consumed as f32).sqrt();
                     let level = (rms * 5.2).clamp(0.0, 1.0).powf(0.72);
