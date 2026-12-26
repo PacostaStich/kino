@@ -4,6 +4,7 @@ use crate::ui::{
     paint_ink_centered_text, with_alpha, GlassBackdrop, ACCENT_GLOW, ACCENT_ICE, ACCENT_ORANGE,
     BG_CINEMA, TEXT_PRIMARY,
 };
+use crate::updater::UpdateState;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Id, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
 };
@@ -55,10 +56,18 @@ struct TabBarAnimState {
     content_offset_x: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateAction {
+    None,
+    Check,
+    Install,
+}
+
 pub struct SettingsModalOutcome {
     pub changed: bool,
     pub close_requested: bool,
     pub default_volume_changed: bool,
+    pub update_action: UpdateAction,
 }
 
 pub fn render_settings_modal(
@@ -66,6 +75,7 @@ pub fn render_settings_modal(
     settings: &mut AppSettings,
     active_tab: &mut SettingsTab,
     logo_texture: Option<&egui::TextureHandle>,
+    update_state: &UpdateState,
     backdrop: Option<GlassBackdrop>,
     anim_t: f32,
     interactive: bool,
@@ -74,6 +84,7 @@ pub fn render_settings_modal(
         changed: false,
         close_requested: false,
         default_volume_changed: false,
+        update_action: UpdateAction::None,
     };
 
     let anim_t = anim_t.clamp(0.0, 1.0);
@@ -224,7 +235,14 @@ pub fn render_settings_modal(
                             render_appearance_tab(ui, row_w, settings, &mut outcome);
                         }
                         SettingsTab::Credits => {
-                            render_credits_tab(ui, ctx, row_w, logo_texture);
+                            render_credits_tab(
+                                ui,
+                                ctx,
+                                row_w,
+                                logo_texture,
+                                update_state,
+                                &mut outcome,
+                            );
                         }
                     }
                 });
@@ -712,6 +730,8 @@ fn render_credits_tab(
     ctx: &egui::Context,
     row_w: f32,
     logo_texture: Option<&egui::TextureHandle>,
+    update_state: &UpdateState,
+    outcome: &mut SettingsModalOutcome,
 ) {
     glass_subcard(ui, row_w, |ui| {
         ui.horizontal(|ui| {
@@ -759,6 +779,10 @@ fn render_credits_tab(
 
     ui.add_space(10.0);
 
+    render_updates_card(ui, ctx, row_w, update_state, outcome);
+
+    ui.add_space(10.0);
+
     glass_subcard(ui, row_w, |ui| {
         credit_info_row(ui, "Author", "PacostaStich", None);
         ui.add_space(8.0);
@@ -798,6 +822,131 @@ fn render_credits_tab(
             .size(12.0)
             .color(TEXT_SECONDARY),
         );
+    });
+}
+
+fn render_updates_card(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    row_w: f32,
+    update_state: &UpdateState,
+    outcome: &mut SettingsModalOutcome,
+) {
+    glass_subcard(ui, row_w, |ui| {
+        let (subtitle, subtitle_color) = match update_state {
+            UpdateState::Idle => (
+                "Check GitHub for a newer version of Kino".to_owned(),
+                TEXT_SECONDARY,
+            ),
+            UpdateState::Checking => ("Checking GitHub releases...".to_owned(), TEXT_SECONDARY),
+            UpdateState::UpToDate => ("You're on the latest version".to_owned(), TEXT_SECONDARY),
+            UpdateState::Available(info) => (
+                format!("Version v{} is available", info.version),
+                ACCENT_GLOW,
+            ),
+            UpdateState::Downloading {
+                version,
+                downloaded,
+                total,
+            } => {
+                let dl_mb = *downloaded as f64 / (1024.0 * 1024.0);
+                let text = if *total > 0 {
+                    let tot_mb = *total as f64 / (1024.0 * 1024.0);
+                    let pct = ((*downloaded as f64 / *total as f64) * 100.0).clamp(0.0, 100.0);
+                    format!("Downloading v{version} — {dl_mb:.1} / {tot_mb:.1} MB ({pct:.0}%)")
+                } else {
+                    format!("Downloading v{version} — {dl_mb:.1} MB")
+                };
+                (text, ACCENT_ICE)
+            }
+            UpdateState::Launching { version } => (
+                format!("Launching Kino v{version} installer..."),
+                ACCENT_GLOW,
+            ),
+            UpdateState::Error(msg) => (msg.clone(), Color32::from_rgb(244, 132, 140)),
+        };
+
+        ui.horizontal(|ui| {
+            let btn_w = 148.0;
+            let text_w = (ui.available_width() - btn_w - 12.0).max(120.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(text_w, 38.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.label(
+                        egui::RichText::new("Updates")
+                            .font(font_medium(14.5))
+                            .color(ACCENT_ICE),
+                    );
+                    ui.label(
+                        egui::RichText::new(subtitle)
+                            .size(12.5)
+                            .color(subtitle_color),
+                    );
+                },
+            );
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| match update_state {
+                UpdateState::Idle => {
+                    if subtle_pill_button(ui, "upd_check", "Check for updates").clicked() {
+                        outcome.update_action = UpdateAction::Check;
+                    }
+                }
+                UpdateState::Checking => {
+                    let _ = subtle_pill_button(ui, "upd_checking", "Checking...");
+                }
+                UpdateState::UpToDate => {
+                    if subtle_pill_button(ui, "upd_recheck", "Check again").clicked() {
+                        outcome.update_action = UpdateAction::Check;
+                    }
+                }
+                UpdateState::Available(info) => {
+                    if info.installer_url.is_some() {
+                        if accent_pill_button(ui, "upd_install", "Update now").clicked() {
+                            outcome.update_action = UpdateAction::Install;
+                        }
+                    } else if accent_pill_button(ui, "upd_open_release", "Open release").clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(&info.release_url));
+                    }
+                }
+                UpdateState::Downloading { .. } => {
+                    let _ = subtle_pill_button(ui, "upd_dl_busy", "Downloading...");
+                }
+                UpdateState::Launching { .. } => {
+                    let _ = subtle_pill_button(ui, "upd_launching", "Installing...");
+                }
+                UpdateState::Error(_) => {
+                    if subtle_pill_button(ui, "upd_retry", "Retry").clicked() {
+                        outcome.update_action = UpdateAction::Check;
+                    }
+                }
+            });
+        });
+
+        if let UpdateState::Downloading {
+            downloaded, total, ..
+        } = update_state
+        {
+            ui.add_space(10.0);
+            let bar_w = ui.available_width();
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 6.0), Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(
+                rect,
+                CornerRadius::same(3),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+            );
+            let frac = if *total > 0 {
+                (*downloaded as f32 / *total as f32).clamp(0.02, 1.0)
+            } else {
+                0.25
+            };
+            p.rect_filled(
+                Rect::from_min_size(rect.min, Vec2::new(rect.width() * frac, rect.height())),
+                CornerRadius::same(3),
+                ACCENT_ORANGE,
+            );
+        }
     });
 }
 
@@ -1121,6 +1270,34 @@ fn paint_vertical_fade(painter: &egui::Painter, rect: Rect, top: Color32, bottom
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
     painter.add(egui::Shape::mesh(mesh));
+}
+
+fn accent_pill_button(ui: &mut egui::Ui, id_salt: &str, label: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(146.0, 28.0), Sense::click());
+    let hov = ui
+        .ctx()
+        .animate_bool_with_time(Id::new(id_salt), resp.hovered(), 0.12);
+    let p = ui.painter();
+    p.rect_filled(
+        rect,
+        CornerRadius::same(14),
+        lerp_color(ACCENT_ORANGE, ACCENT_GLOW, hov),
+    );
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(14),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 72)),
+        StrokeKind::Inside,
+    );
+    paint_ink_centered_text(
+        p,
+        rect,
+        egui::Align2::CENTER_CENTER,
+        label.to_owned(),
+        font_semibold(12.5),
+        ACCENT_ICE,
+    );
+    resp
 }
 
 fn subtle_pill_button(ui: &mut egui::Ui, id_salt: &str, label: &str) -> egui::Response {

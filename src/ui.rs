@@ -1,8 +1,9 @@
 use crate::audio::{EqBands, EQ_MAX_DB, EQ_MIN_DB, MAX_SPEED, MIN_SPEED};
 use crate::player::{format_time, Player, PlayerState};
 use crate::settings::AppSettings;
-use crate::settings_ui::{render_settings_modal, SettingsTab};
+use crate::settings_ui::{render_settings_modal, SettingsTab, UpdateAction};
 use crate::subtitles::{is_subtitle_file, SubtitleManager};
+use crate::updater::{UpdateManager, UpdateState};
 use crate::video_renderer::Nv12GlRenderer;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Id, Layout, Pos2, Rect, Sense, Shadow, Stroke, StrokeKind,
@@ -341,6 +342,7 @@ struct CenterFeedback {
 pub struct MediaPlayerApp {
     player: Player,
     subtitles: SubtitleManager,
+    updater: UpdateManager,
     settings: AppSettings,
     settings_open: bool,
     settings_tab: SettingsTab,
@@ -408,9 +410,12 @@ impl MediaPlayerApp {
             } else {
                 (None, None)
             };
+        let mut updater = UpdateManager::new();
+        updater.check_for_updates(true);
         let mut app = Self {
             player,
             subtitles: SubtitleManager::new(),
+            updater,
             settings,
             settings_open: false,
             settings_tab: SettingsTab::Playback,
@@ -2250,6 +2255,44 @@ impl MediaPlayerApp {
                 }
                 self.last_activity = Instant::now();
             }
+
+            let update_badge = match self.updater.state() {
+                UpdateState::Available(info) => Some(format!("Update v{}", info.version)),
+                UpdateState::Downloading { .. } => Some("Updating...".to_owned()),
+                _ => None,
+            };
+            if let Some(label) = update_badge {
+                let text_w = ui.fonts(|f| {
+                    f.layout_no_wrap(label.clone(), font_semibold(11.5), ACCENT_ICE)
+                        .size()
+                        .x
+                });
+                let pill_w = (text_w + 18.0).max(76.0);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(pill_w, 22.0), Sense::click());
+                let hov = ui
+                    .ctx()
+                    .animate_bool_with_time(Id::new("win_update_pill"), resp.hovered(), 0.12);
+                let p = ui.painter();
+                p.rect_filled(
+                    rect,
+                    CornerRadius::same(11),
+                    lerp_color_rgb(ACCENT_ORANGE, ACCENT_GLOW, hov),
+                );
+                paint_ink_centered_text(
+                    p,
+                    rect,
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    font_semibold(11.5),
+                    ACCENT_ICE,
+                );
+                if resp.on_hover_text("Update Kino").clicked() {
+                    self.settings_open = true;
+                    self.settings_tab = SettingsTab::Credits;
+                    self.hud_popover = HudPopover::None;
+                    self.last_activity = Instant::now();
+                }
+            }
         });
     }
 
@@ -2312,6 +2355,10 @@ impl eframe::App for MediaPlayerApp {
         self.handle_shortcuts(ctx);
 
         let sub_updated = self.subtitles.poll();
+        let update_poll = self.updater.poll();
+        if update_poll.should_exit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
 
         if let Some(frame) = self.player.update() {
             let need_blur = self.settings.frosted_blur
@@ -2355,6 +2402,7 @@ impl eframe::App for MediaPlayerApp {
                 &mut self.settings,
                 &mut self.settings_tab,
                 self.logo_texture.as_ref(),
+                self.updater.state(),
                 backdrop,
                 anim_t,
                 self.settings_open,
@@ -2365,6 +2413,11 @@ impl eframe::App for MediaPlayerApp {
                     self.player.set_volume(self.settings.default_volume);
                 }
                 self.settings.save();
+            }
+            match outcome.update_action {
+                UpdateAction::None => {}
+                UpdateAction::Check => self.updater.check_for_updates(false),
+                UpdateAction::Install => self.updater.start_download(),
             }
             if outcome.close_requested {
                 self.settings_open = false;
@@ -2379,7 +2432,9 @@ impl eframe::App for MediaPlayerApp {
             || self.is_animating()
             || self.player.needs_preview_frame()
             || self.subtitles.is_loading()
-            || sub_updated;
+            || sub_updated
+            || self.updater.is_busy()
+            || update_poll.changed;
 
         if needs_repaint {
             ctx.request_repaint_after(Duration::from_millis(16));

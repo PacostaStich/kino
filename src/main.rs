@@ -8,6 +8,7 @@ mod settings;
 mod settings_ui;
 mod subtitles;
 mod ui;
+mod updater;
 mod video;
 mod video_renderer;
 
