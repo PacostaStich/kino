@@ -12,7 +12,7 @@
   <a href="https://github.com/PacostaStich/kino/releases/tag/v0.1.0"><img alt="Release" src="https://img.shields.io/badge/release-v0.1.0-f2622a?style=flat-square" /></a>
   <a href="https://www.rust-lang.org/"><img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square&logo=rust&logoColor=white" /></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" /></a>
-  <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-informational?style=flat-square" />
+  <img alt="Platform" src="https://img.shields.io/badge/platform-Windows-informational?style=flat-square" />
 </p>
 
 ---
@@ -92,10 +92,9 @@ kino path/to/video.mkv
 
 ## Settings Storage
 
-Kino saves your preferences automatically as a JSON file:
+Kino saves your preferences automatically as a JSON file at:
 
-- **Windows:** `%APPDATA%\Kino\settings.json`
-- **Linux / macOS:** `~/.config/kino/settings.json` (or `$XDG_CONFIG_HOME/kino/settings.json`)
+`%APPDATA%\Kino\settings.json`
 
 ## Known Limitations (v0.1.0)
 
