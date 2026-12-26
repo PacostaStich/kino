@@ -353,6 +353,8 @@ pub struct MediaPlayerApp {
     video_size: Option<(usize, usize)>,
     video_blur_texture: Option<egui::TextureHandle>,
     ambient_texture: Option<egui::TextureHandle>,
+    cover_texture: Option<egui::TextureHandle>,
+    cover_palette: Option<[[f32; 3]; 3]>,
     last_video_rect: Option<Rect>,
     logo_texture: Option<egui::TextureHandle>,
     logo_small_texture: Option<egui::TextureHandle>,
@@ -426,6 +428,8 @@ impl MediaPlayerApp {
             video_size: None,
             video_blur_texture: None,
             ambient_texture: None,
+            cover_texture: None,
+            cover_palette: None,
             last_video_rect: None,
             logo_texture,
             logo_small_texture,
@@ -475,11 +479,14 @@ impl MediaPlayerApp {
         self.video_renderer.lock().unwrap().clear();
         self.video_blur_texture = None;
         self.ambient_texture = None;
+        self.cover_texture = None;
+        self.cover_palette = None;
         self.last_video_rect = None;
         self.scrub_value = None;
         self.last_activity = Instant::now();
         self.player.open(path, self.settings.autoplay_on_open);
         if let Some(info) = self.player.media().cloned() {
+            self.cover_palette = info.cover_art.as_ref().map(|c| c.palette);
             self.subtitles.reset_for_media(&info);
         } else {
             self.subtitles.clear();
@@ -494,6 +501,8 @@ impl MediaPlayerApp {
         self.video_renderer.lock().unwrap().clear();
         self.video_blur_texture = None;
         self.ambient_texture = None;
+        self.cover_texture = None;
+        self.cover_palette = None;
         self.last_video_rect = None;
         self.scrub_value = None;
         self.speed_drag = None;
@@ -986,6 +995,14 @@ impl MediaPlayerApp {
         let mix = (bass * 0.65 + energy * 0.35).clamp(0.0, 1.0);
 
         // 4 forme astratte fluide in movimento ampio (in coordinate normalizzate 0..1)
+        let [c0, c1, c2] = self
+            .cover_palette
+            .unwrap_or(crate::probe::DEFAULT_AMBIENT_PALETTE);
+        let c3 = [
+            (c0[0] * 0.65 + 255.0 * 0.35).clamp(0.0, 255.0),
+            (c0[1] * 0.65 + 215.0 * 0.35).clamp(0.0, 255.0),
+            (c0[2] * 0.65 + 170.0 * 0.35).clamp(0.0, 255.0),
+        ];
         let blobs = [
             (
                 0.5 + ((t * 0.38).sin() * 0.34 + (t * 0.17).cos() * 0.08),
@@ -994,7 +1011,7 @@ impl MediaPlayerApp {
                 0.24 + energy * 0.12,
                 t * 0.25,
                 t * 0.9,
-                [ACCENT_ORANGE.r() as f32, ACCENT_ORANGE.g() as f32, ACCENT_ORANGE.b() as f32],
+                c0,
                 0.08 + bass * 0.19,
             ),
             (
@@ -1004,7 +1021,7 @@ impl MediaPlayerApp {
                 0.26 + bass * 0.10,
                 -t * 0.21 + 0.8,
                 t * 0.75 + 1.9,
-                [86.0, 82.0, 206.0],
+                c1,
                 0.07 + energy * 0.16,
             ),
             (
@@ -1014,7 +1031,7 @@ impl MediaPlayerApp {
                 0.22 + energy * 0.10,
                 t * 0.18 + 2.1,
                 t * 0.65 + 3.4,
-                [46.0, 128.0, 198.0],
+                c2,
                 0.05 + energy * 0.13,
             ),
             (
@@ -1024,7 +1041,7 @@ impl MediaPlayerApp {
                 0.20 + bass * 0.10,
                 t * 0.33 + 1.2,
                 t * 1.1 + 0.7,
-                [ACCENT_GLOW.r() as f32, ACCENT_GLOW.g() as f32, ACCENT_GLOW.b() as f32],
+                c3,
                 0.04 + mix * 0.12,
             ),
         ];
@@ -1101,40 +1118,189 @@ impl MediaPlayerApp {
         );
     }
 
-    fn render_audio_stage(&self, ctx: &egui::Context, info: &crate::probe::MediaInfo) {
+    fn render_audio_stage(&mut self, ctx: &egui::Context, info: &crate::probe::MediaInfo) {
         let t = self.started_at.elapsed().as_secs_f32();
         let playing = self.player.is_playing();
         let energy = self.audio_energy;
         let bass = self.audio_bass;
+
+        if self.cover_texture.is_none() {
+            if let Some(cover) = &info.cover_art {
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [cover.width as usize, cover.height as usize],
+                    &cover.rgba,
+                );
+                let handle = ctx.load_texture(
+                    "kino_cover_art",
+                    img,
+                    egui::TextureOptions::LINEAR
+                        .with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+                );
+                self.cover_texture = Some(handle);
+            }
+        }
+        let cover_tex = self.cover_texture.as_ref().map(|h| h.id());
+        let cover_dims = info.cover_art.as_ref().map(|c| (c.width, c.height));
+        let glow_rgb = self
+            .cover_palette
+            .map(|p| p[0])
+            .unwrap_or([ACCENT_ORANGE.r() as f32, ACCENT_ORANGE.g() as f32, ACCENT_ORANGE.b() as f32]);
+
+        let mut meta_parts: Vec<&str> = Vec::new();
+        if let Some(album) = info.metadata.album.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            meta_parts.push(album);
+        }
+        if let Some(year) = info.metadata.year.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            meta_parts.push(year);
+        }
+        if let Some(genre) = info.metadata.genre.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            meta_parts.push(genre);
+        }
+        let meta_line = meta_parts.join("  •  ");
+        let artist_line = info
+            .metadata
+            .display_artist()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let has_cover = cover_tex.is_some() && cover_dims.is_some();
+        let cover_side = (ctx.screen_rect().height() - 340.0).clamp(160.0, 252.0);
+        let (card_r, card_px, card_py, card_w) = if has_cover {
+            (26, 24, 24, (cover_side + 88.0).max(340.0))
+        } else {
+            (30, 36, 30, 390.0)
+        };
 
         egui::Area::new(Id::new("kino_audio_card"))
             .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, -8.0))
             .show(ctx, |ui| {
                 show_frosted_glass_pill(
                     ui,
-                    30,
-                    38,
-                    30,
+                    card_r,
+                    card_px,
+                    card_py,
                     1.0,
                     self.settings.glass_intensity,
                     None,
                     |ui| {
-                        ui.set_width(390.0);
+                        ui.set_width(card_w);
                         ui.vertical_centered(|ui| {
-                            draw_audio_visualizer(ui, playing, t, energy, bass);
-                            ui.add_space(18.0);
-                            ui.label(
-                                egui::RichText::new(info.display_name())
-                                    .size(18.0)
-                                    .strong()
-                                    .color(ACCENT_ICE),
+                            if let (Some(tex_id), Some((cw, ch))) = (cover_tex, cover_dims) {
+                                let draw_size = Vec2::splat(cover_side);
+                                let uv_rect = if cw > ch {
+                                    let frac = ch as f32 / cw.max(1) as f32;
+                                    let pad = (1.0 - frac) * 0.5;
+                                    Rect::from_min_max(
+                                        Pos2::new(pad, 0.0),
+                                        Pos2::new(1.0 - pad, 1.0),
+                                    )
+                                } else if ch > cw {
+                                    let frac = cw as f32 / ch.max(1) as f32;
+                                    let pad = (1.0 - frac) * 0.5;
+                                    Rect::from_min_max(
+                                        Pos2::new(0.0, pad),
+                                        Pos2::new(1.0, 1.0 - pad),
+                                    )
+                                } else {
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
+                                };
+                                let cover_r = CornerRadius::same(16);
+                                let (slot, _) = ui.allocate_exact_size(draw_size, Sense::hover());
+
+                                let drop_shadow = Shadow {
+                                    offset: [0, 10],
+                                    blur: 24,
+                                    spread: 0,
+                                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 125),
+                                };
+                                ui.painter()
+                                    .add(egui::Shape::Rect(drop_shadow.as_shape(slot, cover_r)));
+
+                                let glow_alpha = if playing {
+                                    (36.0 + bass * 36.0).round().clamp(36.0, 72.0) as u8
+                                } else {
+                                    28
+                                };
+                                let glow_shadow = Shadow {
+                                    offset: [0, 0],
+                                    blur: 26,
+                                    spread: 0,
+                                    color: Color32::from_rgba_unmultiplied(
+                                        glow_rgb[0].round().clamp(0.0, 255.0) as u8,
+                                        glow_rgb[1].round().clamp(0.0, 255.0) as u8,
+                                        glow_rgb[2].round().clamp(0.0, 255.0) as u8,
+                                        glow_alpha,
+                                    ),
+                                };
+                                ui.painter()
+                                    .add(egui::Shape::Rect(glow_shadow.as_shape(slot, cover_r)));
+
+                                ui.put(
+                                    slot,
+                                    egui::Image::new(egui::load::SizedTexture::new(tex_id, draw_size))
+                                        .uv(uv_rect)
+                                        .corner_radius(cover_r),
+                                );
+                                ui.painter().rect_stroke(
+                                    slot,
+                                    cover_r,
+                                    Stroke::new(
+                                        0.75_f32,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                                    ),
+                                    StrokeKind::Inside,
+                                );
+                                ui.add_space(12.0);
+                                draw_audio_visualizer_sized(
+                                    ui,
+                                    playing,
+                                    t,
+                                    energy,
+                                    bass,
+                                    Vec2::new(168.0, 24.0),
+                                );
+                            } else {
+                                draw_audio_visualizer(ui, playing, t, energy, bass);
+                            }
+
+                            ui.add_space(16.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(info.display_title())
+                                        .size(18.0)
+                                        .strong()
+                                        .color(ACCENT_ICE),
+                                )
+                                .wrap(),
                             );
+                            if let Some(artist) = artist_line {
+                                ui.add_space(3.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(artist)
+                                            .size(14.0)
+                                            .color(TEXT_PRIMARY),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            if !meta_line.is_empty() {
+                                ui.add_space(3.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(meta_line)
+                                            .size(12.5)
+                                            .color(TEXT_MUTED),
+                                    )
+                                    .wrap(),
+                                );
+                            }
                             ui.add_space(6.0);
                             if let Some(a) = &info.audio {
                                 ui.label(
                                     egui::RichText::new(format_audio_summary(info, a))
-                                        .size(12.5)
-                                        .color(TEXT_MUTED),
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(138, 146, 166)),
                                 );
                             }
                         });
@@ -1272,13 +1438,14 @@ impl MediaPlayerApp {
                             ui.set_max_width(name_max_w);
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(info.display_name())
+                                    egui::RichText::new(info.header_label())
                                         .size(13.0)
                                         .strong()
                                         .color(with_alpha(TEXT_PRIMARY, alpha)),
                                 )
                                 .truncate(),
-                            );
+                            )
+                            .on_hover_text(info.metadata_tooltip());
                         });
 
                         if show_badges {
@@ -2863,7 +3030,18 @@ fn draw_audio_visualizer(
     energy: f32,
     bass: f32,
 ) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(168.0, 58.0), Sense::hover());
+    draw_audio_visualizer_sized(ui, playing, time, energy, bass, Vec2::new(168.0, 58.0));
+}
+
+fn draw_audio_visualizer_sized(
+    ui: &mut egui::Ui,
+    playing: bool,
+    time: f32,
+    energy: f32,
+    bass: f32,
+    size: Vec2,
+) {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter();
     let bars = 15;
     let gap = 5.0;
@@ -2884,7 +3062,8 @@ fn draw_audio_visualizer(
         } else {
             0.16 + 0.12 * center_weight
         };
-        let h = (rect.height() * wave).clamp(8.0, rect.height());
+        let min_h = (rect.height() * 0.22).clamp(4.0, 8.0);
+        let h = (rect.height() * wave).clamp(min_h, rect.height());
         let x = rect.left() + i as f32 * (bar_w + gap);
         let bar_rect = Rect::from_center_size(
             Pos2::new(x + bar_w * 0.5, rect.center().y),

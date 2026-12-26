@@ -1,4 +1,4 @@
-use crate::probe::{AudioInfo, MediaInfo, SubtitleStreamInfo, VideoInfo};
+use crate::probe::{AudioInfo, CoverArt, MediaInfo, MediaMetadata, SubtitleStreamInfo, VideoInfo};
 use std::ffi::{c_char, c_double, c_float, c_int, c_void, CStr, CString};
 use std::path::Path;
 use std::sync::Arc;
@@ -34,6 +34,15 @@ struct KinoProbeResult {
 
     subtitle_count: c_int,
     subtitles: [KinoProbeSub; KINO_MAX_SUBS],
+
+    meta_title: [c_char; 256],
+    meta_artist: [c_char; 256],
+    meta_album: [c_char; 256],
+    meta_album_artist: [c_char; 256],
+    meta_date: [c_char; 64],
+    meta_genre: [c_char; 128],
+    meta_track: [c_char; 32],
+    has_cover_art: c_int,
 }
 
 extern "C" {
@@ -60,6 +69,16 @@ extern "C" {
         err_buf: *mut c_char,
         err_len: c_int,
     ) -> c_int;
+
+    fn kino_demuxer_extract_cover(
+        d: *mut c_void,
+        max_side: c_int,
+        out_rgba: *mut *mut u8,
+        out_w: *mut c_int,
+        out_h: *mut c_int,
+    ) -> c_int;
+
+    fn kino_free_buffer(buf: *mut u8);
 
     fn kino_demuxer_release(d: *mut c_void);
 
@@ -156,7 +175,21 @@ fn cbuf_to_opt_string(buf: &[c_char]) -> Option<String> {
     }
 }
 
-fn probe_result_to_media_info(path: &Path, raw: &KinoProbeResult) -> MediaInfo {
+fn cbuf_to_trimmed_opt(buf: &[c_char]) -> Option<String> {
+    let s = cbuf_to_string(buf);
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn probe_result_to_media_info(
+    path: &Path,
+    raw: &KinoProbeResult,
+    cover_art: Option<CoverArt>,
+) -> MediaInfo {
     let video = if raw.has_video != 0 {
         Some(VideoInfo {
             width: raw.video_width.max(2) as u32,
@@ -197,6 +230,17 @@ fn probe_result_to_media_info(path: &Path, raw: &KinoProbeResult) -> MediaInfo {
             None
         };
 
+    let metadata = MediaMetadata {
+        title: cbuf_to_trimmed_opt(&raw.meta_title),
+        artist: cbuf_to_trimmed_opt(&raw.meta_artist),
+        album: cbuf_to_trimmed_opt(&raw.meta_album),
+        album_artist: cbuf_to_trimmed_opt(&raw.meta_album_artist),
+        year: cbuf_to_trimmed_opt(&raw.meta_date)
+            .and_then(|d| MediaMetadata::normalize_year(&d)),
+        genre: cbuf_to_trimmed_opt(&raw.meta_genre),
+        track: cbuf_to_trimmed_opt(&raw.meta_track),
+    };
+
     MediaInfo {
         path: path.to_path_buf(),
         duration_secs,
@@ -204,6 +248,8 @@ fn probe_result_to_media_info(path: &Path, raw: &KinoProbeResult) -> MediaInfo {
         video,
         audio,
         subtitles,
+        metadata,
+        cover_art,
     }
 }
 
@@ -233,7 +279,7 @@ pub fn probe_file(path: &Path) -> Result<MediaInfo, String> {
         });
     }
 
-    Ok(probe_result_to_media_info(path, &raw))
+    Ok(probe_result_to_media_info(path, &raw, None))
 }
 
 /// Demuxer condiviso (un solo `AVFormatContext` per video + audio).
@@ -298,7 +344,28 @@ impl DemuxerContext {
                 msg
             });
         }
-        Ok((demux, probe_result_to_media_info(path, &raw)))
+        let cover_art = if raw.has_cover_art != 0 {
+            let mut rgba_ptr: *mut u8 = std::ptr::null_mut();
+            let mut w: c_int = 0;
+            let mut h: c_int = 0;
+            let cov_rc = unsafe {
+                kino_demuxer_extract_cover(demux.ptr, 1024, &mut rgba_ptr, &mut w, &mut h)
+            };
+            if cov_rc == 0 && !rgba_ptr.is_null() && w > 0 && h > 0 {
+                let len = (w as usize) * (h as usize) * 4;
+                let bytes = unsafe { std::slice::from_raw_parts(rgba_ptr, len) }.to_vec();
+                unsafe { kino_free_buffer(rgba_ptr) };
+                CoverArt::from_rgba(w as u32, h as u32, bytes)
+            } else {
+                if !rgba_ptr.is_null() {
+                    unsafe { kino_free_buffer(rgba_ptr) };
+                }
+                None
+            }
+        } else {
+            None
+        };
+        Ok((demux, probe_result_to_media_info(path, &raw, cover_art)))
     }
 }
 

@@ -662,4 +662,74 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn integration_extracts_metadata_and_cover_art() {
+        let dir = std::env::temp_dir().join("kino_metadata_cover_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let cover_jpg = dir.join("cover.jpg");
+        let mp3 = dir.join("tagged.mp3");
+
+        let cover_status = hidden_command("ffmpeg")
+            .args([
+                "-y",
+                "-f", "lavfi", "-i", "color=c=#2266cc:s=600x400:d=1",
+                "-frames:v", "1",
+            ])
+            .arg(&cover_jpg)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("ffmpeg richiesto per test metadati/copertina");
+        assert!(cover_status.success(), "generazione cover.jpg fallita");
+
+        let mp3_status = hidden_command("ffmpeg")
+            .args([
+                "-y",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                "-i",
+            ])
+            .arg(&cover_jpg)
+            .args([
+                "-map", "0:a",
+                "-map", "1:v",
+                "-c:a", "libmp3lame",
+                "-c:v", "copy",
+                "-disposition:v:0", "attached_pic",
+                "-id3v2_version", "3",
+                "-metadata", "title=Midnight City",
+                "-metadata", "artist=Kino Band",
+                "-metadata", "album=Neon",
+                "-metadata", "date=2025-04-01",
+                "-metadata", "genre=Synthwave",
+                "-metadata", "track=2/10",
+            ])
+            .arg(&mp3)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("ffmpeg richiesto per test mp3 con copertina");
+        assert!(mp3_status.success(), "generazione mp3 con copertina fallita");
+
+        let (_demux, info) =
+            DemuxerContext::open_and_probe(&mp3, 0.0).expect("open_and_probe mp3 fallito");
+        assert!(info.video.is_none(), "attached_pic non deve essere trattato come video");
+        assert!(info.audio.is_some());
+        assert_eq!(info.metadata.title.as_deref(), Some("Midnight City"));
+        assert_eq!(info.metadata.artist.as_deref(), Some("Kino Band"));
+        assert_eq!(info.metadata.album.as_deref(), Some("Neon"));
+        assert_eq!(info.metadata.year.as_deref(), Some("2025"));
+        assert_eq!(info.metadata.genre.as_deref(), Some("Synthwave"));
+        assert_eq!(info.metadata.track.as_deref(), Some("2/10"));
+
+        let cover = info.cover_art.expect("copertina attesa nel file mp3");
+        assert!(cover.width > 0 && cover.width <= 1024);
+        assert!(cover.height > 0 && cover.height <= 1024);
+        assert_eq!(
+            cover.rgba.len(),
+            (cover.width as usize) * (cover.height as usize) * 4
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

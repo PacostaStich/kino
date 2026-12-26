@@ -1,10 +1,224 @@
 #[cfg(test)]
 use serde::Deserialize;
 #[cfg(test)]
+use std::collections::HashMap;
+#[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(test)]
 use std::process::Command;
+
+pub const DEFAULT_AMBIENT_PALETTE: [[f32; 3]; 3] = [
+    [242.0, 98.0, 42.0],
+    [86.0, 82.0, 206.0],
+    [46.0, 128.0, 198.0],
+];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaMetadata {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    pub year: Option<String>,
+    pub genre: Option<String>,
+    pub track: Option<String>,
+}
+
+impl MediaMetadata {
+    pub fn display_artist(&self) -> Option<&str> {
+        self.artist.as_deref().or(self.album_artist.as_deref())
+    }
+
+    pub fn normalize_year(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut chars = trimmed.chars();
+        let first_four: String = chars.by_ref().take(4).collect();
+        if first_four.len() == 4 && first_four.chars().all(|c| c.is_ascii_digit()) {
+            Some(first_four)
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CoverArt {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub palette: [[f32; 3]; 3],
+}
+
+impl CoverArt {
+    pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        if rgba.len() != expected {
+            return None;
+        }
+        let palette = extract_cover_palette(&rgba, width, height);
+        Some(Self {
+            width,
+            height,
+            rgba,
+            palette,
+        })
+    }
+}
+
+fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let v = max;
+    let s = if max > 1e-5 { delta / max } else { 0.0 };
+    let h = if delta <= 1e-5 {
+        0.0
+    } else if (max - r).abs() < 1e-5 {
+        60.0 * (((g - b) / delta).rem_euclid(6.0))
+    } else if (max - g).abs() < 1e-5 {
+        60.0 * (((b - r) / delta) + 2.0)
+    } else {
+        60.0 * (((r - g) / delta) + 4.0)
+    };
+    (h, s, v)
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match (h / 60.0).floor() as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [(r + m) * 255.0, (g + m) * 255.0, (b + m) * 255.0]
+}
+
+fn normalize_ambient_color(rgb: [f32; 3]) -> [f32; 3] {
+    let (h, s, v) = rgb_to_hsv(
+        (rgb[0] / 255.0).clamp(0.0, 1.0),
+        (rgb[1] / 255.0).clamp(0.0, 1.0),
+        (rgb[2] / 255.0).clamp(0.0, 1.0),
+    );
+    hsv_to_rgb(h, s.clamp(0.45, 0.92), v.clamp(0.55, 0.92))
+}
+
+pub fn extract_cover_palette(rgba: &[u8], width: u32, height: u32) -> [[f32; 3]; 3] {
+    if width == 0 || height == 0 {
+        return DEFAULT_AMBIENT_PALETTE;
+    }
+    let expected = match (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+    {
+        Some(n) if rgba.len() >= n => n,
+        _ => return DEFAULT_AMBIENT_PALETTE,
+    };
+    let _ = expected;
+
+    const BUCKETS: usize = 12;
+    let mut weight_sum = [0.0f32; BUCKETS];
+    let mut rgb_sum = [[0.0f32; 3]; BUCKETS];
+
+    let total_px = (width as usize) * (height as usize);
+    let step = ((total_px as f32) / 900.0).sqrt().ceil().max(1.0) as u32;
+
+    let mut y = 0;
+    while y < height {
+        let mut x = 0;
+        while x < width {
+            let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+            let a = rgba[idx + 3];
+            if a >= 128 {
+                let r = rgba[idx] as f32 / 255.0;
+                let g = rgba[idx + 1] as f32 / 255.0;
+                let b = rgba[idx + 2] as f32 / 255.0;
+                let (h, s, v) = rgb_to_hsv(r, g, b);
+                if v >= 0.14 && s >= 0.16 {
+                    let bucket = ((h / 30.0).floor() as usize) % BUCKETS;
+                    let w = s * v * (0.6 + s * 1.4);
+                    weight_sum[bucket] += w;
+                    rgb_sum[bucket][0] += rgba[idx] as f32 * w;
+                    rgb_sum[bucket][1] += rgba[idx + 1] as f32 * w;
+                    rgb_sum[bucket][2] += rgba[idx + 2] as f32 * w;
+                }
+            }
+            x += step;
+        }
+        y += step;
+    }
+
+    let mut order: Vec<usize> = (0..BUCKETS).filter(|&i| weight_sum[i] > 0.0).collect();
+    if order.is_empty() {
+        return DEFAULT_AMBIENT_PALETTE;
+    }
+    order.sort_by(|&a, &b| {
+        weight_sum[b]
+            .partial_cmp(&weight_sum[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let bucket_dist = |a: usize, b: usize| -> usize {
+        let d = a.abs_diff(b);
+        d.min(BUCKETS - d)
+    };
+
+    let mut picked: Vec<usize> = Vec::with_capacity(3);
+    for &b in &order {
+        if picked.iter().all(|&p| bucket_dist(p, b) >= 2) {
+            picked.push(b);
+            if picked.len() == 3 {
+                break;
+            }
+        }
+    }
+    if picked.len() < 3 {
+        for &b in &order {
+            if !picked.contains(&b) {
+                picked.push(b);
+                if picked.len() == 3 {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut colors: Vec<[f32; 3]> = picked
+        .into_iter()
+        .map(|b| {
+            let w = weight_sum[b].max(1e-5);
+            normalize_ambient_color([
+                rgb_sum[b][0] / w,
+                rgb_sum[b][1] / w,
+                rgb_sum[b][2] / w,
+            ])
+        })
+        .collect();
+
+    while colors.len() < 3 {
+        let base = colors[0];
+        let (h, s, v) = rgb_to_hsv(base[0] / 255.0, base[1] / 255.0, base[2] / 255.0);
+        let shift = if colors.len() == 1 { 42.0 } else { -42.0 };
+        colors.push(hsv_to_rgb(
+            (h + shift).rem_euclid(360.0),
+            (s * 0.9).clamp(0.45, 0.9),
+            (v * 0.92).clamp(0.5, 0.9),
+        ));
+    }
+
+    [colors[0], colors[1], colors[2]]
+}
 
 #[derive(Debug, Clone)]
 pub struct VideoInfo {
@@ -38,6 +252,8 @@ pub struct MediaInfo {
     pub video: Option<VideoInfo>,
     pub audio: Option<AudioInfo>,
     pub subtitles: Vec<SubtitleStreamInfo>,
+    pub metadata: MediaMetadata,
+    pub cover_art: Option<CoverArt>,
 }
 
 impl MediaInfo {
@@ -47,6 +263,59 @@ impl MediaInfo {
             .and_then(|n| n.to_str())
             .unwrap_or("Unknown file")
             .to_string()
+    }
+
+    pub fn display_title(&self) -> String {
+        self.metadata
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.display_name())
+    }
+
+    pub fn header_label(&self) -> String {
+        let title = self
+            .metadata
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let artist = self
+            .metadata
+            .display_artist()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (artist, title) {
+            (Some(a), Some(t)) => format!("{a} — {t}"),
+            (None, Some(t)) => t.to_string(),
+            _ => self.display_name(),
+        }
+    }
+
+    pub fn metadata_tooltip(&self) -> String {
+        let mut lines = vec![self.display_name()];
+        let m = &self.metadata;
+        if let Some(v) = m.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push(format!("Title: {v}"));
+        }
+        if let Some(v) = m.display_artist().map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push(format!("Artist: {v}"));
+        }
+        if let Some(v) = m.album.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push(format!("Album: {v}"));
+        }
+        if let Some(v) = m.year.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push(format!("Year: {v}"));
+        }
+        if let Some(v) = m.genre.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push(format!("Genre: {v}"));
+        }
+        if let Some(v) = m.track.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push(format!("Track: {v}"));
+        }
+        lines.join("\n")
     }
 }
 
@@ -100,6 +369,8 @@ struct FfprobeOutput {
 struct FfprobeFormat {
     format_name: Option<String>,
     duration: Option<String>,
+    #[serde(default)]
+    tags: HashMap<String, String>,
 }
 
 #[cfg(test)]
@@ -211,17 +482,41 @@ pub fn parse_ffprobe_json(path: &Path, json: &str) -> Result<MediaInfo, String> 
         return Err("No playable audio or video track found in this file.".into());
     }
 
-    let duration_secs = parsed
-        .format
-        .as_ref()
-        .and_then(|f| f.duration.as_deref())
-        .and_then(|d| d.parse::<f64>().ok())
-        .filter(|d| d.is_finite() && *d > 0.0);
-
-    let format_name = parsed
-        .format
-        .and_then(|f| f.format_name)
-        .unwrap_or_else(|| "unknown".into());
+    let (duration_secs, format_name, metadata) = match parsed.format {
+        Some(f) => {
+            let dur = f
+                .duration
+                .as_deref()
+                .and_then(|d| d.parse::<f64>().ok())
+                .filter(|d| d.is_finite() && *d > 0.0);
+            let name = f.format_name.unwrap_or_else(|| "unknown".into());
+            let get_tag = |keys: &[&str]| -> Option<String> {
+                for key in keys {
+                    for (k, v) in &f.tags {
+                        if k.eq_ignore_ascii_case(key) {
+                            let trimmed = v.trim();
+                            if !trimmed.is_empty() {
+                                return Some(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+                None
+            };
+            let meta = MediaMetadata {
+                title: get_tag(&["title"]),
+                artist: get_tag(&["artist"]),
+                album: get_tag(&["album"]),
+                album_artist: get_tag(&["album_artist", "albumartist", "TPE2"]),
+                year: get_tag(&["date", "year", "TYER", "TDRC"])
+                    .and_then(|raw| MediaMetadata::normalize_year(&raw)),
+                genre: get_tag(&["genre"]),
+                track: get_tag(&["track", "tracknumber"]),
+            };
+            (dur, name, meta)
+        }
+        None => (None, "unknown".into(), MediaMetadata::default()),
+    };
 
     Ok(MediaInfo {
         path: path.to_path_buf(),
@@ -230,6 +525,8 @@ pub fn parse_ffprobe_json(path: &Path, json: &str) -> Result<MediaInfo, String> 
         video,
         audio,
         subtitles,
+        metadata,
+        cover_art: None,
     })
 }
 
@@ -325,5 +622,82 @@ mod tests {
             resolve_program("definitely_not_bundled_kino_tool"),
             PathBuf::from("definitely_not_bundled_kino_tool")
         );
+    }
+
+    #[test]
+    fn parses_format_metadata_and_helpers() {
+        let json = r#"{
+            "streams": [
+                {"codec_type": "audio", "codec_name": "flac", "sample_rate": "44100", "channels": 2}
+            ],
+            "format": {
+                "format_name": "flac",
+                "duration": "180.0",
+                "tags": {
+                    "TITLE": "Midnight City",
+                    "artist": "Kino Band",
+                    "ALBUM": "Neon",
+                    "date": "2025-04-01",
+                    "Genre": "Synthwave",
+                    "TRACK": "2/10"
+                }
+            }
+        }"#;
+        let info = parse_ffprobe_json(Path::new("track.flac"), json).unwrap();
+        assert_eq!(info.metadata.title.as_deref(), Some("Midnight City"));
+        assert_eq!(info.metadata.display_artist(), Some("Kino Band"));
+        assert_eq!(info.metadata.album.as_deref(), Some("Neon"));
+        assert_eq!(info.metadata.year.as_deref(), Some("2025"));
+        assert_eq!(info.metadata.genre.as_deref(), Some("Synthwave"));
+        assert_eq!(info.metadata.track.as_deref(), Some("2/10"));
+        assert_eq!(info.display_title(), "Midnight City");
+        assert_eq!(info.header_label(), "Kino Band — Midnight City");
+        let tip = info.metadata_tooltip();
+        assert!(tip.contains("track.flac"));
+        assert!(tip.contains("Title: Midnight City"));
+        assert!(tip.contains("Artist: Kino Band"));
+        assert!(tip.contains("Year: 2025"));
+    }
+
+    #[test]
+    fn normalizes_year_values() {
+        assert_eq!(
+            MediaMetadata::normalize_year("2024-05-12").as_deref(),
+            Some("2024")
+        );
+        assert_eq!(
+            MediaMetadata::normalize_year("  1999  ").as_deref(),
+            Some("1999")
+        );
+        assert_eq!(MediaMetadata::normalize_year("   "), None);
+    }
+
+    #[test]
+    fn extracts_cover_palette_with_grayscale_fallback() {
+        // Immagine in scala di grigi -> fallback palette Kino
+        let gray = vec![120u8, 120, 120, 255].repeat(16 * 16);
+        let fallback = extract_cover_palette(&gray, 16, 16);
+        assert_eq!(fallback, DEFAULT_AMBIENT_PALETTE);
+
+        // Immagine con 3 bande di colore saturo
+        let mut color_rgba = Vec::with_capacity(30 * 30 * 4);
+        for y in 0..30 {
+            for _x in 0..30 {
+                let rgb = if y < 10 {
+                    [230u8, 40, 40]
+                } else if y < 20 {
+                    [40u8, 210, 90]
+                } else {
+                    [40u8, 110, 235]
+                };
+                color_rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+        }
+        let pal = extract_cover_palette(&color_rgba, 30, 30);
+        assert_ne!(pal[0], pal[1]);
+        assert_ne!(pal[1], pal[2]);
+        let cover = CoverArt::from_rgba(30, 30, color_rgba).unwrap();
+        assert_eq!(cover.width, 30);
+        assert_eq!(cover.height, 30);
     }
 }

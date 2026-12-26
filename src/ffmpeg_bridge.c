@@ -80,6 +80,15 @@ typedef struct {
 
     int subtitle_count;
     KinoProbeSub subtitles[KINO_MAX_SUBS];
+
+    char meta_title[256];
+    char meta_artist[256];
+    char meta_album[256];
+    char meta_album_artist[256];
+    char meta_date[64];
+    char meta_genre[128];
+    char meta_track[32];
+    int has_cover_art;
 } KinoProbeResult;
 
 static void init_av_once(void) {
@@ -125,6 +134,36 @@ static double pick_fps(AVRational r) {
     return 0.0;
 }
 
+static int is_blank_str(const char *s) {
+    if (!s) return 1;
+    while (*s) {
+        if (*s != ' ' && *s != '\t' && *s != '\r' && *s != '\n') return 0;
+        s++;
+    }
+    return 1;
+}
+
+static const char *find_meta_tag(
+    AVFormatContext *fmt,
+    AVStream *audio_st,
+    const char *const *keys,
+    int nkeys
+) {
+    for (int i = 0; i < nkeys; i++) {
+        if (fmt && fmt->metadata) {
+            AVDictionaryEntry *e = av_dict_get(fmt->metadata, keys[i], NULL, 0);
+            if (e && !is_blank_str(e->value)) return e->value;
+        }
+    }
+    if (audio_st && audio_st->metadata) {
+        for (int i = 0; i < nkeys; i++) {
+            AVDictionaryEntry *e = av_dict_get(audio_st->metadata, keys[i], NULL, 0);
+            if (e && !is_blank_str(e->value)) return e->value;
+        }
+    }
+    return NULL;
+}
+
 static int fill_probe_result(AVFormatContext *fmt, KinoProbeResult *out, char *err_buf, int err_len) {
     memset(out, 0, sizeof(*out));
 
@@ -139,13 +178,18 @@ static int fill_probe_result(AVFormatContext *fmt, KinoProbeResult *out, char *e
     }
 
     int sub_stream_counter = 0;
+    AVStream *first_audio_st = NULL;
     for (unsigned i = 0; i < fmt->nb_streams; i++) {
         AVStream *st = fmt->streams[i];
         AVCodecParameters *par = st->codecpar;
         if (!par) continue;
 
-        if (par->codec_type == AVMEDIA_TYPE_VIDEO && !out->has_video) {
-            if (st->disposition & AV_DISPOSITION_ATTACHED_PIC) continue;
+        if (par->codec_type == AVMEDIA_TYPE_VIDEO) {
+            if (st->disposition & AV_DISPOSITION_ATTACHED_PIC) {
+                if (st->attached_pic.size > 0) out->has_cover_art = 1;
+                continue;
+            }
+            if (out->has_video) continue;
             if (par->width <= 0 || par->height <= 0) continue;
 
             double fps = pick_fps(st->avg_frame_rate);
@@ -158,6 +202,7 @@ static int fill_probe_result(AVFormatContext *fmt, KinoProbeResult *out, char *e
             out->video_fps = fps;
             copy_str(out->video_codec, sizeof(out->video_codec), avcodec_get_name(par->codec_id));
         } else if (par->codec_type == AVMEDIA_TYPE_AUDIO && !out->has_audio) {
+            first_audio_st = st;
             out->has_audio = 1;
             out->audio_sample_rate = par->sample_rate > 0 ? par->sample_rate : 48000;
             out->audio_channels = par->ch_layout.nb_channels > 0 ? par->ch_layout.nb_channels : 2;
@@ -181,6 +226,143 @@ static int fill_probe_result(AVFormatContext *fmt, KinoProbeResult *out, char *e
         copy_str(err_buf, (size_t)err_len, "No playable audio or video track found in this file.");
         return -1;
     }
+
+    static const char *const k_title[] = { "title" };
+    static const char *const k_artist[] = { "artist" };
+    static const char *const k_album[] = { "album" };
+    static const char *const k_album_artist[] = { "album_artist", "albumartist", "TPE2" };
+    static const char *const k_date[] = { "date", "year", "TYER", "TDRC" };
+    static const char *const k_genre[] = { "genre" };
+    static const char *const k_track[] = { "track", "tracknumber" };
+
+    copy_str(out->meta_title, sizeof(out->meta_title), find_meta_tag(fmt, first_audio_st, k_title, 1));
+    copy_str(out->meta_artist, sizeof(out->meta_artist), find_meta_tag(fmt, first_audio_st, k_artist, 1));
+    copy_str(out->meta_album, sizeof(out->meta_album), find_meta_tag(fmt, first_audio_st, k_album, 1));
+    copy_str(out->meta_album_artist, sizeof(out->meta_album_artist), find_meta_tag(fmt, first_audio_st, k_album_artist, 3));
+    copy_str(out->meta_date, sizeof(out->meta_date), find_meta_tag(fmt, first_audio_st, k_date, 4));
+    copy_str(out->meta_genre, sizeof(out->meta_genre), find_meta_tag(fmt, first_audio_st, k_genre, 1));
+    copy_str(out->meta_track, sizeof(out->meta_track), find_meta_tag(fmt, first_audio_st, k_track, 2));
+    return 0;
+}
+
+static int extract_cover_from_fmt(
+    AVFormatContext *fmt,
+    int max_side,
+    uint8_t **out_rgba,
+    int *out_w,
+    int *out_h
+) {
+    if (!fmt || !out_rgba || !out_w || !out_h) return -1;
+    *out_rgba = NULL;
+    *out_w = 0;
+    *out_h = 0;
+
+    AVStream *pic_st = NULL;
+    for (unsigned i = 0; i < fmt->nb_streams; i++) {
+        AVStream *st = fmt->streams[i];
+        if ((st->disposition & AV_DISPOSITION_ATTACHED_PIC) &&
+            st->attached_pic.size > 0 &&
+            st->codecpar) {
+            pic_st = st;
+            break;
+        }
+    }
+    if (!pic_st) return 1;
+
+    const AVCodec *dec = avcodec_find_decoder(pic_st->codecpar->codec_id);
+    if (!dec) return -1;
+
+    AVCodecContext *cc = avcodec_alloc_context3(dec);
+    if (!cc) return -1;
+
+    int ret = avcodec_parameters_to_context(cc, pic_st->codecpar);
+    if (ret < 0 || avcodec_open2(cc, dec, NULL) < 0) {
+        avcodec_free_context(&cc);
+        return -1;
+    }
+
+    AVFrame *frame = av_frame_alloc();
+    if (!frame) {
+        avcodec_free_context(&cc);
+        return -1;
+    }
+
+    ret = avcodec_send_packet(cc, &pic_st->attached_pic);
+    if (ret < 0 && ret != AVERROR(EAGAIN)) {
+        av_frame_free(&frame);
+        avcodec_free_context(&cc);
+        return -1;
+    }
+
+    ret = avcodec_receive_frame(cc, frame);
+    if (ret == AVERROR(EAGAIN)) {
+        avcodec_send_packet(cc, NULL);
+        ret = avcodec_receive_frame(cc, frame);
+    }
+    if (ret < 0 || frame->width <= 0 || frame->height <= 0) {
+        av_frame_free(&frame);
+        avcodec_free_context(&cc);
+        return -1;
+    }
+
+    int dst_w = frame->width;
+    int dst_h = frame->height;
+    if (max_side > 0 && (dst_w > max_side || dst_h > max_side)) {
+        if (dst_w >= dst_h) {
+            dst_h = (int)((double)dst_h * (double)max_side / (double)dst_w + 0.5);
+            dst_w = max_side;
+        } else {
+            dst_w = (int)((double)dst_w * (double)max_side / (double)dst_h + 0.5);
+            dst_h = max_side;
+        }
+        if (dst_w < 1) dst_w = 1;
+        if (dst_h < 1) dst_h = 1;
+    }
+    if (dst_w <= 0 || dst_h <= 0 || dst_w > 4096 || dst_h > 4096) {
+        av_frame_free(&frame);
+        avcodec_free_context(&cc);
+        return -1;
+    }
+
+    struct SwsContext *sws = sws_getContext(
+        frame->width, frame->height, (enum AVPixelFormat)frame->format,
+        dst_w, dst_h, AV_PIX_FMT_RGBA,
+        SWS_BICUBIC, NULL, NULL, NULL
+    );
+    if (!sws) {
+        av_frame_free(&frame);
+        avcodec_free_context(&cc);
+        return -1;
+    }
+
+    size_t byte_len = (size_t)dst_w * (size_t)dst_h * 4;
+    uint8_t *buf = (uint8_t *)malloc(byte_len);
+    if (!buf) {
+        sws_freeContext(sws);
+        av_frame_free(&frame);
+        avcodec_free_context(&cc);
+        return -1;
+    }
+
+    uint8_t *dst_planes[4] = { buf, NULL, NULL, NULL };
+    int dst_linesizes[4] = { dst_w * 4, 0, 0, 0 };
+    sws_scale(
+        sws,
+        (const uint8_t *const *)frame->data,
+        frame->linesize,
+        0,
+        frame->height,
+        dst_planes,
+        dst_linesizes
+    );
+
+    sws_freeContext(sws);
+    av_frame_free(&frame);
+    avcodec_free_context(&cc);
+
+    *out_rgba = buf;
+    *out_w = dst_w;
+    *out_h = dst_h;
     return 0;
 }
 
@@ -388,6 +570,24 @@ KinoDemuxer *kino_demuxer_open(
 int kino_demuxer_probe(KinoDemuxer *d, KinoProbeResult *out, char *err_buf, int err_len) {
     if (!d || !d->fmt || !out) return -1;
     return fill_probe_result(d->fmt, out, err_buf, err_len);
+}
+
+int kino_demuxer_extract_cover(
+    KinoDemuxer *d,
+    int max_side,
+    uint8_t **out_rgba,
+    int *out_w,
+    int *out_h
+) {
+    if (!d || !d->fmt) return -1;
+    kino_mutex_lock(&d->lock);
+    int rc = extract_cover_from_fmt(d->fmt, max_side, out_rgba, out_w, out_h);
+    kino_mutex_unlock(&d->lock);
+    return rc;
+}
+
+void kino_free_buffer(uint8_t *buf) {
+    free(buf);
 }
 
 static void kino_demuxer_retain(KinoDemuxer *d) {
