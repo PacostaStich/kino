@@ -50,7 +50,7 @@
 
 ### Windows Installer (Recommended)
 
-Download **`Kino-0.1.0-setup.exe`** (~61 MB) from the [latest release](https://github.com/PacostaStich/kino/releases/latest) and run it. FFmpeg is bundled, no administrator privileges are required, and nothing is added to your system `PATH`.
+Download **`Kino-<version>-setup.exe`** (~61 MB) from the [latest release](https://github.com/PacostaStich/kino/releases/latest) and run it. FFmpeg is bundled, no administrator privileges are required, and nothing is added to your system `PATH`.
 
 ### Build from Source
 
