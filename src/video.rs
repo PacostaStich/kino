@@ -1,18 +1,17 @@
 use crate::audio::{MAX_SPEED, MIN_SPEED};
-use crate::probe::{hidden_command, VideoInfo, MAX_VIDEO_WIDTH};
-use std::io::Read;
+use crate::ffmpeg_ffi::VideoContext;
+use crate::probe::VideoInfo;
 use std::path::Path;
-use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 const MAX_DISPLAY_FPS: f64 = 60.0;
 const FAST_SPEED_MAX_DISPLAY_FPS: f64 = 30.0;
 
-/// Calcola il framerate (nel tempo del media) da chiedere a ffmpeg per evitare di
-/// decodificare/convertire in RGBA più frame reali di quanti lo schermo possa mostrare.
+/// Calcola il framerate (nel tempo del media) da produrre per evitare di
+/// decodificare/caricare più frame reali di quanti lo schermo possa mostrare.
 pub fn effective_media_fps(source_fps: f64, speed: f64) -> f64 {
     let source = source_fps.clamp(1.0, 240.0);
     let spd = speed.clamp(MIN_SPEED, MAX_SPEED);
@@ -25,17 +24,60 @@ pub fn effective_media_fps(source_fps: f64, speed: f64) -> f64 {
     source.min(target_display_fps / spd).max(1.0)
 }
 
+/// Mantiene la risoluzione nativa del video (garantendo dimensioni pari per NV12)
+/// e scala solo se supera il limite hardware della texture GPU (`max_texture_side`).
+pub fn compute_decode_dimensions(
+    width: u32,
+    height: u32,
+    max_texture_side: Option<u32>,
+) -> (u32, u32, bool) {
+    let even_w = ((width + 1) / 2) * 2;
+    let even_h = ((height + 1) / 2) * 2;
+    let Some(limit) = max_texture_side.filter(|&l| l >= 2) else {
+        let needs_scale = even_w != width || even_h != height;
+        return (even_w.max(2), even_h.max(2), needs_scale);
+    };
+    let max_dim = width.max(height);
+    if max_dim <= limit {
+        let needs_scale = even_w != width || even_h != height;
+        return (even_w.max(2), even_h.max(2), needs_scale);
+    }
+    let scale = (limit as f64) / (max_dim as f64);
+    let even_limit = ((limit / 2) * 2).max(2);
+    let round_even = |v: f64| -> u32 {
+        let r = v.round() as u32;
+        (((r + 1) / 2) * 2).clamp(2, even_limit)
+    };
+    (
+        round_even((width as f64) * scale),
+        round_even((height as f64) * scale),
+        true,
+    )
+}
+
 pub struct VideoFrame {
     pub width: usize,
     pub height: usize,
-    pub rgba: Vec<u8>,
+    /// Frame in formato NV12 (piano Y: `width * height`, piano UV: `width * height / 2`).
+    pub nv12: Vec<u8>,
     pub pts_secs: f64,
+    recycle: Option<SyncSender<Vec<u8>>>,
+}
+
+impl Drop for VideoFrame {
+    fn drop(&mut self) {
+        if let Some(tx) = self.recycle.take() {
+            let buf = std::mem::take(&mut self.nv12);
+            if !buf.is_empty() {
+                let _ = tx.try_send(buf);
+            }
+        }
+    }
 }
 
 pub struct VideoDecoder {
     rx: Receiver<VideoFrame>,
     stop_flag: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<Child>>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -45,80 +87,67 @@ impl VideoDecoder {
         info: &VideoInfo,
         start_secs: f64,
         speed: f64,
+        max_texture_side: Option<u32>,
     ) -> Result<Self, String> {
-        let width = info.output_width as usize;
-        let height = info.output_height as usize;
-        let frame_bytes = width * height * 4;
+        let (out_w, out_h, _) =
+            compute_decode_dimensions(info.width, info.height, max_texture_side);
+        let width = out_w as usize;
+        let height = out_h as usize;
+        let frame_bytes = width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(3))
+            .map(|n| n / 2)
+            .ok_or_else(|| "Video frame dimensions overflow buffer size.".to_string())?;
         let media_fps = effective_media_fps(info.fps, speed);
+        let step_secs = if media_fps + 0.01 < info.fps {
+            1.0 / media_fps
+        } else {
+            0.0
+        };
 
-        let mut cmd = hidden_command("ffmpeg");
-        cmd.args(["-hide_banner", "-loglevel", "error"]);
-        if start_secs > 0.001 {
-            cmd.args(["-ss", &format!("{start_secs:.3}")]);
-        }
-        cmd.arg("-i")
-            .arg(path)
-            .args(["-map", "0:v:0", "-an", "-sn", "-dn"]);
+        let mut ctx = VideoContext::open(path, start_secs, out_w, out_h, true)?;
 
-        // `fps` prima di `scale` così ffmpeg scarta i frame in eccesso prima di scalare e convertire in RGBA
-        let mut vf = format!("fps={media_fps:.6}");
-        if info.needs_scale {
-            vf.push_str(&format!(",scale={MAX_VIDEO_WIDTH}:-2"));
-        }
-        cmd.args(["-vf", &vf]);
-
-        cmd.args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to launch ffmpeg video: {e}"))?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "ffmpeg video stdout pipe unavailable.".to_string())?;
-
-        let (tx, rx) = mpsc::sync_channel::<VideoFrame>(4);
+        let (tx, rx) = mpsc::sync_channel::<VideoFrame>(2);
+        let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(4);
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(Some(child)));
-
         let stop_clone = Arc::clone(&stop_flag);
-        let child_clone = Arc::clone(&child_slot);
 
         let worker = thread::spawn(move || {
-            let mut frame_index: u64 = 0;
+            let mut next_min_pts = start_secs.max(0.0);
 
             while !stop_clone.load(Ordering::Relaxed) {
-                let mut buf = vec![0u8; frame_bytes];
-                if stdout.read_exact(&mut buf).is_err() {
-                    break;
-                }
-
-                let frame = VideoFrame {
-                    width,
-                    height,
-                    rgba: buf,
-                    pts_secs: start_secs + (frame_index as f64) / media_fps,
+                let mut buf = match free_rx.try_recv() {
+                    Ok(mut recycled) if recycled.len() == frame_bytes => {
+                        recycled.resize(frame_bytes, 0);
+                        recycled
+                    }
+                    _ => vec![0u8; frame_bytes],
                 };
-                frame_index += 1;
 
-                if tx.send(frame).is_err() {
-                    break;
+                match ctx.read_nv12(&mut buf, next_min_pts) {
+                    Ok(Some(pts)) => {
+                        if step_secs > 0.0 {
+                            next_min_pts = pts + step_secs;
+                        }
+                        let frame = VideoFrame {
+                            width,
+                            height,
+                            nv12: buf,
+                            pts_secs: pts,
+                            recycle: Some(free_tx.clone()),
+                        };
+                        if tx.send(frame).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
                 }
-            }
-
-            if let Some(mut c) = child_clone.lock().unwrap().take() {
-                let _ = c.kill();
-                let _ = c.wait();
             }
         });
 
         Ok(Self {
             rx,
             stop_flag,
-            child: child_slot,
             worker: Some(worker),
         })
     }
@@ -129,10 +158,6 @@ impl VideoDecoder {
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
-        if let Some(mut c) = self.child.lock().unwrap().take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
         // Svuota il canale per sbloccare un eventuale `tx.send()` sul worker
         while self.rx.try_recv().is_ok() {}
         if let Some(handle) = self.worker.take() {
@@ -161,5 +186,15 @@ mod tests {
         assert!((effective_media_fps(30.0, 2.0) - 15.0).abs() < 1e-6);
         assert!((effective_media_fps(30.0, 4.0) - 7.5).abs() < 1e-6);
         assert!((effective_media_fps(24.0, 4.0) - 6.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn keeps_native_resolution_and_clamps_only_above_gpu_limit() {
+        assert_eq!(compute_decode_dimensions(3840, 2160, None), (3840, 2160, false));
+        assert_eq!(compute_decode_dimensions(3840, 2160, Some(8192)), (3840, 2160, false));
+        assert_eq!(compute_decode_dimensions(2560, 1440, Some(16384)), (2560, 1440, false));
+        assert_eq!(compute_decode_dimensions(7680, 4320, Some(4096)), (4096, 2304, true));
+        assert_eq!(compute_decode_dimensions(2160, 3840, Some(2048)), (1152, 2048, true));
+        assert_eq!(compute_decode_dimensions(853, 480, None), (854, 480, true));
     }
 }

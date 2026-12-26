@@ -4,6 +4,16 @@ All notable changes to Kino are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-26
+
+### Added
+- **Built-in subtitles support** — Load external subtitle files (SRT, WebVTT, ASS/SSA) or select text subtitle tracks embedded inside video files, with adjustable text size and quick toggle (`C`).
+
+### Changed
+- **Native resolution playback** — Videos wider than `1920px` (such as 1440p, 4K, and ultrawide files) now play at their original resolution instead of being scaled down.
+- **Much lower memory usage and smoother playback** — Hardware-accelerated video decoding is enabled automatically on supported graphics cards (with automatic fallback when needed), and playback runs directly inside Kino without spawning separate background helper programs.
+- **Simpler Windows installer** — No separate media executables (`ffmpeg.exe` / `ffprobe.exe`) are needed anymore; only the required runtime libraries are included alongside the app.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

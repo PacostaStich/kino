@@ -30,6 +30,6 @@ When reporting an issue, please include:
 
 ## Scope & External Dependencies
 
-- Kino plays media files by launching your locally installed `ffmpeg` and `ffprobe` executables. Vulnerabilities inside FFmpeg itself, media codecs, or system audio drivers should be reported to their respective upstream projects (for example, the [FFmpeg security page](https://ffmpeg.org/security.html)).
-- Keep your system FFmpeg installation up to date to reduce exposure when opening untrusted media files.
+- Kino bundles shared FFmpeg media libraries directly alongside the executable instead of launching external `ffmpeg` or `ffprobe` programs. Vulnerabilities inside FFmpeg itself, media codecs, or system audio drivers should be reported to their respective upstream projects (for example, the [FFmpeg security page](https://ffmpeg.org/security.html)).
+- Keeping Kino updated ensures you receive the latest bundled media library updates when opening untrusted media files.
 - Kino does not collect telemetry, create user accounts, or make outbound network requests on its own.

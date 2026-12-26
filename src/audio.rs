@@ -1,9 +1,7 @@
-use crate::probe::hidden_command;
+use crate::ffmpeg_ffi::AudioContext;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
-use std::io::Read;
 use std::path::Path;
-use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -42,24 +40,6 @@ impl EqBands {
     pub fn is_flat(&self) -> bool {
         self.bass_db.abs() < 0.05 && self.mid_db.abs() < 0.05 && self.treble_db.abs() < 0.05
     }
-}
-
-pub fn atempo_filter_chain(speed: f64) -> Option<String> {
-    let mut s = speed.clamp(MIN_SPEED, MAX_SPEED);
-    if (s - 1.0).abs() < 1e-4 {
-        return None;
-    }
-    let mut filters = Vec::new();
-    while s > 2.0 + 1e-4 {
-        filters.push("atempo=2.0".to_string());
-        s /= 2.0;
-    }
-    while s < 0.5 - 1e-4 {
-        filters.push("atempo=0.5".to_string());
-        s /= 0.5;
-    }
-    filters.push(format!("atempo={s:.4}"));
-    Some(filters.join(","))
 }
 
 #[derive(Clone, Copy)]
@@ -268,6 +248,74 @@ impl SharedAudio {
     }
 }
 
+/// Time-stretcher OLA con finestra Hann per variare la velocità (0.5x–4.0x)
+/// preservando il pitch naturale senza dipendere da libavfilter.
+struct OlaTimeStretcher {
+    channels: usize,
+    win_frames: usize,
+    out_hop: usize,
+    in_hop_f: f64,
+    in_pos: f64,
+    window: Vec<f32>,
+    in_buf: Vec<f32>,
+    overlap: Vec<f32>,
+}
+
+impl OlaTimeStretcher {
+    fn new(sample_rate: u32, channels: usize, speed: f64) -> Self {
+        let win_frames = ((sample_rate as usize * 24) / 1000).clamp(256, 2048) & !1;
+        let out_hop = win_frames / 2;
+        let window: Vec<f32> = (0..win_frames)
+            .map(|i| {
+                0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / win_frames as f32).cos())
+            })
+            .collect();
+        Self {
+            channels: channels.max(1),
+            win_frames,
+            out_hop,
+            in_hop_f: out_hop as f64 * speed.clamp(MIN_SPEED, MAX_SPEED),
+            in_pos: 0.0,
+            window,
+            in_buf: Vec::with_capacity(win_frames * channels.max(1) * 4),
+            overlap: vec![0.0; out_hop * channels.max(1)],
+        }
+    }
+
+    fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        out.clear();
+        self.in_buf.extend_from_slice(input);
+        let ch = self.channels;
+        let win_s = self.win_frames * ch;
+        let hop_s = self.out_hop * ch;
+
+        while (self.in_pos as usize) * ch + win_s <= self.in_buf.len() {
+            let start = (self.in_pos as usize) * ch;
+            for f in 0..self.out_hop {
+                let w0 = self.window[f];
+                let w1 = self.window[f + self.out_hop];
+                let b0 = start + f * ch;
+                let b1 = start + (f + self.out_hop) * ch;
+                let ov = f * ch;
+                for c in 0..ch {
+                    out.push(self.overlap[ov + c] + self.in_buf[b0 + c] * w0);
+                    self.overlap[ov + c] = self.in_buf[b1 + c] * w1;
+                }
+            }
+            self.in_pos += self.in_hop_f;
+            let drop_frames = self.in_pos as usize;
+            if drop_frames >= self.win_frames {
+                let drop_s = drop_frames * ch;
+                if drop_s <= self.in_buf.len() {
+                    self.in_buf.drain(..drop_s);
+                    self.in_pos -= drop_frames as f64;
+                }
+            }
+            let _ = hop_s;
+        }
+    }
+}
+
 pub struct AudioEngine {
     _stream: cpal::Stream,
     sample_rate: u32,
@@ -276,7 +324,6 @@ pub struct AudioEngine {
     start_secs: f64,
     speed: f64,
     stop_flag: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<Child>>>,
     reader_thread: Option<JoinHandle<()>>,
 }
 
@@ -319,7 +366,6 @@ impl AudioEngine {
             start_secs: 0.0,
             speed: 1.0,
             stop_flag: Arc::new(AtomicBool::new(false)),
-            child: Arc::new(Mutex::new(None)),
             reader_thread: None,
         })
     }
@@ -335,78 +381,33 @@ impl AudioEngine {
         self.shared.eof.store(false, Ordering::Relaxed);
         self.shared.buffer.lock().unwrap().clear();
 
+        let mut ctx = AudioContext::open(path, self.start_secs, self.sample_rate, self.channels)?;
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-
-        let mut cmd = hidden_command("ffmpeg");
-        cmd.args(["-hide_banner", "-loglevel", "error"]);
-        if self.start_secs > 0.001 {
-            cmd.args(["-ss", &format!("{:.3}", self.start_secs)]);
-        }
-        cmd.arg("-i")
-            .arg(path)
-            .args(["-map", "0:a:0", "-vn", "-sn", "-dn"]);
-        if let Some(af) = atempo_filter_chain(self.speed) {
-            cmd.args(["-af", &af]);
-        }
-        cmd.args([
-                "-ac",
-                &self.channels.to_string(),
-                "-ar",
-                &self.sample_rate.to_string(),
-                "-f",
-                "f32le",
-                "pipe:1",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to launch ffmpeg audio: {e}"))?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "ffmpeg audio stdout pipe unavailable.".to_string())?;
-
-        *child_slot.lock().unwrap() = Some(child);
-
         let shared_clone = Arc::clone(&self.shared);
         let stop_clone = Arc::clone(&stop_flag);
-        let child_clone = Arc::clone(&child_slot);
+        let sample_rate = self.sample_rate;
+        let channels = self.channels as usize;
+        let spd = self.speed;
 
         let handle = thread::spawn(move || {
-            let mut raw = vec![0u8; 16_384];
-            let mut leftover: Vec<u8> = Vec::with_capacity(4);
+            let mut raw = vec![0.0_f32; 4_096 * channels.max(1)];
+            let mut stretched: Vec<f32> = Vec::new();
+            let mut ola = if (spd - 1.0).abs() >= 1e-4 {
+                Some(OlaTimeStretcher::new(sample_rate, channels, spd))
+            } else {
+                None
+            };
 
             while !stop_clone.load(Ordering::Relaxed) {
-                match stdout.read(&mut raw) {
-                    Ok(0) => break,
+                match ctx.read_f32(&mut raw) {
+                    Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let mut offset = 0;
-                        let mut samples = Vec::with_capacity((n + leftover.len()) / 4);
-
-                        if !leftover.is_empty() {
-                            while leftover.len() < 4 && offset < n {
-                                leftover.push(raw[offset]);
-                                offset += 1;
-                            }
-                            if leftover.len() == 4 {
-                                let b = [leftover[0], leftover[1], leftover[2], leftover[3]];
-                                samples.push(f32::from_le_bytes(b));
-                                leftover.clear();
-                            }
-                        }
-
-                        let chunks = raw[offset..n].chunks_exact(4);
-                        let rem = chunks.remainder();
-                        for chunk in chunks {
-                            samples.push(f32::from_le_bytes([
-                                chunk[0], chunk[1], chunk[2], chunk[3],
-                            ]));
-                        }
-                        leftover.extend_from_slice(rem);
+                        let samples: &[f32] = if let Some(st) = &mut ola {
+                            st.process(&raw[..n], &mut stretched);
+                            &stretched
+                        } else {
+                            &raw[..n]
+                        };
 
                         // Push con backpressure su Condvar (0 wake-up in pausa)
                         let mut idx = 0;
@@ -422,19 +423,13 @@ impl AudioEngine {
                             }
                         }
                     }
-                    Err(_) => break,
                 }
             }
 
             shared_clone.eof.store(true, Ordering::Relaxed);
-            if let Some(mut c) = child_clone.lock().unwrap().take() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
         });
 
         self.stop_flag = stop_flag;
-        self.child = child_slot;
         self.reader_thread = Some(handle);
         Ok(())
     }
@@ -445,10 +440,6 @@ impl AudioEngine {
         {
             let _guard = self.shared.buffer.lock().unwrap();
             self.shared.space_cv.notify_all();
-        }
-        if let Some(mut c) = self.child.lock().unwrap().take() {
-            let _ = c.kill();
-            let _ = c.wait();
         }
         if let Some(handle) = self.reader_thread.take() {
             let _ = handle.join();
@@ -611,19 +602,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_atempo_filter_chains() {
-        assert_eq!(atempo_filter_chain(1.0), None);
-        assert_eq!(atempo_filter_chain(0.5).as_deref(), Some("atempo=0.5000"));
-        assert_eq!(atempo_filter_chain(1.5).as_deref(), Some("atempo=1.5000"));
-        assert_eq!(atempo_filter_chain(2.0).as_deref(), Some("atempo=2.0000"));
-        assert_eq!(
-            atempo_filter_chain(3.0).as_deref(),
-            Some("atempo=2.0,atempo=1.5000")
-        );
-        assert_eq!(
-            atempo_filter_chain(4.0).as_deref(),
-            Some("atempo=2.0,atempo=2.0000")
-        );
+    fn ola_time_stretcher_scales_duration() {
+        let input: Vec<f32> = (0..48_000 * 2).map(|i| ((i as f32) * 0.01).sin()).collect();
+        let mut out_fast = Vec::new();
+        let mut fast = OlaTimeStretcher::new(48_000, 2, 2.0);
+        fast.process(&input, &mut out_fast);
+        let ratio = out_fast.len() as f64 / input.len() as f64;
+        assert!((ratio - 0.5).abs() < 0.05, "ratio 2x inatteso: {ratio}");
     }
 
     #[test]

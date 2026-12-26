@@ -691,6 +691,20 @@ fn render_appearance_tab(
             }
         },
     );
+
+    setting_row(
+        ui,
+        row_w,
+        180.0,
+        "Subtitle size",
+        "Text scale for subtitle overlays",
+        |ui| {
+            let options = [(0.85_f32, "Small"), (1.0, "Normal"), (1.25, "Large")];
+            if segmented_chips(ui, "sub_size", &options, &mut settings.subtitle_size) {
+                outcome.changed = true;
+            }
+        },
+    );
 }
 
 fn render_credits_tab(
@@ -779,7 +793,7 @@ fn render_credits_tab(
         ui.add_space(8.0);
         ui.label(
             egui::RichText::new(
-                "Shortcuts: Space (Play/Pause)  •  ←/→ (Skip)  •  ↑/↓ (Volume)  •  M (Mute)  •  F (Fullscreen)  •  O (Open)  •  , (Settings)",
+                "Shortcuts: Space (Play/Pause)  •  ←/→ (Skip)  •  ↑/↓ (Volume)  •  M (Mute)  •  C (Subtitles)  •  F (Fullscreen)  •  O (Open)  •  , (Settings)",
             )
             .size(12.0)
             .color(TEXT_SECONDARY),

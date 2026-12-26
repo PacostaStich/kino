@@ -2,11 +2,14 @@ use crate::audio::{EqBands, EQ_MAX_DB, EQ_MIN_DB, MAX_SPEED, MIN_SPEED};
 use crate::player::{format_time, Player, PlayerState};
 use crate::settings::AppSettings;
 use crate::settings_ui::{render_settings_modal, SettingsTab};
+use crate::subtitles::{is_subtitle_file, SubtitleManager};
+use crate::video_renderer::Nv12GlRenderer;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Id, Layout, Pos2, Rect, Sense, Shadow, Stroke, StrokeKind,
     Vec2,
 };
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // Palette Cinema Obsidian + Kino Orange
@@ -250,19 +253,31 @@ fn show_frosted_glass_pill<R>(
     inner
 }
 
-/// Genera una versione compatta e molto sfocata (64x36) del frame video per il Frosted Glass.
-fn make_frosted_backdrop_image(rgba: &[u8], src_w: usize, src_h: usize) -> egui::ColorImage {
+/// Genera una versione compatta e molto sfocata (64x36) dal frame NV12 per il Frosted Glass.
+fn make_frosted_backdrop_image(nv12: &[u8], src_w: usize, src_h: usize) -> egui::ColorImage {
     const W: usize = 64;
     const H: usize = 36;
     let mut buf = vec![[0.0_f32; 3]; W * H];
 
-    if src_w > 0 && src_h > 0 && rgba.len() >= src_w * src_h * 4 {
+    let y_len = src_w * src_h;
+    let uv_w = src_w / 2;
+    let uv_h = src_h / 2;
+    if src_w >= 2 && src_h >= 2 && nv12.len() >= y_len + uv_w * uv_h * 2 {
         for y in 0..H {
             let sy = (y * src_h / H).min(src_h - 1);
+            let uvy = (sy / 2).min(uv_h - 1);
             for x in 0..W {
                 let sx = (x * src_w / W).min(src_w - 1);
-                let idx = (sy * src_w + sx) * 4;
-                buf[y * W + x] = [rgba[idx] as f32, rgba[idx + 1] as f32, rgba[idx + 2] as f32];
+                let uvx = (sx / 2).min(uv_w - 1);
+                let yv = (nv12[sy * src_w + sx] as f32 - 16.0) * (255.0 / 219.0);
+                let uv_idx = y_len + (uvy * uv_w + uvx) * 2;
+                let u = (nv12[uv_idx] as f32 - 128.0) * (255.0 / 224.0);
+                let v = (nv12[uv_idx + 1] as f32 - 128.0) * (255.0 / 224.0);
+                buf[y * W + x] = [
+                    (yv + 1.5748 * v).clamp(0.0, 255.0),
+                    (yv - 0.1873 * u - 0.4681 * v).clamp(0.0, 255.0),
+                    (yv + 1.8556 * u).clamp(0.0, 255.0),
+                ];
             }
         }
     }
@@ -317,6 +332,7 @@ enum HudPopover {
     None,
     Speed,
     Equalizer,
+    Subtitles,
 }
 
 struct CenterFeedback {
@@ -326,13 +342,15 @@ struct CenterFeedback {
 
 pub struct MediaPlayerApp {
     player: Player,
+    subtitles: SubtitleManager,
     settings: AppSettings,
     settings_open: bool,
     settings_tab: SettingsTab,
     hud_popover: HudPopover,
     last_hud_popover: HudPopover,
     speed_drag: Option<f64>,
-    video_texture: Option<egui::TextureHandle>,
+    video_renderer: Arc<Mutex<Nv12GlRenderer>>,
+    video_size: Option<(usize, usize)>,
     video_blur_texture: Option<egui::TextureHandle>,
     ambient_texture: Option<egui::TextureHandle>,
     last_video_rect: Option<Rect>,
@@ -354,10 +372,17 @@ pub struct MediaPlayerApp {
 }
 
 impl MediaPlayerApp {
-    pub fn new(ctx: &egui::Context, initial_file: Option<PathBuf>) -> Self {
+    pub fn new(
+        ctx: &egui::Context,
+        initial_file: Option<PathBuf>,
+        max_texture_side: Option<u32>,
+    ) -> Self {
         let now = Instant::now();
         let settings = AppSettings::load();
         let mut player = Player::new();
+        if let Some(max_side) = max_texture_side {
+            player.set_max_texture_side(max_side);
+        }
         player.set_volume(settings.default_volume);
         player.set_loop_playback(settings.loop_playback);
 
@@ -385,13 +410,15 @@ impl MediaPlayerApp {
             };
         let mut app = Self {
             player,
+            subtitles: SubtitleManager::new(),
             settings,
             settings_open: false,
             settings_tab: SettingsTab::Playback,
             hud_popover: HudPopover::None,
             last_hud_popover: HudPopover::None,
             speed_drag: None,
-            video_texture: None,
+            video_renderer: Arc::new(Mutex::new(Nv12GlRenderer::new())),
+            video_size: None,
             video_blur_texture: None,
             ambient_texture: None,
             last_video_rect: None,
@@ -428,7 +455,7 @@ impl MediaPlayerApp {
     }
 
     fn trigger_feedback(&mut self, kind: FeedbackKind) {
-        if self.settings.show_center_feedback && self.video_texture.is_some() {
+        if self.settings.show_center_feedback && self.video_size.is_some() {
             self.feedback = Some(CenterFeedback {
                 kind,
                 started: Instant::now(),
@@ -439,18 +466,26 @@ impl MediaPlayerApp {
 
     fn open_file(&mut self, path: PathBuf) {
         self.home_enter_at = None;
-        self.video_texture = None;
+        self.video_size = None;
+        self.video_renderer.lock().unwrap().clear();
         self.video_blur_texture = None;
         self.last_video_rect = None;
         self.scrub_value = None;
         self.last_activity = Instant::now();
         self.player.open(path, self.settings.autoplay_on_open);
+        if let Some(info) = self.player.media().cloned() {
+            self.subtitles.reset_for_media(&info);
+        } else {
+            self.subtitles.clear();
+        }
         self.play_morph = if self.player.is_playing() { 1.0 } else { 0.0 };
     }
 
     fn return_to_home(&mut self, ctx: &egui::Context) {
         self.player.close();
-        self.video_texture = None;
+        self.subtitles.clear();
+        self.video_size = None;
+        self.video_renderer.lock().unwrap().clear();
         self.video_blur_texture = None;
         self.last_video_rect = None;
         self.scrub_value = None;
@@ -474,6 +509,18 @@ impl MediaPlayerApp {
             .pick_file()
         {
             self.open_file(path);
+        }
+    }
+
+    fn pick_and_load_subtitle(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Kino — Load subtitle file")
+            .add_filter("Subtitles", &["srt", "vtt", "ass", "ssa"])
+            .pick_file()
+        {
+            let media_path = self.player.media().map(|m| m.path.as_path());
+            let _ = self.subtitles.load_external_file(path, media_path);
+            self.last_activity = Instant::now();
         }
     }
 
@@ -511,7 +558,13 @@ impl MediaPlayerApp {
     fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if let Some(path) = dropped.into_iter().find_map(|f| f.path) {
-            self.open_file(path);
+            if self.player.media().is_some() && is_subtitle_file(&path) {
+                let media_path = self.player.media().map(|m| m.path.as_path());
+                let _ = self.subtitles.load_external_file(path, media_path);
+                self.last_activity = Instant::now();
+            } else {
+                self.open_file(path);
+            }
         }
     }
 
@@ -523,6 +576,7 @@ impl MediaPlayerApp {
         let mut seek_delta: Option<f64> = None;
         let mut vol_delta: Option<f32> = None;
         let mut toggle_mute = false;
+        let mut toggle_subtitles = false;
         let mut toggle_fs = false;
         let mut open_dialog = false;
         let mut toggle_settings = false;
@@ -563,6 +617,9 @@ impl MediaPlayerApp {
             if i.key_pressed(egui::Key::M) {
                 toggle_mute = true;
             }
+            if i.key_pressed(egui::Key::C) {
+                toggle_subtitles = true;
+            }
             if i.key_pressed(egui::Key::F) {
                 toggle_fs = true;
             }
@@ -602,6 +659,10 @@ impl MediaPlayerApp {
                 self.player.volume()
             };
             self.trigger_feedback(FeedbackKind::Volume(eff));
+        }
+        if toggle_subtitles && self.player.media().is_some() {
+            self.subtitles.toggle();
+            self.last_activity = Instant::now();
         }
         if toggle_fs {
             self.toggle_fullscreen(ctx);
@@ -716,7 +777,7 @@ impl MediaPlayerApp {
                 ui.painter().rect_filled(outer_rect, corner_radius, BG_CINEMA);
 
                 let is_audio_only = self.player.media().is_some()
-                    && self.video_texture.is_none()
+                    && self.video_size.is_none()
                     && !matches!(self.player.state(), PlayerState::Error(_));
                 if is_audio_only {
                     self.paint_audio_ambient_gradients(ui, ctx, outer_rect, corner_radius);
@@ -745,21 +806,31 @@ impl MediaPlayerApp {
                 self.last_video_rect = None;
                 if let PlayerState::Error(err) = self.player.state().clone() {
                     self.render_error_card(ctx, &err);
-                } else if let Some(tex) = &self.video_texture {
+                } else if let Some((vw, vh)) = self.video_size {
                     let avail = full_rect.size();
-                    let tex_size = tex.size_vec2();
+                    let tex_size = Vec2::new(vw as f32, vh as f32);
                     let scale = (avail.x / tex_size.x).min(avail.y / tex_size.y).max(0.01);
                     let display_size = tex_size * scale;
                     let img_rect = Rect::from_center_size(full_rect.center(), display_size);
                     self.last_video_rect = Some(img_rect);
-                    ui.put(
-                        img_rect,
-                        egui::Image::new(egui::load::SizedTexture::new(tex.id(), display_size)),
-                    );
+                    let renderer = Arc::clone(&self.video_renderer);
+                    ui.painter().add(egui::PaintCallback {
+                        rect: img_rect,
+                        callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+                            move |_info, painter| {
+                                renderer.lock().unwrap().paint(painter.gl());
+                            },
+                        )),
+                    });
                 } else if let Some(info) = self.player.media().cloned() {
                     self.render_audio_stage(ctx, &info);
                 } else {
                     self.render_welcome_stage(ctx);
+                }
+
+                // Overlay sottotitoli sopra il video (spostato in alto quando l'HUD è visibile)
+                if self.video_size.is_some() {
+                    self.render_subtitles_overlay(ui, self.last_video_rect.unwrap_or(full_rect));
                 }
 
                 // Title bar trasparente sopra ai gradienti dell'app
@@ -768,7 +839,7 @@ impl MediaPlayerApp {
                 }
 
                 // Animazione feedback centrale solo su video (in solo audio c'è già la card centrale)
-                if self.video_texture.is_some() {
+                if self.video_size.is_some() {
                     if let Some(fb) = &self.feedback {
                         draw_center_feedback(ui.painter(), full_rect.center(), fb);
                     }
@@ -1270,6 +1341,11 @@ impl MediaPlayerApp {
             self.hud_popover == HudPopover::Equalizer,
             0.15,
         );
+        let sub_pop_t = ctx.animate_bool_with_time(
+            Id::new("kino_pop_sub_open"),
+            self.hud_popover == HudPopover::Subtitles,
+            0.15,
+        );
 
         let visible_popover = if self.hud_popover != HudPopover::None {
             self.hud_popover
@@ -1279,6 +1355,7 @@ impl MediaPlayerApp {
         let pop_t = match visible_popover {
             HudPopover::Speed => speed_pop_t,
             HudPopover::Equalizer => eq_pop_t,
+            HudPopover::Subtitles => sub_pop_t,
             HudPopover::None => 0.0,
         };
 
@@ -1343,6 +1420,7 @@ impl MediaPlayerApp {
                     .show(ui, |ui| match popover {
                         HudPopover::Speed => self.render_speed_popover(ui, pop_alpha),
                         HudPopover::Equalizer => self.render_eq_popover(ui, pop_alpha),
+                        HudPopover::Subtitles => self.render_subtitles_popover(ui, pop_alpha),
                         HudPopover::None => {}
                     });
                 let mut shapes = build_frosted_glass_shapes(
@@ -1586,6 +1664,164 @@ impl MediaPlayerApp {
         }
     }
 
+    fn render_subtitles_overlay(&self, ui: &mut egui::Ui, stage_rect: Rect) {
+        let pos = self.scrub_value.unwrap_or_else(|| self.player.position_secs());
+        let Some(text) = self.subtitles.active_text(pos) else {
+            return;
+        };
+
+        let base_size = (stage_rect.height() * 0.042).clamp(16.0, 34.0);
+        let font_size = (base_size * self.settings.subtitle_size).clamp(13.0, 44.0);
+        let max_w = (stage_rect.width() * 0.82).max(200.0);
+
+        let mut job = egui::text::LayoutJob::default();
+        job.halign = Align::Center;
+        job.wrap.max_width = max_w;
+        job.append(
+            &text,
+            0.0,
+            egui::TextFormat {
+                font_id: font_semibold(font_size),
+                color: ACCENT_ICE,
+                ..Default::default()
+            },
+        );
+
+        let painter = ui.painter();
+        let galley = painter.layout_job(job);
+        let text_size = galley.size();
+        let pad = Vec2::new(14.0, 7.0);
+        let box_size = text_size + pad * 2.0;
+
+        let base_margin = (stage_rect.height() * 0.055).clamp(22.0, 52.0);
+        let hud_lift = smoothstep(self.hud_alpha) * 104.0;
+        let bottom_y = (stage_rect.bottom() - base_margin.max(18.0 + hud_lift))
+            .max(stage_rect.top() + box_size.y + 12.0);
+        let center_x = stage_rect.center().x;
+        let bg_rect = Rect::from_min_size(
+            Pos2::new(center_x - box_size.x * 0.5, bottom_y - box_size.y),
+            box_size,
+        );
+
+        painter.rect_filled(
+            bg_rect,
+            CornerRadius::same(10),
+            Color32::from_rgba_unmultiplied(8, 10, 15, 192),
+        );
+        // LayoutJob con halign=Center posiziona il testo rispetto a pos.x come asse centrale
+        let text_pos = Pos2::new(center_x, bg_rect.top() + pad.y);
+        painter.galley(text_pos, galley, ACCENT_ICE);
+    }
+
+    fn render_subtitles_popover(&mut self, ui: &mut egui::Ui, alpha: f32) {
+        let card_w = 248.0;
+        ui.set_width(card_w);
+        let mut load_clicked = false;
+        let mut selected: Option<Option<usize>> = None;
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(card_w, 24.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                let (title_rect, _) = ui.allocate_exact_size(Vec2::new(90.0, 24.0), Sense::hover());
+                paint_ink_centered_text(
+                    ui.painter(),
+                    title_rect,
+                    egui::Align2::LEFT_CENTER,
+                    "Subtitles".to_owned(),
+                    font_semibold(13.0),
+                    with_alpha(TEXT_PRIMARY, alpha),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if compact_chip(ui, Id::new("sub_load_btn"), "Load...", false, alpha, 56.0)
+                        .clicked()
+                    {
+                        load_clicked = true;
+                    }
+                });
+            },
+        );
+
+        ui.add_space(8.0);
+
+        let active_idx = self.subtitles.active_index();
+        let is_loading = self.subtitles.is_loading();
+        let track_labels: Vec<(usize, String)> = self
+            .subtitles
+            .tracks()
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (i, t.label.clone()))
+            .collect();
+
+        egui::ScrollArea::vertical()
+            .id_salt("kino_sub_tracks_scroll")
+            .max_height(210.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.set_width(card_w);
+                ui.spacing_mut().item_spacing.y = 4.0;
+
+                if subtitle_track_row(
+                    ui,
+                    Id::new("sub_track_off"),
+                    "Off",
+                    active_idx.is_none(),
+                    false,
+                    card_w,
+                    alpha,
+                )
+                .clicked()
+                {
+                    selected = Some(None);
+                }
+
+                for (idx, label) in &track_labels {
+                    let is_active = active_idx == Some(*idx);
+                    let row_loading = is_active && is_loading;
+                    if subtitle_track_row(
+                        ui,
+                        Id::new(("sub_track", *idx)),
+                        label,
+                        is_active,
+                        row_loading,
+                        card_w,
+                        alpha,
+                    )
+                    .clicked()
+                    {
+                        selected = Some(Some(*idx));
+                    }
+                }
+            });
+
+        if track_labels.is_empty() {
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("No subtitle tracks detected.\nLoad or drop .srt, .vtt or .ass")
+                    .size(11.5)
+                    .color(with_alpha(TEXT_MUTED, alpha)),
+            );
+        }
+
+        if let Some(err) = self.subtitles.last_error() {
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(err)
+                    .size(11.5)
+                    .color(with_alpha(ERROR_CORAL, alpha)),
+            );
+        }
+
+        if let Some(choice) = selected {
+            self.subtitles.select_track(choice);
+            self.last_activity = Instant::now();
+        }
+        if load_clicked {
+            self.pick_and_load_subtitle();
+        }
+    }
+
     fn render_timeline_row(&mut self, ui: &mut egui::Ui, row_w: f32, alpha: f32) {
         let duration = self.player.duration_secs();
         let current = self.player.position_secs();
@@ -1820,6 +2056,40 @@ impl MediaPlayerApp {
                             self.toggle_fullscreen(ctx);
                         }
 
+                        let sub_active = self.subtitles.active_index().is_some()
+                            || self.hud_popover == HudPopover::Subtitles;
+                        let sub_act_t = ctx.animate_bool_with_time(
+                            Id::new("btn_sub_act"),
+                            sub_active,
+                            0.16,
+                        );
+                        let sub_resp = icon_circle_button(
+                            ui,
+                            Id::new("btn_sub_hud"),
+                            30.0,
+                            false,
+                            alpha,
+                            |p, r, c| {
+                                let col = with_alpha(
+                                    lerp_color_rgb(c, ACCENT_GLOW, sub_act_t),
+                                    alpha,
+                                );
+                                draw_subtitles_icon(p, r, col);
+                            },
+                        )
+                        .on_hover_text("Subtitles (C) • Right-click to toggle");
+                        if sub_resp.clicked() {
+                            self.hud_popover = if self.hud_popover == HudPopover::Subtitles {
+                                HudPopover::None
+                            } else {
+                                HudPopover::Subtitles
+                            };
+                            self.last_activity = Instant::now();
+                        } else if sub_resp.secondary_clicked() {
+                            self.subtitles.toggle();
+                            self.last_activity = Instant::now();
+                        }
+
                         let eq_active =
                             !self.player.eq().is_flat() || self.hud_popover == HudPopover::Equalizer;
                         let eq_act_t = ctx.animate_bool_with_time(
@@ -2039,30 +2309,25 @@ impl eframe::App for MediaPlayerApp {
         self.handle_drag_and_drop(ctx);
         self.handle_shortcuts(ctx);
 
+        let sub_updated = self.subtitles.poll();
+
         if let Some(frame) = self.player.update() {
-            let blur_img = make_frosted_backdrop_image(&frame.rgba, frame.width, frame.height);
-            match &mut self.video_blur_texture {
-                Some(tex) => tex.set(blur_img, egui::TextureOptions::LINEAR),
-                None => {
-                    self.video_blur_texture = Some(ctx.load_texture(
-                        "video_frame_blur",
-                        blur_img,
-                        egui::TextureOptions::LINEAR,
-                    ));
+            if self.settings.frosted_blur {
+                let blur_img = make_frosted_backdrop_image(&frame.nv12, frame.width, frame.height);
+                match &mut self.video_blur_texture {
+                    Some(tex) => tex.set(blur_img, egui::TextureOptions::LINEAR),
+                    None => {
+                        self.video_blur_texture = Some(ctx.load_texture(
+                            "video_frame_blur",
+                            blur_img,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
                 }
             }
 
-            let image = egui::ColorImage::from_rgba_unmultiplied(
-                [frame.width, frame.height],
-                &frame.rgba,
-            );
-            match &mut self.video_texture {
-                Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
-                None => {
-                    self.video_texture =
-                        Some(ctx.load_texture("video_frame", image, egui::TextureOptions::LINEAR));
-                }
-            }
+            self.video_size = Some((frame.width, frame.height));
+            self.video_renderer.lock().unwrap().upload_frame(frame);
         }
 
         let hide_cursor = self.update_animations(ctx);
@@ -2104,10 +2369,18 @@ impl eframe::App for MediaPlayerApp {
 
         let needs_repaint = self.player.is_playing()
             || self.is_animating()
-            || self.player.needs_preview_frame();
+            || self.player.needs_preview_frame()
+            || self.subtitles.is_loading()
+            || sub_updated;
 
         if needs_repaint {
             ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl {
+            self.video_renderer.lock().unwrap().destroy(gl);
         }
     }
 }
@@ -2621,6 +2894,104 @@ fn draw_gear_icon(p: &egui::Painter, r: Rect, c: Color32) {
 
 fn draw_eq_icon(p: &egui::Painter, r: Rect, c: Color32) {
     draw_material_icon(p, r, "\u{e01d}", 18.0, c);
+}
+
+fn draw_subtitles_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    draw_material_icon(p, r, "\u{e048}", 18.0, c);
+}
+
+fn subtitle_track_row(
+    ui: &mut egui::Ui,
+    id: Id,
+    label: &str,
+    active: bool,
+    loading: bool,
+    width: f32,
+    alpha: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("h"), resp.hovered(), 0.14);
+    let active_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("a"), active, 0.16);
+    let p = ui.painter();
+
+    let idle_fill = Color32::from_rgba_unmultiplied(255, 255, 255, (10.0 + hover_t * 18.0) as u8);
+    let act_fill = Color32::from_rgba_unmultiplied(
+        ACCENT_ORANGE.r(),
+        ACCENT_ORANGE.g(),
+        ACCENT_ORANGE.b(),
+        (52.0 + hover_t * 22.0) as u8,
+    );
+    let fill = lerp_color_rgba(idle_fill, act_fill, active_t);
+    p.rect_filled(rect, CornerRadius::same(10), with_alpha(fill, alpha));
+
+    if active_t > 0.01 {
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(10),
+            Stroke::new(
+                1.0_f32,
+                with_alpha(
+                    Color32::from_rgba_unmultiplied(
+                        ACCENT_GLOW.r(),
+                        ACCENT_GLOW.g(),
+                        ACCENT_GLOW.b(),
+                        (130.0 * active_t) as u8,
+                    ),
+                    alpha,
+                ),
+            ),
+            StrokeKind::Inside,
+        );
+    }
+
+    let text_col = with_alpha(
+        lerp_color_rgb(
+            lerp_color_rgb(TEXT_PRIMARY, ACCENT_ICE, hover_t),
+            ACCENT_ICE,
+            active_t,
+        ),
+        alpha,
+    );
+    let right_reserve = if loading { 62.0 } else { 14.0 };
+    let max_text_w = (width - 14.0 - right_reserve).max(40.0);
+    let mut job = egui::text::LayoutJob::single_section(
+        label.to_owned(),
+        egui::TextFormat {
+            font_id: if active { font_semibold(12.0) } else { font_medium(12.0) },
+            color: text_col,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_text_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = p.layout_job(job);
+    let text_y = rect.center().y - galley.mesh_bounds.center().y;
+    p.galley(Pos2::new(rect.left() + 10.0, text_y), galley, text_col);
+
+    if loading {
+        let status_rect = Rect::from_min_max(
+            Pos2::new(rect.right() - 60.0, rect.top()),
+            Pos2::new(rect.right() - 10.0, rect.bottom()),
+        );
+        paint_ink_centered_text(
+            p,
+            status_rect,
+            egui::Align2::RIGHT_CENTER,
+            "Loading…".to_owned(),
+            font_medium(11.0),
+            with_alpha(ACCENT_GLOW, alpha),
+        );
+    }
+
+    resp
 }
 
 fn format_speed(speed: f64) -> String {

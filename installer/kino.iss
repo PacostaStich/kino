@@ -1,5 +1,5 @@
 #define MyAppName "Kino"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.1.1"
 #define MyAppPublisher "PacostaStich"
 #define MyAppURL "https://github.com/PacostaStich/kino"
 #define MyAppExeName "kino.exe"
@@ -40,8 +40,11 @@ Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignorevers
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 #ifdef FFMPEG_DIR
-Source: "{#FFMPEG_DIR}\bin\ffmpeg.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#FFMPEG_DIR}\bin\ffprobe.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#FFMPEG_DIR}\bin\avcodec-*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#FFMPEG_DIR}\bin\avformat-*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#FFMPEG_DIR}\bin\avutil-*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#FFMPEG_DIR}\bin\swresample-*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#FFMPEG_DIR}\bin\swscale-*.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#FFMPEG_DIR}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.ffmpeg.txt"; Flags: ignoreversion skipifsourcedoesntexist
 #endif
 

@@ -22,6 +22,8 @@ pub struct AppSettings {
     pub show_codec_badges: bool,
     /// Mostra icona di feedback animata al centro
     pub show_center_feedback: bool,
+    /// Scala dimensione testo sottotitoli (0.85, 1.0, 1.25)
+    pub subtitle_size: f32,
 }
 
 impl Default for AppSettings {
@@ -36,6 +38,7 @@ impl Default for AppSettings {
             hud_hide_delay_secs: 1.5,
             show_codec_badges: true,
             show_center_feedback: true,
+            subtitle_size: 1.0,
         }
     }
 }
@@ -49,6 +52,9 @@ impl AppSettings {
         self.glass_intensity = self.glass_intensity.clamp(0.0, 1.0);
         if self.hud_hide_delay_secs < 0.0 || !self.hud_hide_delay_secs.is_finite() {
             self.hud_hide_delay_secs = 1.5;
+        }
+        if ![0.85_f32, 1.0, 1.25].contains(&self.subtitle_size) {
+            self.subtitle_size = 1.0;
         }
         self
     }

@@ -1,12 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod ffmpeg_ffi;
 mod player;
 mod probe;
 mod settings;
 mod settings_ui;
+mod subtitles;
 mod ui;
 mod video;
+mod video_renderer;
 
 use eframe::egui;
 use std::path::PathBuf;
@@ -173,7 +176,22 @@ fn main() -> eframe::Result<()> {
             #[cfg(target_os = "windows")]
             win32::apply_rounded_window(cc);
             ui::configure_theme(&cc.egui_ctx);
-            Ok(Box::new(ui::MediaPlayerApp::new(&cc.egui_ctx, initial_file)))
+            let max_texture_side = cc
+                .gl
+                .as_ref()
+                .map(|gl| unsafe {
+                    eframe::glow::HasContext::get_parameter_i32(
+                        gl.as_ref(),
+                        eframe::glow::MAX_TEXTURE_SIZE,
+                    )
+                })
+                .filter(|&v| v > 0)
+                .map(|v| v as u32);
+            Ok(Box::new(ui::MediaPlayerApp::new(
+                &cc.egui_ctx,
+                initial_file,
+                max_texture_side,
+            )))
         }),
     )
 }

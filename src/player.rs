@@ -71,15 +71,15 @@ pub struct Player {
     loop_playback: bool,
     speed: f64,
     eq: EqBands,
+    max_texture_side: Option<u32>,
 }
 
 impl Player {
     pub fn new() -> Self {
-        let audio = AudioEngine::new().ok();
         Self {
             media: None,
             state: PlayerState::Idle,
-            audio,
+            audio: None,
             audio_active: false,
             video: None,
             pending_frame: None,
@@ -91,6 +91,13 @@ impl Player {
             loop_playback: false,
             speed: 1.0,
             eq: EqBands::default(),
+            max_texture_side: None,
+        }
+    }
+
+    pub fn set_max_texture_side(&mut self, max_side: u32) {
+        if max_side >= 2048 {
+            self.max_texture_side = Some(max_side);
         }
     }
 
@@ -362,6 +369,7 @@ impl Player {
                 video_info,
                 start_secs,
                 self.speed,
+                self.max_texture_side,
             )?);
         }
 
@@ -512,7 +520,8 @@ mod tests {
 
         // 2. Verifica decodifica reale di frame RGBA dal video MKV (1x e 4x)
         let vinfo = info_mkv.video.as_ref().unwrap();
-        let mut vdec = VideoDecoder::start(&mkv, vinfo, 0.0, 1.0).expect("avvio video decoder fallito");
+        let mut vdec =
+            VideoDecoder::start(&mkv, vinfo, 0.0, 1.0, None).expect("avvio video decoder fallito");
         let mut received = None;
         for _ in 0..100 {
             if let Ok(frame) = vdec.try_recv() {
@@ -523,13 +532,13 @@ mod tests {
         }
         vdec.stop();
 
-        let frame = received.expect("nessun frame RGBA ricevuto da ffmpeg");
+        let frame = received.expect("nessun frame NV12 ricevuto da ffmpeg");
         assert_eq!(frame.width, 320);
         assert_eq!(frame.height, 240);
-        assert_eq!(frame.rgba.len(), 320 * 240 * 4);
+        assert_eq!(frame.nv12.len(), 320 * 240 * 3 / 2);
 
-        let mut fast_dec =
-            VideoDecoder::start(&mkv, vinfo, 0.0, 4.0).expect("avvio video decoder 4x fallito");
+        let mut fast_dec = VideoDecoder::start(&mkv, vinfo, 0.0, 4.0, None)
+            .expect("avvio video decoder 4x fallito");
         let mut fast_pts = Vec::new();
         for _ in 0..150 {
             match fast_dec.try_recv() {
@@ -550,7 +559,39 @@ mod tests {
             fast_pts
         );
 
-        // 3. Verifica che un FLAC in pausa non richieda preview video e chiuda senza deadlock su Condvar
+        // 3. Verifica che un video > 1920px venga decodificato alla risoluzione nativa
+        let uhd = dir.join("test_2560.mkv");
+        let status_uhd = hidden_command("ffmpeg")
+            .args([
+                "-y",
+                "-f", "lavfi", "-i", "color=c=black:s=2560x1440:r=10:d=0.3",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            ])
+            .arg(&uhd)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("ffmpeg richiesto");
+        assert!(status_uhd.success(), "generazione 2560x1440 fallita");
+
+        let info_uhd = probe_media(&uhd).expect("probe 2560x1440 fallito");
+        let uhd_vinfo = info_uhd.video.as_ref().unwrap();
+        assert_eq!((uhd_vinfo.width, uhd_vinfo.height), (2560, 1440));
+        let mut uhd_dec = VideoDecoder::start(&uhd, uhd_vinfo, 0.0, 1.0, Some(8192))
+            .expect("avvio decoder 2560x1440 fallito");
+        let mut uhd_frame = None;
+        for _ in 0..100 {
+            if let Ok(frame) = uhd_dec.try_recv() {
+                uhd_frame = Some(frame);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        uhd_dec.stop();
+        let uhd_frame = uhd_frame.expect("nessun frame 2560x1440 ricevuto da ffmpeg");
+        assert_eq!((uhd_frame.width, uhd_frame.height), (2560, 1440));
+
+        // 4. Verifica che un FLAC in pausa non richieda preview video e chiuda senza deadlock su Condvar
         let mut p = Player::new();
         p.open(flac.clone(), false);
         assert!(!p.needs_preview_frame());
