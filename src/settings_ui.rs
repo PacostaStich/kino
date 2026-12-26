@@ -225,6 +225,7 @@ pub fn render_settings_modal(
                 .id_salt(("kino_settings_scroll", active_tab.index()))
                 .max_height(scroll_h)
                 .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(&mut slide_ui, |ui| {
                     ui.set_width(row_w);
                     match *active_tab {
@@ -713,7 +714,7 @@ fn render_appearance_tab(
     setting_row(
         ui,
         row_w,
-        180.0,
+        196.0,
         "Subtitle size",
         "Text scale for subtitle overlays",
         |ui| {
@@ -1215,7 +1216,17 @@ fn segmented_chips<T: Copy + PartialEq>(
     current: &mut T,
 ) -> bool {
     let mut changed = false;
-    let chip_w = 42.0;
+    let measure_font = font_semibold(12.0);
+    let max_label_w = options
+        .iter()
+        .map(|(_, label)| {
+            ui.painter()
+                .layout_no_wrap((*label).to_owned(), measure_font.clone(), TEXT_PRIMARY)
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max);
+    let chip_w = (max_label_w + 18.0).max(42.0);
     let total_w = (options.len() as f32) * chip_w + ((options.len().saturating_sub(1)) as f32) * 4.0;
     ui.allocate_ui_with_layout(
         Vec2::new(total_w, 24.0),
