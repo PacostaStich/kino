@@ -15,11 +15,30 @@
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-informational?style=flat-square" />
 </p>
 
+<p align="center">
+  <img src="docs/screenshots/player.png" alt="Kino video player with floating frosted-glass controls" width="900" />
+</p>
+
 ---
 
 ## Overview
 
 **Kino** is a modern, native desktop video and audio player **built from scratch in Rust** to stay fast, lightweight, and out of your way. It plays virtually any media format supported by FFmpeg inside a dark, distraction-free window with floating frosted-glass controls that gently fade out while you watch.
+
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/audio.png" alt="Kino audio mode with reactive ambient glow" /><br />
+      <sub><strong>Audio mode</strong> — Minimal music view with a soft reactive glow</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/settings.png" alt="Kino frosted-glass settings overlay" /><br />
+      <sub><strong>Settings</strong> — Frosted-glass overlay for playback, look, and updates</sub>
+    </td>
+  </tr>
+</table>
 
 ## Features
 
