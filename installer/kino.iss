@@ -23,7 +23,7 @@ OutputDir=..\dist
 OutputBaseFilename=Kino-{#MyAppVersion}-setup
 SetupIconFile=..\assets\kino-icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
-Compression=lzma2/max
+Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
@@ -39,6 +39,11 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+#ifdef FFMPEG_DIR
+Source: "{#FFMPEG_DIR}\bin\ffmpeg.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#FFMPEG_DIR}\bin\ffprobe.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#FFMPEG_DIR}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.ffmpeg.txt"; Flags: ignoreversion skipifsourcedoesntexist
+#endif
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

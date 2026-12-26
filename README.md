@@ -33,11 +33,13 @@
 
 ## Requirements
 
-- **FFmpeg** (including both `ffmpeg` and `ffprobe`) installed and available in your system `PATH`.
-- **Rust** toolchain (`cargo`) if you are building from source.
+- **Windows Installer:** Everything is included — **no separate FFmpeg installation is required** (`ffmpeg.exe` and `ffprobe.exe` essentials 9.1 are bundled right next to `kino.exe`).
+- **Building from source:**
+  - **FFmpeg** (both `ffmpeg` and `ffprobe`) available in your system `PATH` (or placed in the same folder as `kino.exe`).
+  - **Rust** toolchain (`cargo`).
   - On Windows, the MSVC build toolchain (`rc.exe`) or GNU toolchain (`windres`) is used to embed the app icon and manifest.
 
-> **Tip (Windows):** You can install FFmpeg quickly using [winget](https://learn.microsoft.com/windows/package-manager/winget/):
+> **Tip (Windows source builds):** You can install FFmpeg quickly using [winget](https://learn.microsoft.com/windows/package-manager/winget/):
 > ```powershell
 > winget install Gyan.FFmpeg
 > ```
@@ -46,7 +48,7 @@
 
 ### Windows Installer (Recommended)
 
-Download **`Kino-0.1.0-setup.exe`** from the [latest release](https://github.com/PacostaStich/kino/releases/latest) and run it. No administrator privileges are required.
+Download **`Kino-0.1.0-setup.exe`** (~61 MB) from the [latest release](https://github.com/PacostaStich/kino/releases/latest) and run it. FFmpeg is bundled, no administrator privileges are required, and nothing is added to your system `PATH`.
 
 ### Build from Source
 

@@ -41,9 +41,10 @@ impl MediaInfo {
     }
 }
 
-/// Crea un `Command` nascondendo la finestra console su Windows.
+/// Crea un `Command` preferendo eventuali binari accanto a `kino.exe` e
+/// nascondendo la finestra console su Windows.
 pub fn hidden_command(program: &str) -> Command {
-    let mut cmd = Command::new(program);
+    let mut cmd = Command::new(resolve_program(program));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -51,6 +52,23 @@ pub fn hidden_command(program: &str) -> Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
+}
+
+fn resolve_program(program: &str) -> PathBuf {
+    let name = if cfg!(windows) && !program.ends_with(".exe") {
+        format!("{program}.exe")
+    } else {
+        program.to_string()
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join(&name);
+            if bundled.is_file() {
+                return bundled;
+            }
+        }
+    }
+    PathBuf::from(program)
 }
 
 pub fn probe_media(path: &Path) -> Result<MediaInfo, String> {
@@ -274,5 +292,13 @@ mod tests {
     fn rejects_empty_streams() {
         let json = r#"{"streams": [], "format": {"format_name": "bin"}}"#;
         assert!(parse_ffprobe_json(Path::new("empty.bin"), json).is_err());
+    }
+
+    #[test]
+    fn resolves_program_falls_back_when_not_bundled() {
+        assert_eq!(
+            resolve_program("definitely_not_bundled_kino_tool"),
+            PathBuf::from("definitely_not_bundled_kino_tool")
+        );
     }
 }
