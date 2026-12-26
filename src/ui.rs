@@ -1,0 +1,2914 @@
+use crate::audio::{EqBands, EQ_MAX_DB, EQ_MIN_DB, MAX_SPEED, MIN_SPEED};
+use crate::player::{format_time, Player, PlayerState};
+use crate::settings::AppSettings;
+use crate::settings_ui::{render_settings_modal, SettingsTab};
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, Id, Layout, Pos2, Rect, Sense, Shadow, Stroke, StrokeKind,
+    Vec2,
+};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+// Palette Cinema Obsidian + Kino Orange
+pub(crate) const BG_CINEMA: Color32 = Color32::from_rgb(8, 9, 13);
+pub(crate) const ACCENT_ORANGE: Color32 = Color32::from_rgb(242, 98, 42);
+pub(crate) const ACCENT_GLOW: Color32 = Color32::from_rgb(255, 134, 78);
+pub(crate) const ACCENT_ICE: Color32 = Color32::from_rgb(248, 246, 244);
+pub(crate) const TEXT_PRIMARY: Color32 = Color32::from_rgb(242, 240, 238);
+pub(crate) const TEXT_MUTED: Color32 = Color32::from_rgb(154, 152, 160);
+const ERROR_CORAL: Color32 = Color32::from_rgb(244, 108, 118);
+
+const HUD_FADE_IN_SECS: f32 = 0.16;
+const HUD_FADE_OUT_SECS: f32 = 0.22;
+const FEEDBACK_DURATION_SECS: f32 = 0.52;
+const HOME_ENTER_DURATION_SECS: f32 = 0.30;
+
+const FONT_GOOGLE_SANS_REGULAR: &[u8] = include_bytes!("../assets/fonts/GoogleSans-Regular.ttf");
+const FONT_GOOGLE_SANS_MEDIUM: &[u8] = include_bytes!("../assets/fonts/GoogleSans-Medium.ttf");
+const FONT_GOOGLE_SANS_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/GoogleSans-SemiBold.ttf");
+const FONT_MATERIAL_SYMBOLS: &[u8] = include_bytes!("../assets/fonts/MaterialSymbolsRounded.ttf");
+
+pub(crate) fn font_medium(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("medium".into()))
+}
+
+pub(crate) fn font_semibold(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("semibold".into()))
+}
+
+pub fn configure_theme(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "google_sans_regular".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(FONT_GOOGLE_SANS_REGULAR)),
+    );
+    fonts.font_data.insert(
+        "google_sans_medium".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(FONT_GOOGLE_SANS_MEDIUM)),
+    );
+    fonts.font_data.insert(
+        "google_sans_semibold".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(FONT_GOOGLE_SANS_SEMIBOLD)),
+    );
+    fonts.font_data.insert(
+        "material_symbols".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(FONT_MATERIAL_SYMBOLS)),
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name("icons".into()),
+        vec!["material_symbols".to_owned()],
+    );
+
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, "google_sans_regular".to_owned());
+
+    let prop_fallbacks = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut medium_family = vec!["google_sans_medium".to_owned()];
+    medium_family.extend(prop_fallbacks.iter().cloned());
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("medium".into()), medium_family);
+
+    let mut semibold_family = vec!["google_sans_semibold".to_owned()];
+    semibold_family.extend(prop_fallbacks);
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("semibold".into()), semibold_family);
+
+    ctx.set_fonts(fonts);
+
+    ctx.tessellation_options_mut(|opts| {
+        opts.feathering = true;
+        opts.round_text_to_pixels = true;
+        opts.round_line_segments_to_pixels = true;
+        opts.round_rects_to_pixels = true;
+    });
+
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = BG_CINEMA;
+    visuals.window_fill = Color32::from_rgb(16, 18, 26);
+    visuals.override_text_color = Some(TEXT_PRIMARY);
+    visuals.selection.bg_fill = ACCENT_ORANGE;
+    ctx.set_visuals(visuals);
+}
+
+pub(crate) fn with_alpha(c: Color32, alpha: f32) -> Color32 {
+    let a = ((c.a() as f32) * alpha.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+fn smoothstep(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+pub(crate) fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GlassBackdrop {
+    pub blur_tex_id: egui::TextureId,
+    pub video_rect: Rect,
+}
+
+fn build_frosted_glass_shapes(
+    rect: Rect,
+    rounding: f32,
+    alpha: f32,
+    intensity: f32,
+    backdrop: Option<GlassBackdrop>,
+) -> Vec<egui::Shape> {
+    let mut shapes: Vec<egui::Shape> = Vec::with_capacity(5);
+    let r = CornerRadius::same(rounding.round().clamp(0.0, 255.0) as u8);
+    let k = intensity.clamp(0.0, 1.0);
+
+    // 1. Ombra morbida uniforme
+    let shadow = Shadow {
+        offset: [0, 10],
+        blur: 28,
+        spread: 0,
+        color: with_alpha(Color32::from_rgba_unmultiplied(0, 0, 0, 155), alpha),
+    };
+    shapes.push(egui::Shape::Rect(shadow.as_shape(rect, r)));
+
+    // 2. Backdrop video sfocato reale (solo se il video copre almeno in parte la pillola)
+    let mut has_blur = false;
+    if let Some(bg) = backdrop {
+        if bg.video_rect.width() > 1.0
+            && bg.video_rect.height() > 1.0
+            && bg.video_rect.intersects(rect)
+            && k > 0.05
+        {
+            let u0 = ((rect.left() - bg.video_rect.left()) / bg.video_rect.width()).clamp(0.0, 1.0);
+            let v0 = ((rect.top() - bg.video_rect.top()) / bg.video_rect.height()).clamp(0.0, 1.0);
+            let u1 =
+                ((rect.right() - bg.video_rect.left()) / bg.video_rect.width()).clamp(0.0, 1.0);
+            let v1 =
+                ((rect.bottom() - bg.video_rect.top()) / bg.video_rect.height()).clamp(0.0, 1.0);
+
+            if u1 > u0 + 0.002 && v1 > v0 + 0.002 {
+                let uv = Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1));
+                let blur_alpha = lerp(0.0, 0.85, k) * alpha;
+                let tint = with_alpha(Color32::from_rgba_unmultiplied(220, 226, 238, 255), blur_alpha);
+                shapes.push(egui::Shape::Rect(
+                    egui::epaint::RectShape::filled(rect, r, tint)
+                        .with_texture(bg.blur_tex_id, uv),
+                ));
+                has_blur = true;
+            }
+        }
+    }
+
+    // 3. Strato vetro satinato uniforme (Frosted Glass)
+    let base_a = if has_blur {
+        lerp(232.0, 148.0, k)
+    } else {
+        lerp(238.0, 196.0, k)
+    } as u8;
+    shapes.push(egui::Shape::rect_filled(
+        rect,
+        r,
+        with_alpha(Color32::from_rgba_unmultiplied(16, 19, 28, base_a), alpha),
+    ));
+
+    // Leggero velo satinato opaco uniforme (effetto vetro smerigliato)
+    if k > 0.02 {
+        let frost_a = lerp(4.0, 16.0, k) as u8;
+        shapes.push(egui::Shape::rect_filled(
+            rect,
+            r,
+            with_alpha(Color32::from_rgba_unmultiplied(215, 222, 240, frost_a), alpha),
+        ));
+    }
+
+    // 4. Singolo bordo sottile e uniforme (nessun doppio bordo o linea separata)
+    shapes.push(egui::Shape::rect_stroke(
+        rect,
+        r,
+        Stroke::new(
+            1.0_f32,
+            with_alpha(
+                Color32::from_rgba_unmultiplied(255, 255, 255, lerp(30.0, 56.0, k) as u8),
+                alpha,
+            ),
+        ),
+        StrokeKind::Inside,
+    ));
+
+    shapes
+}
+
+pub(crate) fn paint_frosted_glass_surface(
+    painter: &egui::Painter,
+    rect: Rect,
+    rounding: f32,
+    alpha: f32,
+    intensity: f32,
+    backdrop: Option<GlassBackdrop>,
+) {
+    for shape in build_frosted_glass_shapes(rect, rounding, alpha, intensity, backdrop) {
+        painter.add(shape);
+    }
+}
+
+fn show_frosted_glass_pill<R>(
+    ui: &mut egui::Ui,
+    rounding: u8,
+    margin_x: i8,
+    margin_y: i8,
+    alpha: f32,
+    intensity: f32,
+    backdrop: Option<GlassBackdrop>,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let inner = egui::Frame::NONE
+        .inner_margin(egui::Margin::symmetric(margin_x, margin_y))
+        .show(ui, add_contents);
+    let shapes = build_frosted_glass_shapes(
+        inner.response.rect,
+        rounding as f32,
+        alpha,
+        intensity,
+        backdrop,
+    );
+    ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
+    inner
+}
+
+/// Genera una versione compatta e molto sfocata (64x36) del frame video per il Frosted Glass.
+fn make_frosted_backdrop_image(rgba: &[u8], src_w: usize, src_h: usize) -> egui::ColorImage {
+    const W: usize = 64;
+    const H: usize = 36;
+    let mut buf = vec![[0.0_f32; 3]; W * H];
+
+    if src_w > 0 && src_h > 0 && rgba.len() >= src_w * src_h * 4 {
+        for y in 0..H {
+            let sy = (y * src_h / H).min(src_h - 1);
+            for x in 0..W {
+                let sx = (x * src_w / W).min(src_w - 1);
+                let idx = (sy * src_w + sx) * 4;
+                buf[y * W + x] = [rgba[idx] as f32, rgba[idx + 1] as f32, rgba[idx + 2] as f32];
+            }
+        }
+    }
+
+    // 4 passaggi di box blur 3x3 -> sfocatura smerigliata morbida e uniforme
+    let mut tmp = vec![[0.0_f32; 3]; W * H];
+    for _ in 0..4 {
+        for y in 0..H {
+            for x in 0..W {
+                let mut sum = [0.0_f32; 3];
+                let mut cnt = 0.0_f32;
+                for dy in -1_isize..=1 {
+                    let ny = (y as isize + dy).clamp(0, (H - 1) as isize) as usize;
+                    for dx in -1_isize..=1 {
+                        let nx = (x as isize + dx).clamp(0, (W - 1) as isize) as usize;
+                        let p = buf[ny * W + nx];
+                        sum[0] += p[0];
+                        sum[1] += p[1];
+                        sum[2] += p[2];
+                        cnt += 1.0;
+                    }
+                }
+                tmp[y * W + x] = [sum[0] / cnt, sum[1] / cnt, sum[2] / cnt];
+            }
+        }
+        std::mem::swap(&mut buf, &mut tmp);
+    }
+
+    let mut out = vec![0_u8; W * H * 4];
+    for (i, [r, g, b]) in buf.into_iter().enumerate() {
+        let o = i * 4;
+        out[o] = r.clamp(0.0, 255.0) as u8;
+        out[o + 1] = g.clamp(0.0, 255.0) as u8;
+        out[o + 2] = b.clamp(0.0, 255.0) as u8;
+        out[o + 3] = 255;
+    }
+
+    egui::ColorImage::from_rgba_unmultiplied([W, H], &out)
+}
+
+#[derive(Clone, Copy)]
+enum FeedbackKind {
+    Play,
+    Pause,
+    SkipBack,
+    SkipForward,
+    Volume(f32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HudPopover {
+    None,
+    Speed,
+    Equalizer,
+}
+
+struct CenterFeedback {
+    kind: FeedbackKind,
+    started: Instant,
+}
+
+pub struct MediaPlayerApp {
+    player: Player,
+    settings: AppSettings,
+    settings_open: bool,
+    settings_tab: SettingsTab,
+    hud_popover: HudPopover,
+    last_hud_popover: HudPopover,
+    speed_drag: Option<f64>,
+    video_texture: Option<egui::TextureHandle>,
+    video_blur_texture: Option<egui::TextureHandle>,
+    ambient_texture: Option<egui::TextureHandle>,
+    last_video_rect: Option<Rect>,
+    logo_texture: Option<egui::TextureHandle>,
+    logo_small_texture: Option<egui::TextureHandle>,
+    scrub_value: Option<f64>,
+    fullscreen: bool,
+    last_activity: Instant,
+    last_pointer_pos: Option<Pos2>,
+    hud_alpha: f32,
+    hud_hovered: bool,
+    vol_swiping: bool,
+    play_morph: f32, // 0.0 = Play triangle, 1.0 = Pause bars
+    audio_energy: f32,
+    audio_bass: f32,
+    feedback: Option<CenterFeedback>,
+    home_enter_at: Option<Instant>,
+    started_at: Instant,
+}
+
+impl MediaPlayerApp {
+    pub fn new(ctx: &egui::Context, initial_file: Option<PathBuf>) -> Self {
+        let now = Instant::now();
+        let settings = AppSettings::load();
+        let mut player = Player::new();
+        player.set_volume(settings.default_volume);
+        player.set_loop_playback(settings.loop_playback);
+
+        let (logo_texture, logo_small_texture) =
+            if let Ok(img) = image::load_from_memory(crate::APP_ICON_PNG) {
+                let load_resized = |name: &str, px: u32| {
+                    let resized = img
+                        .resize_exact(px, px, image::imageops::FilterType::Lanczos3)
+                        .to_rgba8();
+                    let size = [resized.width() as usize, resized.height() as usize];
+                    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, &resized);
+                    ctx.load_texture(
+                        name,
+                        color_image,
+                        egui::TextureOptions::LINEAR
+                            .with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+                    )
+                };
+                (
+                    Some(load_resized("kino_logo", 152)),
+                    Some(load_resized("kino_logo_small", 40)),
+                )
+            } else {
+                (None, None)
+            };
+        let mut app = Self {
+            player,
+            settings,
+            settings_open: false,
+            settings_tab: SettingsTab::Playback,
+            hud_popover: HudPopover::None,
+            last_hud_popover: HudPopover::None,
+            speed_drag: None,
+            video_texture: None,
+            video_blur_texture: None,
+            ambient_texture: None,
+            last_video_rect: None,
+            logo_texture,
+            logo_small_texture,
+            scrub_value: None,
+            fullscreen: false,
+            last_activity: now,
+            last_pointer_pos: None,
+            hud_alpha: 1.0,
+            hud_hovered: false,
+            vol_swiping: false,
+            play_morph: 0.0,
+            audio_energy: 0.0,
+            audio_bass: 0.0,
+            feedback: None,
+            home_enter_at: None,
+            started_at: now,
+        };
+        if let Some(path) = initial_file {
+            app.open_file(path);
+        }
+        app
+    }
+
+    fn current_glass_backdrop(&self) -> Option<GlassBackdrop> {
+        if !self.settings.frosted_blur {
+            return None;
+        }
+        Some(GlassBackdrop {
+            blur_tex_id: self.video_blur_texture.as_ref()?.id(),
+            video_rect: self.last_video_rect?,
+        })
+    }
+
+    fn trigger_feedback(&mut self, kind: FeedbackKind) {
+        if self.settings.show_center_feedback && self.video_texture.is_some() {
+            self.feedback = Some(CenterFeedback {
+                kind,
+                started: Instant::now(),
+            });
+        }
+        self.last_activity = Instant::now();
+    }
+
+    fn open_file(&mut self, path: PathBuf) {
+        self.home_enter_at = None;
+        self.video_texture = None;
+        self.video_blur_texture = None;
+        self.last_video_rect = None;
+        self.scrub_value = None;
+        self.last_activity = Instant::now();
+        self.player.open(path, self.settings.autoplay_on_open);
+        self.play_morph = if self.player.is_playing() { 1.0 } else { 0.0 };
+    }
+
+    fn return_to_home(&mut self, ctx: &egui::Context) {
+        self.player.close();
+        self.video_texture = None;
+        self.video_blur_texture = None;
+        self.last_video_rect = None;
+        self.scrub_value = None;
+        self.speed_drag = None;
+        self.hud_popover = HudPopover::None;
+        self.last_hud_popover = HudPopover::None;
+        self.feedback = None;
+        self.play_morph = 0.0;
+        self.hud_hovered = false;
+        self.hud_alpha = 1.0;
+        self.home_enter_at = Some(Instant::now());
+        if self.fullscreen {
+            self.fullscreen = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+    }
+
+    fn pick_and_open_file(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Kino — Open media file")
+            .pick_file()
+        {
+            self.open_file(path);
+        }
+    }
+
+    fn toggle_play_pause_with_feedback(&mut self) {
+        if self.player.media().is_none() {
+            return;
+        }
+        self.player.toggle_play_pause();
+        let kind = if self.player.is_playing() {
+            FeedbackKind::Play
+        } else {
+            FeedbackKind::Pause
+        };
+        self.trigger_feedback(kind);
+    }
+
+    fn seek_relative_with_feedback(&mut self, delta: f64) {
+        if self.player.media().is_none() {
+            return;
+        }
+        self.player.seek_relative(delta);
+        self.trigger_feedback(if delta < 0.0 {
+            FeedbackKind::SkipBack
+        } else {
+            FeedbackKind::SkipForward
+        });
+    }
+
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        self.fullscreen = !self.fullscreen;
+        self.last_activity = Instant::now();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+    }
+
+    fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if let Some(path) = dropped.into_iter().find_map(|f| f.path) {
+            self.open_file(path);
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let mut toggle_play = false;
+        let mut seek_delta: Option<f64> = None;
+        let mut vol_delta: Option<f32> = None;
+        let mut toggle_mute = false;
+        let mut toggle_fs = false;
+        let mut open_dialog = false;
+        let mut toggle_settings = false;
+        let mut close_settings = false;
+        let step = self.settings.seek_step_secs;
+
+        ctx.input(|i| {
+            if i.key_pressed(egui::Key::Comma) {
+                toggle_settings = true;
+            }
+            if i.key_pressed(egui::Key::Escape) {
+                if self.settings_open {
+                    close_settings = true;
+                } else if self.hud_popover != HudPopover::None {
+                    self.hud_popover = HudPopover::None;
+                } else if self.fullscreen {
+                    toggle_fs = true;
+                }
+            }
+            if self.settings_open {
+                return;
+            }
+            if i.key_pressed(egui::Key::Space) {
+                toggle_play = true;
+            }
+            if i.key_pressed(egui::Key::ArrowLeft) {
+                seek_delta = Some(-step);
+            }
+            if i.key_pressed(egui::Key::ArrowRight) {
+                seek_delta = Some(step);
+            }
+            if i.key_pressed(egui::Key::ArrowUp) {
+                vol_delta = Some(0.05);
+            }
+            if i.key_pressed(egui::Key::ArrowDown) {
+                vol_delta = Some(-0.05);
+            }
+            if i.key_pressed(egui::Key::M) {
+                toggle_mute = true;
+            }
+            if i.key_pressed(egui::Key::F) {
+                toggle_fs = true;
+            }
+            if i.key_pressed(egui::Key::O) {
+                open_dialog = true;
+            }
+        });
+
+        if close_settings {
+            self.settings_open = false;
+            return;
+        }
+        if toggle_settings {
+            self.settings_open = !self.settings_open;
+            if self.settings_open {
+                self.hud_popover = HudPopover::None;
+            }
+            self.last_activity = Instant::now();
+            return;
+        }
+        if toggle_play {
+            self.toggle_play_pause_with_feedback();
+        }
+        if let Some(d) = seek_delta {
+            self.seek_relative_with_feedback(d);
+        }
+        if let Some(dv) = vol_delta {
+            let v = (self.player.volume() + dv).clamp(0.0, 1.0);
+            self.player.set_volume(v);
+            self.trigger_feedback(FeedbackKind::Volume(v));
+        }
+        if toggle_mute {
+            self.player.toggle_mute();
+            let eff = if self.player.is_muted() {
+                0.0
+            } else {
+                self.player.volume()
+            };
+            self.trigger_feedback(FeedbackKind::Volume(eff));
+        }
+        if toggle_fs {
+            self.toggle_fullscreen(ctx);
+        }
+        if open_dialog {
+            self.pick_and_open_file();
+        }
+    }
+
+    fn update_animations(&mut self, ctx: &egui::Context) -> bool {
+        let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.08);
+
+        // 1. Auto-hide HUD
+        let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+        if pointer_pos != self.last_pointer_pos {
+            self.last_pointer_pos = pointer_pos;
+            if pointer_pos.is_some() {
+                self.last_activity = Instant::now();
+            }
+        }
+
+        let has_video = self.player.media().is_some_and(|m| m.video.is_some());
+        let hide_delay = self.settings.hud_hide_delay_secs;
+        let keep_visible = !has_video
+            || !self.player.is_playing()
+            || self.hud_hovered
+            || self.settings_open
+            || self.hud_popover != HudPopover::None
+            || self.scrub_value.is_some()
+            || hide_delay <= 0.0
+            || self.last_activity.elapsed().as_secs_f32() < hide_delay;
+
+        let target_hud = if keep_visible { 1.0 } else { 0.0 };
+        let dur = if target_hud > self.hud_alpha {
+            HUD_FADE_IN_SECS
+        } else {
+            HUD_FADE_OUT_SECS
+        };
+        let step = dt / dur;
+        if self.hud_alpha < target_hud {
+            self.hud_alpha = (self.hud_alpha + step).min(target_hud);
+        } else if self.hud_alpha > target_hud {
+            self.hud_alpha = (self.hud_alpha - step).max(target_hud);
+        }
+
+        // 2. Morph Play <-> Pause (fluido ~180ms)
+        let target_morph = if self.player.is_playing() { 1.0 } else { 0.0 };
+        self.play_morph += (target_morph - self.play_morph) * (dt * 14.0).min(1.0);
+        if (target_morph - self.play_morph).abs() < 0.005 {
+            self.play_morph = target_morph;
+        }
+
+        // 2b. Livelli audio reattivi (attacco veloce, rilascio morbido)
+        let (target_energy, target_bass) = if !has_video && self.player.is_playing() {
+            self.player.audio_levels()
+        } else {
+            (0.0, 0.0)
+        };
+        let energy_rate = if target_energy > self.audio_energy { 26.0 } else { 7.5 };
+        let bass_rate = if target_bass > self.audio_bass { 30.0 } else { 8.5 };
+        self.audio_energy += (target_energy - self.audio_energy) * (dt * energy_rate).min(1.0);
+        self.audio_bass += (target_bass - self.audio_bass) * (dt * bass_rate).min(1.0);
+        if self.audio_energy < 0.002 {
+            self.audio_energy = 0.0;
+        }
+        if self.audio_bass < 0.002 {
+            self.audio_bass = 0.0;
+        }
+
+        // 3. Scadenza feedback centrale e transizione ritorno alla home
+        if let Some(fb) = &self.feedback {
+            if fb.started.elapsed().as_secs_f32() >= FEEDBACK_DURATION_SECS {
+                self.feedback = None;
+            }
+        }
+        if let Some(started) = self.home_enter_at {
+            if started.elapsed().as_secs_f32() >= HOME_ENTER_DURATION_SECS {
+                self.home_enter_at = None;
+            }
+        }
+
+        target_hud == 0.0 && self.hud_alpha <= 0.05
+    }
+
+    fn is_animating(&self) -> bool {
+        let hud_anim = self.hud_alpha > 0.0 && self.hud_alpha < 1.0;
+        let morph_anim = self.play_morph > 0.01 && self.play_morph < 0.99;
+        let feedback_anim = self.feedback.is_some();
+        let home_anim = self.home_enter_at.is_some();
+        hud_anim || morph_anim || feedback_anim || home_anim
+    }
+
+    fn render_viewport(&mut self, ctx: &egui::Context) {
+        let is_hovering_file = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let corner_radius = if self.fullscreen || is_maximized {
+            CornerRadius::ZERO
+        } else {
+            CornerRadius::same(14)
+        };
+        let border_stroke = if self.fullscreen || is_maximized {
+            Stroke::NONE
+        } else {
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24))
+        };
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let outer_rect = ui.max_rect();
+                ui.painter().rect_filled(outer_rect, corner_radius, BG_CINEMA);
+
+                let is_audio_only = self.player.media().is_some()
+                    && self.video_texture.is_none()
+                    && !matches!(self.player.state(), PlayerState::Error(_));
+                if is_audio_only {
+                    self.paint_audio_ambient_gradients(ui, ctx, outer_rect, corner_radius);
+                }
+
+                let stage_top = if self.fullscreen {
+                    outer_rect.top()
+                } else {
+                    outer_rect.top() + 36.0
+                };
+                let full_rect = Rect::from_min_max(
+                    Pos2::new(outer_rect.left(), stage_top),
+                    outer_rect.right_bottom(),
+                );
+
+                // Click sul video = Play/Pausa, Doppio click = Fullscreen
+                if self.player.media().is_some() && !self.hud_hovered && !self.settings_open {
+                    let bg_resp = ui.interact(full_rect, ui.id().with("video_stage"), Sense::click());
+                    if bg_resp.double_clicked() {
+                        self.toggle_fullscreen(ctx);
+                    } else if bg_resp.clicked() {
+                        self.toggle_play_pause_with_feedback();
+                    }
+                }
+
+                self.last_video_rect = None;
+                if let PlayerState::Error(err) = self.player.state().clone() {
+                    self.render_error_card(ctx, &err);
+                } else if let Some(tex) = &self.video_texture {
+                    let avail = full_rect.size();
+                    let tex_size = tex.size_vec2();
+                    let scale = (avail.x / tex_size.x).min(avail.y / tex_size.y).max(0.01);
+                    let display_size = tex_size * scale;
+                    let img_rect = Rect::from_center_size(full_rect.center(), display_size);
+                    self.last_video_rect = Some(img_rect);
+                    ui.put(
+                        img_rect,
+                        egui::Image::new(egui::load::SizedTexture::new(tex.id(), display_size)),
+                    );
+                } else if let Some(info) = self.player.media().cloned() {
+                    self.render_audio_stage(ctx, &info);
+                } else {
+                    self.render_welcome_stage(ctx);
+                }
+
+                // Title bar trasparente sopra ai gradienti dell'app
+                if !self.fullscreen {
+                    self.render_title_bar_in(ui, ctx, outer_rect, is_maximized);
+                }
+
+                // Animazione feedback centrale solo su video (in solo audio c'è già la card centrale)
+                if self.video_texture.is_some() {
+                    if let Some(fb) = &self.feedback {
+                        draw_center_feedback(ui.painter(), full_rect.center(), fb);
+                    }
+                }
+
+                if is_hovering_file {
+                    self.render_drop_overlay(ui, full_rect);
+                }
+
+                if border_stroke != Stroke::NONE {
+                    ui.painter().rect_stroke(
+                        outer_rect,
+                        corner_radius,
+                        border_stroke,
+                        StrokeKind::Inside,
+                    );
+                }
+            });
+    }
+
+    fn render_welcome_stage(&mut self, ctx: &egui::Context) {
+        let mut open_clicked = false;
+        let enter_t = self.home_enter_at.map_or(1.0, |started| {
+            let raw =
+                (started.elapsed().as_secs_f32() / HOME_ENTER_DURATION_SECS).clamp(0.0, 1.0);
+            ease_out_cubic(raw)
+        });
+        let slide_y = (1.0 - enter_t) * 22.0;
+        let y_offset = if self.fullscreen { 0.0 } else { 18.0 } + slide_y;
+
+        egui::Area::new(Id::new("kino_welcome_card"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, y_offset))
+            .fade_in(false)
+            .show(ctx, |ui| {
+                ui.multiply_opacity(enter_t);
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(18, 20, 27, 240))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+                    ))
+                    .corner_radius(CornerRadius::same(32))
+                    .inner_margin(egui::Margin::symmetric(44, 36))
+                    .show(ui, |ui| {
+                        ui.set_width(370.0);
+                        ui.vertical_centered(|ui| {
+                            if let Some(logo) = &self.logo_texture {
+                                let (rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(76.0), Sense::hover());
+                                let logo_side = lerp(64.0, 76.0, enter_t);
+                                let logo_rect =
+                                    Rect::from_center_size(rect.center(), Vec2::splat(logo_side));
+                                ui.put(
+                                    logo_rect,
+                                    egui::Image::new(egui::load::SizedTexture::new(
+                                        logo.id(),
+                                        logo_rect.size(),
+                                    )),
+                                );
+                            } else {
+                                draw_kino_emblem(ui, lerp(56.0, 66.0, enter_t), 0.0);
+                            }
+                            ui.add_space(16.0);
+                            ui.label(
+                                egui::RichText::new("Kino")
+                                    .font(font_semibold(30.0))
+                                    .color(ACCENT_ICE),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new("Play any audio or video format")
+                                    .size(13.5)
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.add_space(24.0);
+
+                            if pill_primary_button(ui, "Open a file").clicked() {
+                                open_clicked = true;
+                            }
+
+                            ui.add_space(16.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "or drag and drop a file directly into this window",
+                                )
+                                .size(12.0)
+                                .color(Color32::from_rgb(122, 130, 150)),
+                            );
+                        });
+                    });
+            });
+
+        if open_clicked {
+            self.pick_and_open_file();
+        }
+    }
+
+    fn paint_audio_ambient_gradients(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        rect: Rect,
+        corner_radius: CornerRadius,
+    ) {
+        let t = self.started_at.elapsed().as_secs_f32();
+        let energy = self.audio_energy;
+        let bass = self.audio_bass;
+        let mix = (bass * 0.65 + energy * 0.35).clamp(0.0, 1.0);
+
+        // 4 forme astratte fluide in movimento ampio (in coordinate normalizzate 0..1)
+        let blobs = [
+            (
+                0.5 + ((t * 0.38).sin() * 0.34 + (t * 0.17).cos() * 0.08),
+                0.5 + ((t * 0.27).cos() * 0.28 + (t * 0.13).sin() * 0.07),
+                0.38 + bass * 0.16,
+                0.24 + energy * 0.12,
+                t * 0.25,
+                t * 0.9,
+                [ACCENT_ORANGE.r() as f32, ACCENT_ORANGE.g() as f32, ACCENT_ORANGE.b() as f32],
+                0.08 + bass * 0.19,
+            ),
+            (
+                0.5 + (t * 0.31 + 2.2).cos() * 0.33,
+                0.5 + (t * 0.41 + 1.1).sin() * 0.26,
+                0.42 + energy * 0.15,
+                0.26 + bass * 0.10,
+                -t * 0.21 + 0.8,
+                t * 0.75 + 1.9,
+                [86.0, 82.0, 206.0],
+                0.07 + energy * 0.16,
+            ),
+            (
+                0.5 + (t * 0.26 + 4.3).sin() * 0.30,
+                0.5 + (t * 0.35 + 2.8).cos() * 0.24,
+                0.36 + mix * 0.13,
+                0.22 + energy * 0.10,
+                t * 0.18 + 2.1,
+                t * 0.65 + 3.4,
+                [46.0, 128.0, 198.0],
+                0.05 + energy * 0.13,
+            ),
+            (
+                0.5 + (t * 0.29).sin() * 0.12,
+                0.5 + (t * 0.23).cos() * 0.10,
+                0.30 + mix * 0.14,
+                0.20 + bass * 0.10,
+                t * 0.33 + 1.2,
+                t * 1.1 + 0.7,
+                [ACCENT_GLOW.r() as f32, ACCENT_GLOW.g() as f32, ACCENT_GLOW.b() as f32],
+                0.04 + mix * 0.12,
+            ),
+        ];
+
+        let w = 240usize;
+        let h = 150usize;
+        let bg_r = BG_CINEMA.r() as f32;
+        let bg_g = BG_CINEMA.g() as f32;
+        let bg_b = BG_CINEMA.b() as f32;
+        let mut pixels = vec![BG_CINEMA; w * h];
+        let trig: Vec<(f32, f32)> = blobs.iter().map(|b| b.4.sin_cos()).collect();
+
+        for py in 0..h {
+            let v = (py as f32 + 0.5) / h as f32;
+            let row = py * w;
+            for px in 0..w {
+                let u = (px as f32 + 0.5) / w as f32;
+                let mut r = bg_r;
+                let mut g = bg_g;
+                let mut b_col = bg_b;
+
+                for (idx, b) in blobs.iter().enumerate() {
+                    let dx = u - b.0;
+                    let dy = v - b.1;
+                    let (rs, rc) = trig[idx];
+                    let lx = (dx * rc + dy * rs) / b.2;
+                    let ly = (-dx * rs + dy * rc) / b.3;
+                    let theta = ly.atan2(lx);
+                    let deform = 1.0
+                        + 0.24 * (2.0 * theta + b.5).sin()
+                        + 0.14 * (3.0 * theta - b.5 * 0.7).cos();
+                    let d2 = (lx * lx + ly * ly) / (deform * deform);
+                    if d2 < 4.5 {
+                        let a = ((-d2 * 1.9).exp() * b.7).clamp(0.0, 1.0);
+                        r += (b.6[0] - r) * a;
+                        g += (b.6[1] - g) * a;
+                        b_col += (b.6[2] - b_col) * a;
+                    }
+                }
+
+                // Interleaved gradient noise per eliminare il banding a 8-bit sulle sfumature scure
+                let ign = (52.982_918 * (0.067_110_56 * px as f32 + 0.005_837_15 * py as f32).fract())
+                    .fract();
+                let dither = (ign - 0.5) * 1.25;
+                pixels[row + px] = Color32::from_rgb(
+                    (r + dither).round().clamp(0.0, 255.0) as u8,
+                    (g + dither).round().clamp(0.0, 255.0) as u8,
+                    (b_col + dither).round().clamp(0.0, 255.0) as u8,
+                );
+            }
+        }
+
+        let img = egui::ColorImage {
+            size: [w, h],
+            pixels,
+        };
+        let tex = match &mut self.ambient_texture {
+            Some(tex) => {
+                tex.set(img, egui::TextureOptions::LINEAR);
+                tex.id()
+            }
+            None => {
+                let handle = ctx.load_texture("kino_audio_ambient", img, egui::TextureOptions::LINEAR);
+                let id = handle.id();
+                self.ambient_texture = Some(handle);
+                id
+            }
+        };
+
+        ui.put(
+            rect,
+            egui::Image::new(egui::load::SizedTexture::new(tex, rect.size()))
+                .corner_radius(corner_radius),
+        );
+    }
+
+    fn render_audio_stage(&self, ctx: &egui::Context, info: &crate::probe::MediaInfo) {
+        let t = self.started_at.elapsed().as_secs_f32();
+        let playing = self.player.is_playing();
+        let energy = self.audio_energy;
+        let bass = self.audio_bass;
+
+        egui::Area::new(Id::new("kino_audio_card"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, -8.0))
+            .show(ctx, |ui| {
+                show_frosted_glass_pill(
+                    ui,
+                    30,
+                    38,
+                    30,
+                    1.0,
+                    self.settings.glass_intensity,
+                    None,
+                    |ui| {
+                        ui.set_width(390.0);
+                        ui.vertical_centered(|ui| {
+                            draw_audio_visualizer(ui, playing, t, energy, bass);
+                            ui.add_space(18.0);
+                            ui.label(
+                                egui::RichText::new(info.display_name())
+                                    .size(18.0)
+                                    .strong()
+                                    .color(ACCENT_ICE),
+                            );
+                            ui.add_space(6.0);
+                            if let Some(a) = &info.audio {
+                                ui.label(
+                                    egui::RichText::new(format_audio_summary(info, a))
+                                        .size(12.5)
+                                        .color(TEXT_MUTED),
+                                );
+                            }
+                        });
+                    },
+                );
+            });
+    }
+
+    fn render_error_card(&self, ctx: &egui::Context, err: &str) {
+        egui::Area::new(Id::new("kino_error_card"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                show_frosted_glass_pill(
+                    ui,
+                    26,
+                    30,
+                    24,
+                    1.0,
+                    self.settings.glass_intensity,
+                    None,
+                    |ui| {
+                        ui.set_width(400.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new("Unable to play file")
+                                    .size(17.0)
+                                    .strong()
+                                    .color(ERROR_CORAL),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(egui::RichText::new(err).size(12.5).color(TEXT_MUTED));
+                        });
+                    },
+                );
+            });
+    }
+
+    fn render_drop_overlay(&self, ui: &mut egui::Ui, rect: Rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(10, 14, 24, 185));
+        let inner = rect.shrink(28.0);
+        p.rect_stroke(
+            inner,
+            CornerRadius::same(28),
+            Stroke::new(2.0_f32, ACCENT_ORANGE),
+            StrokeKind::Inside,
+        );
+        p.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Drop file to play in Kino",
+            font_medium(22.0),
+            ACCENT_ICE,
+        );
+    }
+
+    fn render_floating_hud(&mut self, ctx: &egui::Context) {
+        // Sulla Home Screen non mostriamo le pillole floating (niente overlap!)
+        let Some(info) = self.player.media().cloned() else {
+            self.hud_hovered = false;
+            return;
+        };
+
+        let alpha = smoothstep(self.hud_alpha);
+        if alpha <= 0.0 {
+            self.hud_hovered = false;
+            return;
+        }
+
+        let screen = ctx.screen_rect();
+        let mut hovered = false;
+
+        // Offset verticale sincronizzato con l'opacità
+        let slide = (1.0 - alpha) * 8.0;
+        let glass_intensity = self.settings.glass_intensity;
+        let show_badges = self.settings.show_codec_badges;
+        let mut go_home = false;
+        let mut open_file = false;
+
+        // --- Pillola Superiore (Frosted Glass, stessa distanza dai bordi della pillola inferiore) ---
+        let edge_margin = 22.0;
+        let top_resp = egui::Area::new(Id::new("kino_top_pill"))
+            .order(egui::Order::Middle)
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, edge_margin - slide))
+            .show(ctx, |ui| {
+                let max_w = if self.fullscreen {
+                    (screen.width() - 40.0).clamp(260.0, 680.0)
+                } else {
+                    (screen.width() - 324.0).clamp(240.0, 680.0)
+                };
+                let backdrop = self.current_glass_backdrop();
+                show_frosted_glass_pill(ui, 22, 12, 6, alpha, glass_intensity, backdrop, |ui| {
+                    ui.set_max_width(max_w - 24.0);
+                    ui.set_height(30.0);
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+
+                        if icon_circle_button(
+                            ui,
+                            Id::new("btn_home"),
+                            28.0,
+                            false,
+                            alpha,
+                            |p, r, c| draw_home_icon(p, r, c),
+                        )
+                        .on_hover_text("Back to home")
+                        .clicked()
+                        {
+                            go_home = true;
+                        }
+
+                        if icon_circle_button(
+                            ui,
+                            Id::new("btn_open"),
+                            28.0,
+                            false,
+                            alpha,
+                            |p, r, c| draw_folder_icon(p, r, c),
+                        )
+                        .on_hover_text("Open file (O)")
+                        .clicked()
+                        {
+                            open_file = true;
+                        }
+
+                        let badge_reserve = if show_badges {
+                            let v_w = if info.video.is_some() { 108.0 } else { 0.0 };
+                            let a_w = if info.audio.is_some() { 54.0 } else { 0.0 };
+                            v_w + a_w
+                        } else {
+                            0.0
+                        };
+                        let name_max_w = (max_w - 24.0 - 76.0 - badge_reserve).max(90.0);
+                        ui.scope(|ui| {
+                            ui.set_max_width(name_max_w);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(info.display_name())
+                                        .size(13.0)
+                                        .strong()
+                                        .color(with_alpha(TEXT_PRIMARY, alpha)),
+                                )
+                                .truncate(),
+                            );
+                        });
+
+                        if show_badges {
+                            if let Some(v) = &info.video {
+                                badge_pill(
+                                    ui,
+                                    &format!(
+                                        "{} {}x{}",
+                                        v.codec_name.to_uppercase(),
+                                        v.width,
+                                        v.height
+                                    ),
+                                    alpha,
+                                );
+                            }
+                            if let Some(a) = &info.audio {
+                                badge_pill(ui, &a.codec_name.to_uppercase(), alpha);
+                            }
+                        }
+                    });
+                });
+            });
+
+        if go_home {
+            self.return_to_home(ctx);
+            return;
+        }
+        if open_file {
+            self.pick_and_open_file();
+        }
+
+        if top_resp.response.contains_pointer() {
+            hovered = true;
+        }
+
+        // --- Pillola Inferiore (Frosted Glass) ---
+        let bot_resp = egui::Area::new(Id::new("kino_bottom_pill"))
+            .order(egui::Order::Middle)
+            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -edge_margin + slide))
+            .show(ctx, |ui| {
+                let pill_w = (screen.width() - 40.0).clamp(420.0, 660.0);
+                let backdrop = self.current_glass_backdrop();
+                let bg_idx = ui.painter().add(egui::Shape::Noop);
+                let inner = egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(20, 12))
+                    .show(ui, |ui| {
+                        let inner_w = pill_w - 40.0;
+                        ui.set_width(inner_w);
+                        ui.vertical(|ui| {
+                            self.render_timeline_row(ui, inner_w, alpha);
+                            ui.add_space(6.0);
+                            self.render_transport_row(ctx, ui, inner_w, alpha);
+                        });
+                    });
+                let shapes = build_frosted_glass_shapes(
+                    inner.response.rect,
+                    28.0,
+                    alpha,
+                    glass_intensity,
+                    backdrop,
+                );
+                ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
+            });
+
+        let bot_rect = bot_resp.response.rect;
+        if bot_resp.response.contains_pointer() {
+            hovered = true;
+        }
+
+        if self.hud_popover != HudPopover::None {
+            self.last_hud_popover = self.hud_popover;
+        }
+
+        let speed_pop_t = ctx.animate_bool_with_time(
+            Id::new("kino_pop_speed_open"),
+            self.hud_popover == HudPopover::Speed,
+            0.15,
+        );
+        let eq_pop_t = ctx.animate_bool_with_time(
+            Id::new("kino_pop_eq_open"),
+            self.hud_popover == HudPopover::Equalizer,
+            0.15,
+        );
+
+        let visible_popover = if self.hud_popover != HudPopover::None {
+            self.hud_popover
+        } else {
+            self.last_hud_popover
+        };
+        let pop_t = match visible_popover {
+            HudPopover::Speed => speed_pop_t,
+            HudPopover::Equalizer => eq_pop_t,
+            HudPopover::None => 0.0,
+        };
+
+        if visible_popover != HudPopover::None && pop_t > 0.01 {
+            let interactive = self.hud_popover == visible_popover;
+            let pop_resp = self.render_hud_popover(
+                ctx,
+                visible_popover,
+                bot_rect,
+                alpha,
+                pop_t,
+                interactive,
+                glass_intensity,
+            );
+            if interactive && pop_resp.contains_pointer() {
+                hovered = true;
+            }
+            if interactive {
+                if let Some(click_pos) = ctx.input(|i| {
+                    i.pointer
+                        .primary_clicked()
+                        .then(|| i.pointer.interact_pos())
+                        .flatten()
+                }) {
+                    if !pop_resp.rect.contains(click_pos) && !bot_rect.contains(click_pos) {
+                        self.hud_popover = HudPopover::None;
+                        self.speed_drag = None;
+                    }
+                }
+            }
+        } else if self.hud_popover == HudPopover::None {
+            self.last_hud_popover = HudPopover::None;
+        }
+
+        self.hud_hovered = hovered;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_hud_popover(
+        &mut self,
+        ctx: &egui::Context,
+        popover: HudPopover,
+        bot_rect: Rect,
+        alpha: f32,
+        pop_t: f32,
+        interactive: bool,
+        glass_intensity: f32,
+    ) -> egui::Response {
+        let backdrop = self.current_glass_backdrop();
+        let eased = ease_out_cubic(pop_t);
+        let pop_alpha = alpha * eased;
+        let pop_slide = (1.0 - eased) * 8.0;
+        egui::Area::new(Id::new("kino_hud_popover"))
+            .order(egui::Order::Foreground)
+            .interactable(interactive)
+            .pivot(egui::Align2::RIGHT_BOTTOM)
+            .fixed_pos(Pos2::new(bot_rect.right(), bot_rect.top() - 10.0 + pop_slide))
+            .show(ctx, |ui| {
+                let bg_idx = ui.painter().add(egui::Shape::Noop);
+                let inner = egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(16, 14))
+                    .show(ui, |ui| match popover {
+                        HudPopover::Speed => self.render_speed_popover(ui, pop_alpha),
+                        HudPopover::Equalizer => self.render_eq_popover(ui, pop_alpha),
+                        HudPopover::None => {}
+                    });
+                let mut shapes = build_frosted_glass_shapes(
+                    inner.response.rect,
+                    20.0,
+                    pop_alpha,
+                    glass_intensity,
+                    backdrop,
+                );
+                shapes.push(egui::Shape::rect_filled(
+                    inner.response.rect,
+                    CornerRadius::same(20),
+                    with_alpha(Color32::from_rgba_unmultiplied(10, 12, 18, 92), pop_alpha),
+                ));
+                ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
+            })
+            .response
+    }
+
+    fn render_speed_popover(&mut self, ui: &mut egui::Ui, alpha: f32) {
+        let card_w = 240.0;
+        ui.set_width(card_w);
+        let current = self.speed_drag.unwrap_or_else(|| self.player.speed());
+        let is_default = (current - 1.0).abs() < 0.01;
+        let active_t = ui
+            .ctx()
+            .animate_bool_with_time(Id::new("spd_nondefault"), !is_default, 0.14);
+        let slide_t = ease_out_cubic(active_t);
+        let val_col = with_alpha(lerp_color_rgb(TEXT_MUTED, ACCENT_GLOW, active_t), alpha);
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(card_w, 24.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                let (title_rect, _) = ui.allocate_exact_size(Vec2::new(56.0, 24.0), Sense::hover());
+                paint_ink_centered_text(
+                    ui.painter(),
+                    title_rect,
+                    egui::Align2::LEFT_CENTER,
+                    "Speed".to_owned(),
+                    font_semibold(13.0),
+                    with_alpha(TEXT_PRIMARY, alpha),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if slide_t > 0.005 {
+                        let slot_w = (46.0 + 8.0) * slide_t;
+                        let (slot_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(slot_w, 24.0), Sense::hover());
+                        if !is_default {
+                            let chip_rect = Rect::from_min_size(
+                                Pos2::new(slot_rect.right() - 46.0, slot_rect.top()),
+                                Vec2::new(46.0, 24.0),
+                            );
+                            let mut chip_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(chip_rect)
+                                    .layout(Layout::left_to_right(Align::Center)),
+                            );
+                            if compact_chip(
+                                &mut chip_ui,
+                                Id::new("spd_reset"),
+                                "Reset",
+                                false,
+                                alpha * (slide_t * slide_t),
+                                46.0,
+                            )
+                            .clicked()
+                            {
+                                self.speed_drag = None;
+                                self.player.set_speed(1.0);
+                                self.last_activity = Instant::now();
+                            }
+                        }
+                    }
+                    let val_text = format_speed(current);
+                    let val_font = font_semibold(12.5);
+                    let val_w = ui
+                        .painter()
+                        .layout_no_wrap(val_text.clone(), val_font.clone(), val_col)
+                        .size()
+                        .x
+                        .ceil()
+                        .max(24.0);
+                    let (val_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(val_w, 24.0), Sense::hover());
+                    paint_ink_centered_text(
+                        ui.painter(),
+                        val_rect,
+                        egui::Align2::RIGHT_CENTER,
+                        val_text,
+                        val_font,
+                        val_col,
+                    );
+                });
+            },
+        );
+
+        ui.add_space(6.0);
+
+        let target_frac = ((current - MIN_SPEED) / (MAX_SPEED - MIN_SPEED)).clamp(0.0, 1.0) as f32;
+        let anim_frac = ui.ctx().animate_value_with_time(
+            Id::new("speed_slider_pos"),
+            target_frac,
+            if self.speed_drag.is_some() { 0.0 } else { 0.18 },
+        );
+        let (new_frac, dragging, released) = pill_progress_bar(
+            ui,
+            Id::new("speed_slider"),
+            card_w,
+            20.0,
+            anim_frac,
+            true,
+            alpha,
+            None,
+        );
+        let raw_speed = MIN_SPEED + (new_frac as f64) * (MAX_SPEED - MIN_SPEED);
+        let snapped = (raw_speed * 20.0).round() / 20.0;
+        if dragging {
+            self.speed_drag = Some(snapped.clamp(MIN_SPEED, MAX_SPEED));
+            self.last_activity = Instant::now();
+        } else if released {
+            self.speed_drag = None;
+            self.player.set_speed(snapped.clamp(MIN_SPEED, MAX_SPEED));
+            self.last_activity = Instant::now();
+        }
+
+        ui.add_space(6.0);
+
+        let chip_w = (card_w - 18.0) / 4.0;
+        let rows = [[0.5_f64, 0.75, 1.0, 1.25], [1.5, 2.0, 3.0, 4.0]];
+        for (row_idx, row) in rows.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for &preset in row {
+                    let active = (current - preset).abs() < 0.02;
+                    if compact_chip(
+                        ui,
+                        Id::new(("spd_chip", (preset * 100.0) as i32)),
+                        &format_speed(preset),
+                        active,
+                        alpha,
+                        chip_w,
+                    )
+                    .clicked()
+                    {
+                        self.speed_drag = None;
+                        self.player.set_speed(preset);
+                        self.last_activity = Instant::now();
+                    }
+                }
+            });
+            if row_idx == 0 {
+                ui.add_space(6.0);
+            }
+        }
+    }
+
+    fn render_eq_popover(&mut self, ui: &mut egui::Ui, alpha: f32) {
+        let card_w = 256.0;
+        ui.set_width(card_w);
+        let mut eq = self.player.eq();
+        let mut changed = false;
+        let reset_t = ui
+            .ctx()
+            .animate_bool_with_time(Id::new("eq_nonflat"), !eq.is_flat(), 0.18);
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(card_w, 24.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                let (title_rect, _) = ui.allocate_exact_size(Vec2::new(76.0, 24.0), Sense::hover());
+                paint_ink_centered_text(
+                    ui.painter(),
+                    title_rect,
+                    egui::Align2::LEFT_CENTER,
+                    "Equalizer".to_owned(),
+                    font_semibold(13.0),
+                    with_alpha(TEXT_PRIMARY, alpha),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !eq.is_flat()
+                        && compact_chip(
+                            ui,
+                            Id::new("eq_reset"),
+                            "Reset",
+                            false,
+                            alpha * reset_t.max(0.25),
+                            46.0,
+                        )
+                        .clicked()
+                    {
+                        eq = EqBands::default();
+                        changed = true;
+                    }
+                });
+            },
+        );
+
+        ui.add_space(6.0);
+
+        let presets: [(&str, EqBands); 4] = [
+            ("Flat", EqBands { bass_db: 0.0, mid_db: 0.0, treble_db: 0.0 }),
+            ("Bass", EqBands { bass_db: 6.0, mid_db: 0.0, treble_db: 1.5 }),
+            ("Vocal", EqBands { bass_db: -2.0, mid_db: 4.5, treble_db: 2.0 }),
+            ("Cinema", EqBands { bass_db: 4.5, mid_db: 1.0, treble_db: 3.5 }),
+        ];
+        let chip_w = (card_w - 18.0) / 4.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (name, preset) in presets {
+                let active = (eq.bass_db - preset.bass_db).abs() < 0.25
+                    && (eq.mid_db - preset.mid_db).abs() < 0.25
+                    && (eq.treble_db - preset.treble_db).abs() < 0.25;
+                if compact_chip(ui, Id::new(("eq_preset", name)), name, active, alpha, chip_w)
+                    .clicked()
+                {
+                    eq = preset;
+                    changed = true;
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+
+        if eq_band_row(ui, "eq_bass", "Bass", &mut eq.bass_db, card_w, alpha) {
+            changed = true;
+        }
+        ui.add_space(4.0);
+        if eq_band_row(ui, "eq_mid", "Mid", &mut eq.mid_db, card_w, alpha) {
+            changed = true;
+        }
+        ui.add_space(4.0);
+        if eq_band_row(ui, "eq_treble", "Treble", &mut eq.treble_db, card_w, alpha) {
+            changed = true;
+        }
+
+        if changed {
+            self.player.set_eq(eq);
+            self.last_activity = Instant::now();
+        }
+    }
+
+    fn render_timeline_row(&mut self, ui: &mut egui::Ui, row_w: f32, alpha: f32) {
+        let duration = self.player.duration_secs();
+        let current = self.player.position_secs();
+        let display_pos = self.scrub_value.unwrap_or(current);
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(row_w, 20.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+
+                let time_w = if duration >= 3600.0 { 54.0 } else { 38.0 };
+                let (cur_rect, _) = ui.allocate_exact_size(Vec2::new(time_w, 20.0), Sense::hover());
+                paint_ink_centered_text(
+                    ui.painter(),
+                    cur_rect,
+                    egui::Align2::CENTER_CENTER,
+                    format_time(display_pos),
+                    font_medium(12.0),
+                    with_alpha(TEXT_PRIMARY, alpha),
+                );
+
+                let bar_w = (row_w - time_w * 2.0 - 20.0).max(80.0);
+                let frac = if duration > 0.0 {
+                    (display_pos / duration).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+
+                let (new_frac, dragging, released) = pill_progress_bar(
+                    ui,
+                    Id::new("timeline_bar"),
+                    bar_w,
+                    20.0,
+                    frac,
+                    duration > 0.0,
+                    alpha,
+                    if duration > 0.0 { Some(duration) } else { None },
+                );
+
+                if duration > 0.0 {
+                    if dragging {
+                        self.scrub_value = Some((new_frac as f64) * duration);
+                    } else if released {
+                        self.scrub_value = None;
+                        self.player.seek((new_frac as f64) * duration);
+                    }
+                }
+
+                let (dur_rect, _) = ui.allocate_exact_size(Vec2::new(time_w, 20.0), Sense::hover());
+                paint_ink_centered_text(
+                    ui.painter(),
+                    dur_rect,
+                    egui::Align2::CENTER_CENTER,
+                    format_time(duration),
+                    font_medium(12.0),
+                    with_alpha(TEXT_MUTED, alpha),
+                );
+            },
+        );
+    }
+
+    fn render_transport_row(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        row_w: f32,
+        alpha: f32,
+    ) {
+        // Riga a 3 colonne con altezza fissa 42px e Align::Center perfetto su tutti gli elementi
+        let row_h = 42.0;
+        let side_w = ((row_w - 150.0) * 0.5).max(110.0);
+        let center_w = row_w - side_w * 2.0;
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(row_w, row_h),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+
+                // Colonna sinistra: Mute + Volume (larghezza fissa side_w per centrare esattamente il Play)
+                ui.allocate_ui_with_layout(
+                    Vec2::new(side_w, row_h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_width(side_w);
+                        ui.spacing_mut().item_spacing.x = 8.0;
+
+                        let muted = self.player.is_muted();
+                        let vol = self.player.volume();
+                        let eff_vol = if muted { 0.0 } else { vol };
+                        let num_t = ctx.animate_bool_with_time(
+                            Id::new("vol_num_fade"),
+                            self.vol_swiping,
+                            0.06,
+                        );
+                        let icon_alpha = (1.0 - num_t / 0.45).clamp(0.0, 1.0);
+                        let num_alpha = ((num_t - 0.55) / 0.45).clamp(0.0, 1.0);
+                        let pct_text = format!("{}", (eff_vol * 100.0).round() as u32);
+
+                        if icon_circle_button(
+                            ui,
+                            Id::new("btn_mute"),
+                            30.0,
+                            false,
+                            alpha,
+                            |p, r, c| {
+                                if icon_alpha > 0.01 {
+                                    draw_volume_icon(p, r, with_alpha(c, icon_alpha), eff_vol);
+                                }
+                                if num_alpha > 0.01 {
+                                    paint_ink_centered_text(
+                                        p,
+                                        r,
+                                        egui::Align2::CENTER_CENTER,
+                                        pct_text.clone(),
+                                        font_semibold(12.0),
+                                        with_alpha(c, num_alpha),
+                                    );
+                                }
+                            },
+                        )
+                        .on_hover_text("Mute (M)")
+                        .clicked()
+                        {
+                            self.player.toggle_mute();
+                        }
+
+                        let (new_vol, dragging, released) = pill_progress_bar(
+                            ui,
+                            Id::new("vol_bar"),
+                            78.0,
+                            20.0,
+                            eff_vol,
+                            true,
+                            alpha,
+                            None,
+                        );
+                        self.vol_swiping = dragging;
+                        if dragging || released {
+                            self.player.set_volume(new_vol);
+                        }
+                    },
+                );
+
+                // Colonna centrale: -5s, Play/Pausa (morphing animato), +5s — perfettamente centrati!
+                ui.allocate_ui_with_layout(
+                    Vec2::new(center_w, row_h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_width(center_w);
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        let controls_w = 32.0 + 12.0 + 40.0 + 12.0 + 32.0;
+                        ui.add_space(((center_w - controls_w) * 0.5).max(0.0));
+
+                        let step = self.settings.seek_step_secs;
+                        let step_lbl = step as u32;
+                        if icon_circle_button(
+                            ui,
+                            Id::new("btn_back"),
+                            32.0,
+                            false,
+                            alpha,
+                            |p, r, c| draw_skip_icon(p, r, c, false),
+                        )
+                        .on_hover_text(format!("Back {step_lbl}s (Left Arrow)"))
+                        .clicked()
+                        {
+                            self.seek_relative_with_feedback(-step);
+                        }
+
+                        let morph = self.play_morph;
+                        let tip = if self.player.is_playing() {
+                            "Pause (Space)"
+                        } else {
+                            "Play (Space)"
+                        };
+                        if icon_circle_button(
+                            ui,
+                            Id::new("btn_play"),
+                            40.0,
+                            true,
+                            alpha,
+                            |p, r, c| draw_morph_play_pause(p, r, c, morph),
+                        )
+                        .on_hover_text(tip)
+                        .clicked()
+                        {
+                            self.toggle_play_pause_with_feedback();
+                        }
+
+                        if icon_circle_button(
+                            ui,
+                            Id::new("btn_fwd"),
+                            32.0,
+                            false,
+                            alpha,
+                            |p, r, c| draw_skip_icon(p, r, c, true),
+                        )
+                        .on_hover_text(format!("Forward {step_lbl}s (Right Arrow)"))
+                        .clicked()
+                        {
+                            self.seek_relative_with_feedback(step);
+                        }
+                    },
+                );
+
+                // Colonna destra: Fullscreen + Equalizer + Speed (Impostazioni resta in alto)
+                ui.allocate_ui_with_layout(
+                    Vec2::new(side_w, row_h),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.set_min_width(side_w);
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                        let fs_tip = if self.fullscreen {
+                            "Exit fullscreen (F / Esc)"
+                        } else {
+                            "Fullscreen (F)"
+                        };
+                        if icon_circle_button(
+                            ui,
+                            Id::new("btn_fs"),
+                            30.0,
+                            false,
+                            alpha,
+                            |p, r, c| draw_fullscreen_icon(p, r, c, self.fullscreen),
+                        )
+                        .on_hover_text(fs_tip)
+                        .clicked()
+                        {
+                            self.toggle_fullscreen(ctx);
+                        }
+
+                        let eq_active =
+                            !self.player.eq().is_flat() || self.hud_popover == HudPopover::Equalizer;
+                        let eq_act_t = ctx.animate_bool_with_time(
+                            Id::new("btn_eq_act"),
+                            eq_active,
+                            0.16,
+                        );
+                        if icon_circle_button(
+                            ui,
+                            Id::new("btn_eq_hud"),
+                            30.0,
+                            false,
+                            alpha,
+                            |p, r, c| {
+                                let col = with_alpha(
+                                    lerp_color_rgb(c, ACCENT_GLOW, eq_act_t),
+                                    alpha,
+                                );
+                                draw_eq_icon(p, r, col);
+                            },
+                        )
+                        .on_hover_text("Equalizer")
+                        .clicked()
+                        {
+                            self.hud_popover = if self.hud_popover == HudPopover::Equalizer {
+                                HudPopover::None
+                            } else {
+                                HudPopover::Equalizer
+                            };
+                            self.last_activity = Instant::now();
+                        }
+
+                        let speed = self.speed_drag.unwrap_or_else(|| self.player.speed());
+                        let speed_active =
+                            (speed - 1.0).abs() > 0.01 || self.hud_popover == HudPopover::Speed;
+                        let spd_resp = speed_pill_button(
+                            ui,
+                            Id::new("btn_speed_hud"),
+                            &format_speed(speed),
+                            speed_active,
+                            alpha,
+                        )
+                        .on_hover_text("Playback speed (0.5x – 4x) • Right-click to reset");
+                        if spd_resp.clicked() {
+                            self.hud_popover = if self.hud_popover == HudPopover::Speed {
+                                HudPopover::None
+                            } else {
+                                HudPopover::Speed
+                            };
+                            self.last_activity = Instant::now();
+                        } else if spd_resp.secondary_clicked() {
+                            self.speed_drag = None;
+                            self.player.set_speed(1.0);
+                            self.last_activity = Instant::now();
+                        }
+                    },
+                );
+            },
+        );
+    }
+    fn render_title_bar_in(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        outer_rect: Rect,
+        is_maximized: bool,
+    ) {
+        let bar_rect = Rect::from_min_size(
+            outer_rect.left_top(),
+            Vec2::new(outer_rect.width(), 36.0),
+        );
+
+        // Drag & doppio click sull'area vuota della barra
+        let drag_resp = ui.interact(bar_rect, Id::new("title_bar_drag"), Sense::click_and_drag());
+        if drag_resp.double_clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+        } else if drag_resp.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+
+        let inner_rect = bar_rect.shrink2(Vec2::new(14.0, 0.0));
+        let mut bar_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+
+        // Sinistra: logo + nome app
+        bar_ui.spacing_mut().item_spacing.x = 8.0;
+        if let Some(logo) = &self.logo_small_texture {
+            let (r, _) = bar_ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+            bar_ui.put(
+                r,
+                egui::Image::new(egui::load::SizedTexture::new(logo.id(), r.size())),
+            );
+        }
+        bar_ui.label(
+            egui::RichText::new("Kino")
+                .font(font_medium(13.0))
+                .color(TEXT_PRIMARY),
+        );
+
+        // Destra: controlli finestra (Chiudi, Massimizza/Ripristina, Minimizza)
+        bar_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+
+            if window_ctrl_button(
+                ui,
+                Id::new("win_close"),
+                Color32::from_rgb(232, 72, 85),
+                draw_close_icon,
+            )
+            .on_hover_text("Close")
+            .clicked()
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+
+            if window_ctrl_button(
+                ui,
+                Id::new("win_max"),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 32),
+                |p, r, c| draw_maximize_icon(p, r, c, is_maximized),
+            )
+            .on_hover_text(if is_maximized { "Restore" } else { "Maximize" })
+            .clicked()
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+            }
+
+            if window_ctrl_button(
+                ui,
+                Id::new("win_min"),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 32),
+                draw_minimize_icon,
+            )
+            .on_hover_text("Minimize")
+            .clicked()
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+
+            ui.add_space(4.0);
+            if window_ctrl_button(
+                ui,
+                Id::new("win_settings"),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 32),
+                draw_gear_icon,
+            )
+            .on_hover_text("Settings & Credits (,)")
+            .clicked()
+            {
+                self.settings_open = !self.settings_open;
+                if self.settings_open {
+                    self.hud_popover = HudPopover::None;
+                }
+                self.last_activity = Instant::now();
+            }
+        });
+    }
+
+    fn handle_window_resize(&self, ctx: &egui::Context) {
+        if self.fullscreen || ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            return;
+        }
+        let rect = ctx.screen_rect();
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+            return;
+        };
+        let edge = 5.0;
+        let left = pos.x <= rect.left() + edge;
+        let right = pos.x >= rect.right() - edge;
+        let top = pos.y <= rect.top() + edge;
+        let bottom = pos.y >= rect.bottom() - edge;
+
+        let dir = match (left, right, top, bottom) {
+            (true, _, true, _) => Some(egui::ResizeDirection::NorthWest),
+            (_, true, true, _) => Some(egui::ResizeDirection::NorthEast),
+            (true, _, _, true) => Some(egui::ResizeDirection::SouthWest),
+            (_, true, _, true) => Some(egui::ResizeDirection::SouthEast),
+            (true, _, _, _) => Some(egui::ResizeDirection::West),
+            (_, true, _, _) => Some(egui::ResizeDirection::East),
+            (_, _, true, _) => Some(egui::ResizeDirection::North),
+            (_, _, _, true) => Some(egui::ResizeDirection::South),
+            _ => None,
+        };
+
+        if let Some(d) = dir {
+            ctx.set_cursor_icon(match d {
+                egui::ResizeDirection::North | egui::ResizeDirection::South => {
+                    egui::CursorIcon::ResizeVertical
+                }
+                egui::ResizeDirection::East | egui::ResizeDirection::West => {
+                    egui::CursorIcon::ResizeHorizontal
+                }
+                egui::ResizeDirection::NorthWest | egui::ResizeDirection::SouthEast => {
+                    egui::CursorIcon::ResizeNwSe
+                }
+                egui::ResizeDirection::NorthEast | egui::ResizeDirection::SouthWest => {
+                    egui::CursorIcon::ResizeNeSw
+                }
+            });
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(d));
+            }
+        }
+    }
+}
+
+impl eframe::App for MediaPlayerApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        egui::Rgba::TRANSPARENT.to_array()
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_window_resize(ctx);
+        self.handle_drag_and_drop(ctx);
+        self.handle_shortcuts(ctx);
+
+        if let Some(frame) = self.player.update() {
+            let blur_img = make_frosted_backdrop_image(&frame.rgba, frame.width, frame.height);
+            match &mut self.video_blur_texture {
+                Some(tex) => tex.set(blur_img, egui::TextureOptions::LINEAR),
+                None => {
+                    self.video_blur_texture = Some(ctx.load_texture(
+                        "video_frame_blur",
+                        blur_img,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [frame.width, frame.height],
+                &frame.rgba,
+            );
+            match &mut self.video_texture {
+                Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
+                None => {
+                    self.video_texture =
+                        Some(ctx.load_texture("video_frame", image, egui::TextureOptions::LINEAR));
+                }
+            }
+        }
+
+        let hide_cursor = self.update_animations(ctx);
+        self.render_viewport(ctx);
+        self.render_floating_hud(ctx);
+
+        let settings_anim = ctx.animate_bool_with_time(
+            Id::new("kino_settings_modal_anim"),
+            self.settings_open,
+            0.18,
+        );
+        if self.settings_open || settings_anim > 0.01 {
+            let backdrop = self.current_glass_backdrop();
+            let anim_t = ease_out_cubic(settings_anim);
+            let outcome = render_settings_modal(
+                ctx,
+                &mut self.settings,
+                &mut self.settings_tab,
+                self.logo_texture.as_ref(),
+                backdrop,
+                anim_t,
+                self.settings_open,
+            );
+            if outcome.changed {
+                self.player.set_loop_playback(self.settings.loop_playback);
+                if outcome.default_volume_changed {
+                    self.player.set_volume(self.settings.default_volume);
+                }
+                self.settings.save();
+            }
+            if outcome.close_requested {
+                self.settings_open = false;
+            }
+        }
+
+        if hide_cursor && !self.settings_open && ctx.input(|i| i.pointer.hover_pos().is_some()) {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+
+        let needs_repaint = self.player.is_playing()
+            || self.is_animating()
+            || (self.player.media().is_some() && self.video_texture.is_none());
+
+        if needs_repaint {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+}
+
+// --- Componenti UI custom, animazioni e icone vettoriali ---
+
+fn badge_pill(ui: &mut egui::Ui, text: &str, alpha: f32) {
+    let font = font_medium(11.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), with_alpha(TEXT_MUTED, alpha));
+    let w = (galley.size().x + 16.0).ceil();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(
+        rect,
+        CornerRadius::same(11),
+        with_alpha(Color32::from_rgba_unmultiplied(255, 255, 255, 18), alpha),
+    );
+    paint_ink_centered_text(
+        p,
+        rect,
+        egui::Align2::CENTER_CENTER,
+        text.to_owned(),
+        font,
+        with_alpha(TEXT_MUTED, alpha),
+    );
+}
+
+fn pill_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let id = Id::new("welcome_open_btn");
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(168.0, 40.0), Sense::click());
+    let hover_t = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.14);
+    let press_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("p"), resp.is_pointer_button_down_on(), 0.08);
+
+    let scale = 1.0 + hover_t * 0.03 - press_t * 0.04;
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+
+    let p = ui.painter();
+    if hover_t > 0.01 {
+        p.rect_filled(
+            draw_rect.expand(4.0),
+            CornerRadius::same(24),
+            with_alpha(Color32::from_rgba_unmultiplied(242, 98, 42, 70), hover_t),
+        );
+    }
+    let fill = if resp.hovered() {
+        Color32::WHITE
+    } else {
+        ACCENT_ICE
+    };
+    p.rect_filled(draw_rect, CornerRadius::same(20), fill);
+    paint_ink_centered_text(
+        p,
+        draw_rect,
+        egui::Align2::CENTER_CENTER,
+        label.to_owned(),
+        font_medium(14.0),
+        BG_CINEMA,
+    );
+    resp
+}
+
+fn icon_circle_button(
+    ui: &mut egui::Ui,
+    id: Id,
+    diameter: f32,
+    primary: bool,
+    alpha: f32,
+    draw_icon: impl FnOnce(&egui::Painter, Rect, Color32),
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::click());
+    let hover_t = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.13);
+    let press_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("p"), resp.is_pointer_button_down_on(), 0.07);
+
+    let scale = 1.0 + hover_t * 0.07 - press_t * 0.10;
+    let center = rect.center();
+    let radius = (diameter * 0.5) * scale;
+    let p = ui.painter();
+
+    if primary {
+        if hover_t > 0.01 {
+            p.circle_filled(
+                center,
+                radius + 4.0 * hover_t,
+                with_alpha(
+                    Color32::from_rgba_unmultiplied(242, 98, 42, 75),
+                    hover_t * alpha,
+                ),
+            );
+        }
+        let c = Color32::from_rgb(
+            lerp(ACCENT_ICE.r() as f32, 255.0, hover_t) as u8,
+            lerp(ACCENT_ICE.g() as f32, 255.0, hover_t) as u8,
+            lerp(ACCENT_ICE.b() as f32, 255.0, hover_t) as u8,
+        );
+        p.circle_filled(center, radius, with_alpha(c, alpha));
+    } else if hover_t > 0.01 || press_t > 0.01 {
+        let bg_a = (hover_t * 26.0 + press_t * 24.0) as u8;
+        p.circle_filled(
+            center,
+            radius,
+            with_alpha(Color32::from_rgba_unmultiplied(255, 255, 255, bg_a), alpha),
+        );
+    }
+
+    let icon_color = if primary {
+        with_alpha(BG_CINEMA, alpha)
+    } else {
+        let bright = Color32::from_rgb(
+            lerp(TEXT_PRIMARY.r() as f32, 255.0, hover_t) as u8,
+            lerp(TEXT_PRIMARY.g() as f32, 255.0, hover_t) as u8,
+            lerp(TEXT_PRIMARY.b() as f32, 255.0, hover_t) as u8,
+        );
+        with_alpha(bright, alpha)
+    };
+
+    let icon_rect = Rect::from_center_size(center, Vec2::splat(diameter * 0.44 * scale));
+    draw_icon(p, icon_rect, icon_color);
+    resp
+}
+
+/// Barra di avanzamento/slider a pillola con espansione animata e tooltip timestamp opzionale.
+#[allow(clippy::too_many_arguments)]
+fn pill_progress_bar(
+    ui: &mut egui::Ui,
+    id: Id,
+    width: f32,
+    height: f32,
+    value: f32,
+    enabled: bool,
+    alpha: f32,
+    duration_for_tooltip: Option<f64>,
+) -> (f32, bool, bool) {
+    let sense = if enabled {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+    let pad = if rect.width() > 24.0 { 6.0 } else { 0.0 };
+    let track_left = rect.left() + pad;
+    let track_right = rect.right() - pad;
+    let track_w = (track_right - track_left).max(1.0);
+
+    let mut out = value.clamp(0.0, 1.0);
+    let dragging = enabled && resp.dragged();
+    let released = enabled && (resp.drag_stopped() || resp.clicked());
+
+    if enabled && (dragging || released) {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            out = ((pos.x - track_left) / track_w).clamp(0.0, 1.0);
+        }
+    }
+
+    let active_t = ui.ctx().animate_bool_with_time(
+        id.with("act"),
+        enabled && (resp.hovered() || dragging),
+        0.14,
+    );
+
+    let track_h = lerp(4.0, 7.0, active_t);
+    let cy = rect.center().y;
+    let track_rect = Rect::from_min_max(
+        Pos2::new(track_left, cy - track_h * 0.5),
+        Pos2::new(track_right, cy + track_h * 0.5),
+    );
+    let track_r = CornerRadius::same((track_h * 0.5).ceil() as u8);
+
+    let p = ui.painter();
+    p.rect_filled(
+        track_rect,
+        track_r,
+        with_alpha(Color32::from_rgba_unmultiplied(255, 255, 255, 36), alpha),
+    );
+
+    let fill_w = (track_rect.width() * out).max(0.0);
+    if fill_w > 0.5 {
+        let fill_rect = Rect::from_min_size(track_rect.min, Vec2::new(fill_w, track_h));
+        let bar_col = Color32::from_rgb(
+            lerp(ACCENT_ORANGE.r() as f32, ACCENT_GLOW.r() as f32, active_t) as u8,
+            lerp(ACCENT_ORANGE.g() as f32, ACCENT_GLOW.g() as f32, active_t) as u8,
+            lerp(ACCENT_ORANGE.b() as f32, ACCENT_GLOW.b() as f32, active_t) as u8,
+        );
+        p.rect_filled(fill_rect, track_r, with_alpha(bar_col, alpha));
+    }
+
+    if active_t > 0.02 {
+        let knob_pos = Pos2::new(track_rect.left() + fill_w, track_rect.center().y);
+        p.circle_filled(
+            knob_pos,
+            9.0 * active_t,
+            with_alpha(
+                Color32::from_rgba_unmultiplied(242, 98, 42, 85),
+                active_t * alpha,
+            ),
+        );
+        p.circle_filled(knob_pos, 6.0 * active_t, with_alpha(ACCENT_ICE, alpha));
+    }
+
+    // Preview timestamp flottante al passaggio del mouse sulla timeline
+    if let (Some(dur), Some(hover_pos)) = (duration_for_tooltip, resp.hover_pos()) {
+        if active_t > 0.1 {
+            let hf = ((hover_pos.x - track_left) / track_w).clamp(0.0, 1.0);
+            let label = format_time((hf as f64) * dur);
+            let tip_center = Pos2::new(
+                hover_pos.x.clamp(track_left + 24.0, track_right - 24.0),
+                rect.top() - 16.0,
+            );
+            let tip_rect = Rect::from_center_size(tip_center, Vec2::new(48.0, 20.0));
+            p.rect_filled(
+                tip_rect,
+                CornerRadius::same(10),
+                with_alpha(Color32::from_rgba_unmultiplied(14, 16, 24, 235), active_t * alpha),
+            );
+            paint_ink_centered_text(
+                p,
+                tip_rect,
+                egui::Align2::CENTER_CENTER,
+                label,
+                font_medium(11.5),
+                with_alpha(ACCENT_ICE, active_t * alpha),
+            );
+        }
+    }
+
+    (out, dragging, released)
+}
+
+/// Morphing fluido tra triangolo Play (`t = 0.0`) e due barre Pausa (`t = 1.0`).
+fn draw_morph_play_pause(p: &egui::Painter, r: Rect, c: Color32, t: f32) {
+    let t = ease_out_cubic(t);
+
+    if t <= 0.001 {
+        let x0 = r.left() + r.width() * 0.10;
+        let x1 = r.right() + r.width() * 0.06;
+        let tri = vec![
+            Pos2::new(x0, r.top()),
+            Pos2::new(x1, r.center().y),
+            Pos2::new(x0, r.bottom()),
+        ];
+        p.add(egui::Shape::convex_polygon(tri, c, Stroke::NONE));
+        return;
+    }
+
+    // Metà sinistra: da metà sinistra del triangolo Play -> barra sinistra Pausa
+    let lx0 = lerp(r.left() + r.width() * 0.10, r.left() + r.width() * 0.12, t);
+    let lx1 = lerp(r.center().x + r.width() * 0.05, r.left() + r.width() * 0.40, t);
+    let l_top_right = lerp(r.top() + r.height() * 0.24, r.top(), t);
+    let l_bot_right = lerp(r.bottom() - r.height() * 0.24, r.bottom(), t);
+
+    let left_poly = vec![
+        Pos2::new(lx0, r.top()),
+        Pos2::new(lx1, l_top_right),
+        Pos2::new(lx1, l_bot_right),
+        Pos2::new(lx0, r.bottom()),
+    ];
+    p.add(egui::Shape::convex_polygon(left_poly, c, Stroke::NONE));
+
+    // Metà destra: da punta destra del triangolo Play -> barra destra Pausa
+    let rx0 = lerp(r.center().x + r.width() * 0.04, r.right() - r.width() * 0.40, t);
+    let rx1 = lerp(r.right() + r.width() * 0.06, r.right() - r.width() * 0.12, t);
+    let r_top_left = lerp(r.top() + r.height() * 0.24, r.top(), t);
+    let r_bot_left = lerp(r.bottom() - r.height() * 0.24, r.bottom(), t);
+    let r_top_right = lerp(r.center().y, r.top(), t);
+    let r_bot_right = lerp(r.center().y, r.bottom(), t);
+
+    let right_poly = vec![
+        Pos2::new(rx0, r_top_left),
+        Pos2::new(rx1, r_top_right),
+        Pos2::new(rx1, r_bot_right),
+        Pos2::new(rx0, r_bot_left),
+    ];
+    p.add(egui::Shape::convex_polygon(right_poly, c, Stroke::NONE));
+}
+
+fn draw_center_feedback(p: &egui::Painter, center: Pos2, fb: &CenterFeedback) {
+    let progress = (fb.started.elapsed().as_secs_f32() / FEEDBACK_DURATION_SECS).clamp(0.0, 1.0);
+    let eased = ease_out_cubic(progress);
+    let alpha = (1.0 - progress).powf(1.4);
+    let radius = lerp(30.0, 48.0, eased);
+
+    p.circle_filled(
+        center,
+        radius,
+        with_alpha(Color32::from_rgba_unmultiplied(16, 18, 28, 200), alpha),
+    );
+    p.circle_stroke(
+        center,
+        radius,
+        Stroke::new(
+            1.5_f32,
+            with_alpha(Color32::from_rgba_unmultiplied(255, 255, 255, 65), alpha),
+        ),
+    );
+
+    let icon_rect = Rect::from_center_size(center, Vec2::splat(radius * 0.72));
+    let col = with_alpha(ACCENT_ICE, alpha);
+    match fb.kind {
+        FeedbackKind::Play => draw_morph_play_pause(p, icon_rect, col, 0.0),
+        FeedbackKind::Pause => draw_morph_play_pause(p, icon_rect, col, 1.0),
+        FeedbackKind::SkipBack => draw_skip_icon(p, icon_rect, col, false),
+        FeedbackKind::SkipForward => draw_skip_icon(p, icon_rect, col, true),
+        FeedbackKind::Volume(v) => draw_volume_icon(p, icon_rect, col, v),
+    }
+}
+
+fn draw_home_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    draw_material_icon(p, r, "\u{e88a}", 17.5, c);
+}
+
+fn draw_skip_icon(p: &egui::Painter, r: Rect, c: Color32, forward: bool) {
+    let glyph = if forward { "\u{e01f}" } else { "\u{e020}" };
+    draw_material_icon(p, r, glyph, 19.0, c);
+}
+
+fn draw_volume_icon(p: &egui::Painter, r: Rect, c: Color32, vol: f32) {
+    let glyph = if vol <= 0.001 {
+        "\u{e04f}"
+    } else if vol < 0.35 {
+        "\u{e04e}"
+    } else if vol < 0.70 {
+        "\u{e04d}"
+    } else {
+        "\u{e050}"
+    };
+    draw_material_icon(p, r, glyph, 18.0, c);
+}
+
+fn draw_folder_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    draw_material_icon(p, r, "\u{e2c8}", 17.5, c);
+}
+
+fn draw_fullscreen_icon(p: &egui::Painter, r: Rect, c: Color32, is_fs: bool) {
+    let glyph = if is_fs { "\u{e5d1}" } else { "\u{e5d0}" };
+    draw_material_icon(p, r, glyph, 19.0, c);
+}
+
+fn draw_kino_emblem(ui: &mut egui::Ui, size: f32, pulse: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let p = ui.painter();
+    let c = rect.center();
+    p.circle_filled(
+        c,
+        size * 0.5 + pulse * 4.0,
+        Color32::from_rgba_unmultiplied(242, 98, 42, (20.0 + pulse * 18.0) as u8),
+    );
+    p.circle_filled(
+        c,
+        size * 0.46,
+        Color32::from_rgba_unmultiplied(242, 98, 42, 42),
+    );
+    p.circle_stroke(
+        c,
+        size * 0.46,
+        Stroke::new(
+            1.5_f32,
+            Color32::from_rgba_unmultiplied(255, 134, 78, 160),
+        ),
+    );
+    let icon_rect = Rect::from_center_size(c, Vec2::splat(size * 0.34));
+    draw_morph_play_pause(p, icon_rect, ACCENT_ICE, 0.0);
+}
+
+fn format_audio_summary(info: &crate::probe::MediaInfo, a: &crate::probe::AudioInfo) -> String {
+    let fmt = info.format_name.to_uppercase();
+    let codec = a.codec_name.to_uppercase();
+    let mut parts = Vec::with_capacity(4);
+    if !fmt.is_empty() {
+        parts.push(fmt.clone());
+    }
+    if !codec.is_empty() && codec != fmt {
+        parts.push(codec);
+    }
+    if a.sample_rate > 0 {
+        if a.sample_rate % 1000 == 0 {
+            parts.push(format!("{} kHz", a.sample_rate / 1000));
+        } else {
+            parts.push(format!("{:.1} kHz", a.sample_rate as f32 / 1000.0));
+        }
+    }
+    match a.channels {
+        0 => {}
+        1 => parts.push("Mono".to_string()),
+        2 => parts.push("Stereo".to_string()),
+        n => parts.push(format!("{n} ch")),
+    }
+    parts.join("  •  ")
+}
+
+fn draw_audio_visualizer(
+    ui: &mut egui::Ui,
+    playing: bool,
+    time: f32,
+    energy: f32,
+    bass: f32,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(168.0, 58.0), Sense::hover());
+    let p = ui.painter();
+    let bars = 15;
+    let gap = 5.0;
+    let bar_w = (rect.width() - gap * (bars - 1) as f32) / bars as f32;
+
+    for i in 0..bars {
+        let dist = ((i as f32 - (bars as f32 - 1.0) * 0.5).abs() / (bars as f32 * 0.52)).clamp(0.0, 1.0);
+        let center_weight = 1.0 - dist * 0.72;
+        let phase = i as f32 * 0.78;
+        let ripple = (time * 6.2 + phase).sin() * 0.5 + 0.5;
+        let sub_ripple = (time * 9.5 - phase * 1.3).sin() * 0.5 + 0.5;
+        let band_drive = lerp(bass, energy, dist * 0.85);
+        let wave = if playing {
+            let idle = 0.14 + 0.04 * center_weight;
+            let bounce = 0.42 + 0.58 * ripple + 0.24 * sub_ripple;
+            let reactive = (band_drive * 1.35).clamp(0.0, 1.25) * center_weight * bounce;
+            (idle + reactive).clamp(0.14, 1.0)
+        } else {
+            0.16 + 0.12 * center_weight
+        };
+        let h = (rect.height() * wave).clamp(8.0, rect.height());
+        let x = rect.left() + i as f32 * (bar_w + gap);
+        let bar_rect = Rect::from_center_size(
+            Pos2::new(x + bar_w * 0.5, rect.center().y),
+            Vec2::new(bar_w, h),
+        );
+        let color = if playing {
+            let peak = (band_drive * 0.85).clamp(0.0, 1.0);
+            Color32::from_rgb(
+                lerp(ACCENT_ORANGE.r() as f32, ACCENT_GLOW.r() as f32, peak).round() as u8,
+                lerp(ACCENT_ORANGE.g() as f32, ACCENT_GLOW.g() as f32, peak).round() as u8,
+                lerp(ACCENT_ORANGE.b() as f32, ACCENT_GLOW.b() as f32, peak).round() as u8,
+            )
+        } else {
+            Color32::from_rgb(76, 82, 104)
+        };
+        p.rect_filled(bar_rect, CornerRadius::same(4), color);
+    }
+}
+
+fn window_ctrl_button(
+    ui: &mut egui::Ui,
+    id: Id,
+    hover_bg: Color32,
+    draw_icon: impl FnOnce(&egui::Painter, Rect, Color32),
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 24.0), Sense::click());
+    let hover_t = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.12);
+    let p = ui.painter();
+    if hover_t > 0.01 {
+        p.rect_filled(rect, CornerRadius::same(8), with_alpha(hover_bg, hover_t));
+    }
+    let col = Color32::from_rgb(
+        lerp(TEXT_MUTED.r() as f32, 255.0, hover_t) as u8,
+        lerp(TEXT_MUTED.g() as f32, 255.0, hover_t) as u8,
+        lerp(TEXT_MUTED.b() as f32, 255.0, hover_t) as u8,
+    );
+    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(10.0));
+    draw_icon(p, icon_rect, col);
+    resp
+}
+
+fn draw_minimize_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    draw_material_icon(p, r, "\u{e15b}", 16.0, c);
+}
+
+fn draw_maximize_icon(p: &egui::Painter, r: Rect, c: Color32, is_maximized: bool) {
+    let glyph = if is_maximized { "\u{e3e0}" } else { "\u{e3c6}" };
+    draw_material_icon(p, r, glyph, 14.0, c);
+}
+
+pub(crate) fn draw_close_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    draw_material_icon(p, r, "\u{e5cd}", 16.0, c);
+}
+
+fn draw_material_icon(p: &egui::Painter, r: Rect, glyph: &str, size: f32, color: Color32) {
+    paint_ink_centered_text(
+        p,
+        r,
+        egui::Align2::CENTER_CENTER,
+        glyph.to_owned(),
+        egui::FontId::new(size, egui::FontFamily::Name("icons".into())),
+        color,
+    );
+}
+
+pub(crate) fn paint_ink_centered_text(
+    p: &egui::Painter,
+    rect: Rect,
+    align: egui::Align2,
+    text: String,
+    font: egui::FontId,
+    color: Color32,
+) {
+    let galley = p.layout_no_wrap(text, font, color);
+    let x = match align.x() {
+        Align::Min => rect.left(),
+        Align::Center => rect.center().x - galley.mesh_bounds.center().x,
+        Align::Max => rect.right() - galley.size().x,
+    };
+    let y = rect.center().y - galley.mesh_bounds.center().y;
+    p.galley(Pos2::new(x, y), galley, color);
+}
+
+fn draw_gear_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    // Dimensione unica per la title bar
+    draw_material_icon(p, r, "\u{e8b8}", 18.0, c);
+}
+
+fn draw_eq_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    draw_material_icon(p, r, "\u{e01d}", 18.0, c);
+}
+
+fn format_speed(speed: f64) -> String {
+    let rounded = (speed * 100.0).round() / 100.0;
+    if (rounded - rounded.round()).abs() < 0.005 {
+        format!("{}x", rounded.round() as i32)
+    } else if (rounded * 10.0 - (rounded * 10.0).round()).abs() < 0.05 {
+        format!("{:.1}x", rounded)
+    } else {
+        format!("{:.2}x", rounded)
+    }
+}
+
+fn lerp_color_rgb(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    Color32::from_rgb(
+        lerp(a.r() as f32, b.r() as f32, t).round() as u8,
+        lerp(a.g() as f32, b.g() as f32, t).round() as u8,
+        lerp(a.b() as f32, b.b() as f32, t).round() as u8,
+    )
+}
+
+fn lerp_color_rgba(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    Color32::from_rgba_unmultiplied(
+        lerp(a.r() as f32, b.r() as f32, t).round() as u8,
+        lerp(a.g() as f32, b.g() as f32, t).round() as u8,
+        lerp(a.b() as f32, b.b() as f32, t).round() as u8,
+        lerp(a.a() as f32, b.a() as f32, t).round() as u8,
+    )
+}
+
+fn speed_pill_button(
+    ui: &mut egui::Ui,
+    id: Id,
+    label: &str,
+    active: bool,
+    alpha: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(44.0, 28.0), Sense::click());
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("h"), resp.hovered(), 0.14);
+    let press_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("p"), resp.is_pointer_button_down_on(), 0.07);
+    let active_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("a"), active, 0.16);
+
+    let scale = 1.0 + hover_t * 0.04 - press_t * 0.06;
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+    let p = ui.painter();
+
+    let idle_a = (14.0 + hover_t * 20.0 + press_t * 16.0).clamp(0.0, 255.0) as u8;
+    let idle_bg = Color32::from_rgba_unmultiplied(255, 255, 255, idle_a);
+    let act_a = (42.0 + hover_t * 26.0 + press_t * 14.0).clamp(0.0, 255.0) as u8;
+    let act_bg = Color32::from_rgba_unmultiplied(
+        ACCENT_ORANGE.r(),
+        ACCENT_ORANGE.g(),
+        ACCENT_ORANGE.b(),
+        act_a,
+    );
+    let bg = lerp_color_rgba(idle_bg, act_bg, active_t);
+    p.rect_filled(draw_rect, CornerRadius::same(14), with_alpha(bg, alpha));
+
+    if active_t > 0.01 {
+        p.rect_stroke(
+            draw_rect,
+            CornerRadius::same(14),
+            Stroke::new(
+                1.0_f32,
+                with_alpha(
+                    Color32::from_rgba_unmultiplied(
+                        ACCENT_GLOW.r(),
+                        ACCENT_GLOW.g(),
+                        ACCENT_GLOW.b(),
+                        (125.0 * active_t) as u8,
+                    ),
+                    alpha,
+                ),
+            ),
+            StrokeKind::Inside,
+        );
+    }
+
+    let idle_text = lerp_color_rgb(TEXT_PRIMARY, Color32::WHITE, hover_t);
+    let text_col = with_alpha(lerp_color_rgb(idle_text, ACCENT_GLOW, active_t), alpha);
+    paint_ink_centered_text(
+        p,
+        draw_rect,
+        egui::Align2::CENTER_CENTER,
+        label.to_owned(),
+        font_semibold(11.5),
+        text_col,
+    );
+    resp
+}
+
+fn compact_chip(
+    ui: &mut egui::Ui,
+    id: Id,
+    label: &str,
+    active: bool,
+    alpha: f32,
+    width: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("h"), resp.hovered(), 0.14);
+    let active_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("a"), active, 0.16);
+    let p = ui.painter();
+
+    let idle_fill = Color32::from_rgba_unmultiplied(255, 255, 255, (14.0 + hover_t * 20.0) as u8);
+    let act_fill = Color32::from_rgba_unmultiplied(
+        ACCENT_ORANGE.r(),
+        ACCENT_ORANGE.g(),
+        ACCENT_ORANGE.b(),
+        (56.0 + hover_t * 24.0) as u8,
+    );
+    let fill = lerp_color_rgba(idle_fill, act_fill, active_t);
+    p.rect_filled(rect, CornerRadius::same(12), with_alpha(fill, alpha));
+    if active_t > 0.01 {
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(12),
+            Stroke::new(
+                1.0_f32,
+                with_alpha(
+                    Color32::from_rgba_unmultiplied(
+                        ACCENT_GLOW.r(),
+                        ACCENT_GLOW.g(),
+                        ACCENT_GLOW.b(),
+                        (135.0 * active_t) as u8,
+                    ),
+                    alpha,
+                ),
+            ),
+            StrokeKind::Inside,
+        );
+    }
+    let text_col = with_alpha(
+        lerp_color_rgb(
+            lerp_color_rgb(TEXT_PRIMARY, ACCENT_ICE, hover_t),
+            ACCENT_ICE,
+            active_t,
+        ),
+        alpha,
+    );
+    paint_ink_centered_text(
+        p,
+        rect,
+        egui::Align2::CENTER_CENTER,
+        label.to_owned(),
+        font_medium(11.5),
+        text_col,
+    );
+    resp
+}
+
+fn eq_band_row(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    db: &mut f32,
+    row_w: f32,
+    alpha: f32,
+) -> bool {
+    let mut changed = false;
+    let row_h = 22.0;
+    let label_w = 46.0;
+    let val_w = 46.0;
+    let slider_w = (row_w - label_w - val_w - 16.0).max(80.0);
+
+    ui.allocate_ui_with_layout(
+        Vec2::new(row_w, row_h),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (lbl_rect, _) = ui.allocate_exact_size(Vec2::new(label_w, row_h), Sense::hover());
+            paint_ink_centered_text(
+                ui.painter(),
+                lbl_rect,
+                egui::Align2::LEFT_CENTER,
+                label.to_owned(),
+                font_medium(12.0),
+                with_alpha(TEXT_PRIMARY, alpha),
+            );
+
+            let id = Id::new(id_salt);
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(slider_w, row_h), Sense::click_and_drag());
+            let pad = 6.0;
+            let track_left = rect.left() + pad;
+            let track_right = rect.right() - pad;
+            let track_w = (track_right - track_left).max(1.0);
+
+            if resp.double_clicked() {
+                *db = 0.0;
+                changed = true;
+            } else if resp.dragged() || resp.clicked() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let frac = ((pos.x - track_left) / track_w).clamp(0.0, 1.0);
+                    let raw = EQ_MIN_DB + frac * (EQ_MAX_DB - EQ_MIN_DB);
+                    let snapped = (raw * 2.0).round() / 2.0;
+                    if (snapped - *db).abs() > 0.01 {
+                        *db = snapped.clamp(EQ_MIN_DB, EQ_MAX_DB);
+                        changed = true;
+                    }
+                }
+            }
+
+            let active_t = ui.ctx().animate_bool_with_time(
+                id.with("act"),
+                resp.hovered() || resp.dragged(),
+                0.14,
+            );
+            let track_h = lerp(4.0, 6.0, active_t);
+            let cy = rect.center().y;
+            let track_rect = Rect::from_min_max(
+                Pos2::new(track_left, cy - track_h * 0.5),
+                Pos2::new(track_right, cy + track_h * 0.5),
+            );
+            let track_r = CornerRadius::same((track_h * 0.5).ceil() as u8);
+            let p = ui.painter();
+
+            p.rect_filled(
+                track_rect,
+                track_r,
+                with_alpha(Color32::from_rgba_unmultiplied(255, 255, 255, 34), alpha),
+            );
+
+            let mid_x = track_rect.center().x;
+            let target_frac = ((*db - EQ_MIN_DB) / (EQ_MAX_DB - EQ_MIN_DB)).clamp(0.0, 1.0);
+            let anim_frac = ui.ctx().animate_value_with_time(
+                id.with("pos"),
+                target_frac,
+                if resp.dragged() { 0.0 } else { 0.18 },
+            );
+            let knob_x = track_left + track_w * anim_frac;
+
+            // Tacca centrale 0 dB centrata verticalmente, discreta e arrotondata
+            let tick_rect = Rect::from_center_size(Pos2::new(mid_x, cy), Vec2::new(2.0, 10.0));
+            p.rect_filled(
+                tick_rect,
+                CornerRadius::same(1),
+                with_alpha(Color32::from_rgba_unmultiplied(255, 255, 255, 68), alpha),
+            );
+
+            let fill_min_x = mid_x.min(knob_x);
+            let fill_max_x = mid_x.max(knob_x);
+            if fill_max_x - fill_min_x > 0.5 {
+                let fill_rect = Rect::from_min_max(
+                    Pos2::new(fill_min_x, track_rect.top()),
+                    Pos2::new(fill_max_x, track_rect.bottom()),
+                );
+                let bar_col = Color32::from_rgb(
+                    lerp(ACCENT_ORANGE.r() as f32, ACCENT_GLOW.r() as f32, active_t) as u8,
+                    lerp(ACCENT_ORANGE.g() as f32, ACCENT_GLOW.g() as f32, active_t) as u8,
+                    lerp(ACCENT_ORANGE.b() as f32, ACCENT_GLOW.b() as f32, active_t) as u8,
+                );
+                p.rect_filled(fill_rect, track_r, with_alpha(bar_col, alpha));
+            }
+
+            let knob_pos = Pos2::new(knob_x, cy);
+            if active_t > 0.02 {
+                p.circle_filled(
+                    knob_pos,
+                    8.5 * active_t,
+                    with_alpha(
+                        Color32::from_rgba_unmultiplied(242, 98, 42, 85),
+                        active_t * alpha,
+                    ),
+                );
+            }
+            p.circle_filled(
+                knob_pos,
+                lerp(4.5, 5.8, active_t),
+                with_alpha(ACCENT_ICE, alpha),
+            );
+
+            let (val_rect, _) = ui.allocate_exact_size(Vec2::new(val_w, row_h), Sense::hover());
+            let val_text = if db.abs() < 0.05 {
+                "0 dB".to_string()
+            } else if (*db - db.round()).abs() < 0.05 {
+                format!("{:+.0} dB", *db)
+            } else {
+                format!("{:+.1} dB", *db)
+            };
+            let non_zero_t = ui
+                .ctx()
+                .animate_bool_with_time(id.with("nz"), db.abs() >= 0.05, 0.16);
+            paint_ink_centered_text(
+                ui.painter(),
+                val_rect,
+                egui::Align2::RIGHT_CENTER,
+                val_text,
+                font_medium(11.0),
+                with_alpha(lerp_color_rgb(TEXT_MUTED, ACCENT_GLOW, non_zero_t), alpha),
+            );
+        },
+    );
+    changed
+}

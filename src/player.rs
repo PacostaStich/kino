@@ -1,0 +1,551 @@
+use crate::audio::{AudioEngine, EqBands, MAX_SPEED, MIN_SPEED};
+use crate::probe::{probe_media, MediaInfo};
+use crate::video::{VideoDecoder, VideoFrame};
+use std::path::PathBuf;
+use std::sync::mpsc::TryRecvError;
+use std::time::Instant;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlayerState {
+    Idle,
+    Playing,
+    Paused,
+    Ended,
+    Error(String),
+}
+
+struct WallClock {
+    base_secs: f64,
+    speed: f64,
+    started_at: Option<Instant>,
+}
+
+impl WallClock {
+    fn new(start_secs: f64, playing: bool, speed: f64) -> Self {
+        Self {
+            base_secs: start_secs.max(0.0),
+            speed: speed.clamp(MIN_SPEED, MAX_SPEED),
+            started_at: playing.then(Instant::now),
+        }
+    }
+
+    fn set_playing(&mut self, playing: bool) {
+        match (playing, self.started_at) {
+            (true, None) => self.started_at = Some(Instant::now()),
+            (false, Some(t)) => {
+                self.base_secs += t.elapsed().as_secs_f64() * self.speed;
+                self.started_at = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn set_speed(&mut self, speed: f64) {
+        if let Some(t) = self.started_at {
+            self.base_secs += t.elapsed().as_secs_f64() * self.speed;
+            self.started_at = Some(Instant::now());
+        }
+        self.speed = speed.clamp(MIN_SPEED, MAX_SPEED);
+    }
+
+    fn position_secs(&self) -> f64 {
+        match self.started_at {
+            Some(t) => self.base_secs + t.elapsed().as_secs_f64() * self.speed,
+            None => self.base_secs,
+        }
+    }
+}
+
+pub struct Player {
+    media: Option<MediaInfo>,
+    state: PlayerState,
+    audio: Option<AudioEngine>,
+    audio_active: bool,
+    video: Option<VideoDecoder>,
+    pending_frame: Option<VideoFrame>,
+    need_preview_frame: bool,
+    video_finished: bool,
+    wall_clock: WallClock,
+    volume: f32,
+    muted: bool,
+    loop_playback: bool,
+    speed: f64,
+    eq: EqBands,
+}
+
+impl Player {
+    pub fn new() -> Self {
+        let audio = AudioEngine::new().ok();
+        Self {
+            media: None,
+            state: PlayerState::Idle,
+            audio,
+            audio_active: false,
+            video: None,
+            pending_frame: None,
+            need_preview_frame: false,
+            video_finished: false,
+            wall_clock: WallClock::new(0.0, false, 1.0),
+            volume: 0.8,
+            muted: false,
+            loop_playback: false,
+            speed: 1.0,
+            eq: EqBands::default(),
+        }
+    }
+
+    pub fn set_loop_playback(&mut self, enabled: bool) {
+        self.loop_playback = enabled;
+    }
+
+    pub fn media(&self) -> Option<&MediaInfo> {
+        self.media.as_ref()
+    }
+
+    pub fn state(&self) -> &PlayerState {
+        &self.state
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.state == PlayerState::Playing
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
+
+    pub fn eq(&self) -> EqBands {
+        self.eq
+    }
+
+    pub fn duration_secs(&self) -> f64 {
+        self.media
+            .as_ref()
+            .and_then(|m| m.duration_secs)
+            .unwrap_or(0.0)
+    }
+
+    pub fn audio_levels(&self) -> (f32, f32) {
+        if !self.audio_active {
+            return (0.0, 0.0);
+        }
+        self.audio
+            .as_ref()
+            .map(|a| a.audio_levels())
+            .unwrap_or((0.0, 0.0))
+    }
+
+    pub fn position_secs(&self) -> f64 {
+        let pos = if self.audio_active {
+            self.audio
+                .as_ref()
+                .map_or_else(|| self.wall_clock.position_secs(), |a| a.playback_secs())
+        } else {
+            self.wall_clock.position_secs()
+        };
+        let dur = self.duration_secs();
+        if dur > 0.0 {
+            pos.clamp(0.0, dur)
+        } else {
+            pos.max(0.0)
+        }
+    }
+
+    pub fn open(&mut self, path: PathBuf, autoplay: bool) {
+        self.stop_pipelines();
+        match probe_media(&path) {
+            Ok(info) => {
+                self.media = Some(info);
+                if let Err(err) = self.start_from(0.0, autoplay) {
+                    self.state = PlayerState::Error(err);
+                }
+            }
+            Err(err) => {
+                self.media = None;
+                self.state = PlayerState::Error(err);
+            }
+        }
+    }
+
+    pub fn toggle_play_pause(&mut self) {
+        match self.state {
+            PlayerState::Playing => self.set_playing(false),
+            PlayerState::Paused => self.set_playing(true),
+            PlayerState::Ended => {
+                if self.media.is_some() {
+                    if let Err(err) = self.start_from(0.0, true) {
+                        self.state = PlayerState::Error(err);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.stop_pipelines();
+        self.media = None;
+        self.wall_clock = WallClock::new(0.0, false, self.speed);
+        self.state = PlayerState::Idle;
+    }
+
+    pub fn seek(&mut self, target_secs: f64) {
+        if self.media.is_none() {
+            return;
+        }
+        let clamped = clamp_seek(target_secs, self.duration_secs());
+        let was_playing = matches!(self.state, PlayerState::Playing);
+        if let Err(err) = self.start_from(clamped, was_playing) {
+            self.state = PlayerState::Error(err);
+        }
+    }
+
+    pub fn seek_relative(&mut self, delta_secs: f64) {
+        if self.media.is_none() {
+            return;
+        }
+        let target = self.position_secs() + delta_secs;
+        self.seek(target);
+    }
+
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = volume.clamp(0.0, 1.0);
+        if self.volume > 0.0 && self.muted {
+            self.muted = false;
+        }
+        self.apply_audio_levels();
+    }
+
+    pub fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
+        self.apply_audio_levels();
+    }
+
+    pub fn set_speed(&mut self, speed: f64) {
+        let clamped = speed.clamp(MIN_SPEED, MAX_SPEED);
+        if (clamped - self.speed).abs() < 1e-4 {
+            return;
+        }
+        let pos = self.position_secs();
+        let was_playing = matches!(self.state, PlayerState::Playing);
+        self.speed = clamped;
+        self.wall_clock.set_speed(clamped);
+        if self.media.is_some() && !matches!(self.state, PlayerState::Ended) {
+            if let Err(err) = self.start_from(pos, was_playing) {
+                self.state = PlayerState::Error(err);
+            }
+        }
+    }
+
+    pub fn set_eq(&mut self, eq: EqBands) {
+        self.eq = eq.clamped();
+        if let Some(audio) = &self.audio {
+            audio.set_eq(self.eq);
+        }
+    }
+
+    /// Avanza i frame video secondo il Master Clock e restituisce l'eventuale frame da disegnare.
+    pub fn update(&mut self) -> Option<VideoFrame> {
+        let mut frame_to_show: Option<VideoFrame> = None;
+
+        if self.need_preview_frame {
+            if let Some(decoder) = &self.video {
+                match decoder.try_recv() {
+                    Ok(frame) => {
+                        self.need_preview_frame = false;
+                        frame_to_show = Some(frame);
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        self.need_preview_frame = false;
+                        self.video_finished = true;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                }
+            } else {
+                self.need_preview_frame = false;
+            }
+        }
+
+        if self.state != PlayerState::Playing {
+            return frame_to_show;
+        }
+
+        let clock = self.position_secs();
+
+        if let Some(decoder) = &self.video {
+            loop {
+                if self.pending_frame.is_none() {
+                    match decoder.try_recv() {
+                        Ok(f) => self.pending_frame = Some(f),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            self.video_finished = true;
+                            break;
+                        }
+                    }
+                }
+
+                let ready = self
+                    .pending_frame
+                    .as_ref()
+                    .is_some_and(|f| f.pts_secs <= clock + 0.005);
+                if ready {
+                    frame_to_show = self.pending_frame.take();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let audio_done = !self.audio_active
+            || self.audio.as_ref().is_none_or(|a| a.is_finished());
+        let video_done = self.video.is_none() || (self.video_finished && self.pending_frame.is_none());
+
+        if audio_done && video_done {
+            if self.loop_playback && self.media.is_some() {
+                if let Err(err) = self.start_from(0.0, true) {
+                    self.state = PlayerState::Error(err);
+                }
+            } else {
+                self.set_playing(false);
+                self.state = PlayerState::Ended;
+            }
+        }
+
+        frame_to_show
+    }
+
+    fn start_from(&mut self, start_secs: f64, play: bool) -> Result<(), String> {
+        self.stop_pipelines();
+
+        let info = self
+            .media
+            .clone()
+            .ok_or_else(|| "No file loaded.".to_string())?;
+
+        self.wall_clock = WallClock::new(start_secs, play, self.speed);
+        self.pending_frame = None;
+        self.video_finished = info.video.is_none();
+        self.need_preview_frame = info.video.is_some();
+
+        if info.audio.is_some() {
+            if self.audio.is_none() {
+                self.audio = Some(AudioEngine::new()?);
+            }
+            if let Some(audio) = &mut self.audio {
+                audio.start(&info.path, start_secs, self.speed)?;
+                audio.set_volume(self.volume);
+                audio.set_muted(self.muted);
+                audio.set_eq(self.eq);
+                audio.set_playing(play);
+                self.audio_active = true;
+            }
+        } else {
+            self.audio_active = false;
+        }
+
+        if let Some(video_info) = &info.video {
+            self.video = Some(VideoDecoder::start(
+                &info.path,
+                video_info,
+                start_secs,
+                self.speed,
+            )?);
+        }
+
+        self.state = if play {
+            PlayerState::Playing
+        } else {
+            PlayerState::Paused
+        };
+        Ok(())
+    }
+
+    fn set_playing(&mut self, playing: bool) {
+        self.wall_clock.set_playing(playing);
+        if self.audio_active {
+            if let Some(audio) = &self.audio {
+                audio.set_playing(playing);
+            }
+        }
+        self.state = if playing {
+            PlayerState::Playing
+        } else {
+            PlayerState::Paused
+        };
+    }
+
+    fn apply_audio_levels(&self) {
+        if let Some(audio) = &self.audio {
+            audio.set_volume(self.volume);
+            audio.set_muted(self.muted);
+        }
+    }
+
+    fn stop_pipelines(&mut self) {
+        if let Some(mut v) = self.video.take() {
+            v.stop();
+        }
+        if let Some(audio) = &mut self.audio {
+            audio.stop();
+        }
+        self.audio_active = false;
+        self.pending_frame = None;
+        self.need_preview_frame = false;
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.stop_pipelines();
+    }
+}
+
+pub fn clamp_seek(target_secs: f64, duration_secs: f64) -> f64 {
+    if duration_secs > 0.0 {
+        target_secs.clamp(0.0, (duration_secs - 0.1).max(0.0))
+    } else {
+        target_secs.max(0.0)
+    }
+}
+
+pub fn format_time(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let s = total % 60;
+    if hours > 0 {
+        format!("{hours:02}:{mins:02}:{s:02}")
+    } else {
+        format!("{mins:02}:{s:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probe::hidden_command;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    #[test]
+    fn formats_timestamps() {
+        assert_eq!(format_time(0.0), "00:00");
+        assert_eq!(format_time(65.9), "01:05");
+        assert_eq!(format_time(3661.0), "01:01:01");
+        assert_eq!(format_time(-5.0), "00:00");
+    }
+
+    #[test]
+    fn clamps_seek_bounds() {
+        assert_eq!(clamp_seek(-10.0, 60.0), 0.0);
+        assert!((clamp_seek(100.0, 60.0) - 59.9).abs() < 1e-6);
+        assert_eq!(clamp_seek(12.5, 0.0), 12.5);
+    }
+
+    #[test]
+    fn integration_decodes_mkv_flac_webm() {
+        let dir = std::env::temp_dir().join("rust_media_player_test");
+        let _ = std::fs::create_dir_all(&dir);
+
+        let mkv = dir.join("test_av.mkv");
+        let flac = dir.join("test_audio.flac");
+        let webm = dir.join("test_video.webm");
+
+        let status_mkv = hidden_command("ffmpeg")
+            .args([
+                "-y",
+                "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24:duration=1",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            ])
+            .arg(&mkv)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("ffmpeg richiesto per test di integrazione");
+        assert!(status_mkv.success(), "generazione mkv fallita");
+
+        let status_flac = hidden_command("ffmpeg")
+            .args(["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
+            .arg(&flac)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("ffmpeg richiesto");
+        assert!(status_flac.success(), "generazione flac fallita");
+
+        let status_webm = hidden_command("ffmpeg")
+            .args([
+                "-y",
+                "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=15:duration=1",
+                "-c:v", "libvpx",
+            ])
+            .arg(&webm)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("ffmpeg richiesto");
+        assert!(status_webm.success(), "generazione webm fallita");
+
+        // 1. Verifica probe su tutti e 3 i formati
+        let info_mkv = probe_media(&mkv).expect("probe mkv fallito");
+        assert!(info_mkv.video.is_some() && info_mkv.audio.is_some());
+
+        let info_flac = probe_media(&flac).expect("probe flac fallito");
+        assert!(info_flac.video.is_none() && info_flac.audio.is_some());
+
+        let info_webm = probe_media(&webm).expect("probe webm fallito");
+        assert!(info_webm.video.is_some() && info_webm.audio.is_none());
+
+        // 2. Verifica decodifica reale di frame RGBA dal video MKV (1x e 4x)
+        let vinfo = info_mkv.video.as_ref().unwrap();
+        let mut vdec = VideoDecoder::start(&mkv, vinfo, 0.0, 1.0).expect("avvio video decoder fallito");
+        let mut received = None;
+        for _ in 0..100 {
+            if let Ok(frame) = vdec.try_recv() {
+                received = Some(frame);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        vdec.stop();
+
+        let frame = received.expect("nessun frame RGBA ricevuto da ffmpeg");
+        assert_eq!(frame.width, 320);
+        assert_eq!(frame.height, 240);
+        assert_eq!(frame.rgba.len(), 320 * 240 * 4);
+
+        let mut fast_dec =
+            VideoDecoder::start(&mkv, vinfo, 0.0, 4.0).expect("avvio video decoder 4x fallito");
+        let mut fast_pts = Vec::new();
+        for _ in 0..150 {
+            match fast_dec.try_recv() {
+                Ok(f) => fast_pts.push(f.pts_secs),
+                Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(10)),
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        fast_dec.stop();
+        assert!(
+            (4..=8).contains(&fast_pts.len()),
+            "attesi ~6 frame a 4x per 1s @ 24fps, ricevuti {}",
+            fast_pts.len()
+        );
+        assert!(
+            (fast_pts[1] - fast_pts[0] - (1.0 / 6.0)).abs() < 1e-3,
+            "passo PTS errato a 4x: {:?}",
+            fast_pts
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

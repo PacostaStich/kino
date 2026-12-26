@@ -1,0 +1,20 @@
+[package]
+name = "kino"
+version = "0.1.0"
+edition = "2021"
+description = "Kino — Desktop media player in Rust with universal FFmpeg decoder"
+authors = ["PacostaStich"]
+license = "MIT"
+repository = "https://github.com/PacostaStich/kino"
+readme = "README.md"
+keywords = ["media-player", "video", "audio", "ffmpeg", "egui"]
+categories = ["multimedia::video", "multimedia::audio"]
+
+[dependencies]
+eframe = "0.31"
+cpal = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png"] }
+raw-window-handle = "0.6"
