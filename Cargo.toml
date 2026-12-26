@@ -2,7 +2,7 @@
 name = "kino"
 version = "0.1.2"
 edition = "2021"
-description = "Kino — Desktop media player in Rust with universal FFmpeg decoder"
+description = "Desktop media player written in Rust and backed by FFmpeg"
 authors = ["PacostaStich"]
 license = "MIT"
 repository = "https://github.com/PacostaStich/kino"

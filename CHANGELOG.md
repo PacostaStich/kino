@@ -1,44 +1,44 @@
 # Changelog
 
-All notable changes to Kino are documented in this file.
+Notable changes to Kino are listed here.
 
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.1.2] - 2026-12-26
 
 ### Added
-- **Built-in in-app updater** — Kino now checks for newer versions automatically in the background and lets you check, download, and install updates right from **Settings → Updates**. *(Note: users on v0.1.1 or earlier should install `Kino-0.1.2-setup.exe` manually once to get the built-in updater; future releases can then be updated directly inside the app.)*
+- Built-in updater that checks for new versions in the background and lets you check, download, and install updates from **Settings → Updates**. If you are on v0.1.1 or earlier, install `Kino-0.1.2-setup.exe` manually once to get this feature.
 
 ### Changed
-- **Much lower memory usage and smoother playback** — Tightened video, subtitle, and font memory usage, streamlined media file reading, and applied bounded buffering to prevent unnecessary memory spikes.
-- **Smarter hardware acceleration** — Hardware-accelerated video decoding is now applied selectively for ultra-high-resolution videos (above 1440p) for a better balance between smoothness and memory efficiency.
+- Lower memory usage during playback by cutting overhead in video, subtitle, and font handling, reading media files more efficiently, and capping internal buffers to avoid spikes.
+- Hardware video decoding now kicks in only above 1440p to balance smoothness and memory usage.
 
 ## [0.1.1] - 2026-12-26
 
 ### Added
-- **Built-in subtitles support** — Load external subtitle files (SRT, WebVTT, ASS/SSA) or select text subtitle tracks embedded inside video files, with adjustable text size and quick toggle (`C`).
+- Subtitle support for embedded text tracks and external SRT, WebVTT, and ASS/SSA files, with adjustable text size and a toggle shortcut (`C`).
 
 ### Changed
-- **Native resolution playback** — Videos wider than `1920px` (such as 1440p, 4K, and ultrawide files) now play at their original resolution instead of being scaled down.
-- **Much lower memory usage and smoother playback** — Hardware-accelerated video decoding is enabled automatically on supported graphics cards (with automatic fallback when needed), and playback runs directly inside Kino without spawning separate background helper programs.
-- **Simpler Windows installer** — No separate media executables (`ffmpeg.exe` / `ffprobe.exe`) are needed anymore; only the required runtime libraries are included alongside the app.
+- Videos wider than `1920px` (such as 1440p, 4K, and ultrawide files) now play at their native resolution instead of being scaled down.
+- Playback runs inside Kino with automatic hardware decoding when available (and software fallback), removing separate background helper processes and cutting memory usage.
+- The Windows installer no longer bundles `ffmpeg.exe` and `ffprobe.exe`; it only ships the runtime libraries Kino needs.
 
 ## [0.1.0] - 2026-12-26
 
 ### Added
-- **Native desktop media player written in Rust** for a lightweight footprint, fast startup, and smooth playback.
-- **Universal media playback** powered by FFmpeg (`ffmpeg` and `ffprobe`), supporting video and audio formats including MP4, MKV, WebM, AVI, MOV, MP3, FLAC, and WAV.
-- **Frameless dark interface** with floating frosted-glass controls, optional background blur, auto-hide timer, codec/resolution badges, and center feedback animations.
-- **Dedicated audio-only view** with animated background colors that react to the music.
-- **Playback speed control** from `0.5×` to `4.0×` while preserving natural audio pitch.
-- **3-band real-time equalizer** (Bass, Mid, Treble, `-12 dB` to `+12 dB`) with presets.
-- **File opening workflows**: native file picker, drag and drop onto the window, and command-line launch (`kino <file>`).
-- **Persistent settings** covering skip interval, loop playback, autoplay, default volume, frosted-glass intensity, background blur, HUD auto-hide delay, codec badges, and center feedback.
-- **Keyboard shortcuts** for playback, seeking, volume, mute, fullscreen, opening files, and toggling settings.
-- **Windows desktop polish**: rounded corners, dark mode integration, Per-Monitor v2 high-DPI scaling, and embedded multi-resolution app icon.
-- Initial project documentation: `README.md`, `SECURITY.md`, `LICENSE` (MIT), and `CHANGELOG.md`.
+- First release of Kino, a desktop media player written in Rust.
+- Video and audio playback via FFmpeg (`ffmpeg` and `ffprobe`), including MP4, MKV, WebM, AVI, MOV, MP3, FLAC, and WAV.
+- Frameless dark window with translucent floating controls, optional background blur, auto-hide timer, codec and resolution badges, and center feedback icons.
+- Dedicated audio view with animated background colors that react to the music.
+- Playback speed control from `0.5×` to `4.0×` with natural pitch preservation.
+- 3-band equalizer for Bass, Mid, and Treble (`-12 dB` to `+12 dB`) with presets.
+- File opening via file picker, drag and drop, or command line (`kino <file>`).
+- Persistent settings for skip interval, loop, autoplay, default volume, glass intensity, background blur, auto-hide delay, codec badges, and center feedback.
+- Keyboard shortcuts for playback, seeking, volume, mute, fullscreen, opening files, and settings.
+- Windows integration: rounded corners, dark mode, Per-Monitor v2 high-DPI scaling, and a multi-resolution app icon.
+- Initial project files: `README.md`, `SECURITY.md`, `LICENSE` (MIT), and `CHANGELOG.md`.
 
 ### Known Limitations
 - Requires `ffmpeg` and `ffprobe` to be installed and available in `PATH`.
-- Videos wider than `1920px` are automatically scaled down to `1920px` during playback.
+- Videos wider than `1920px` are scaled down to `1920px` during playback.
 - Subtitles and playlists are not yet supported.

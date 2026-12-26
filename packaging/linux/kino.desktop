@@ -2,7 +2,7 @@
 Type=Application
 Name=Kino
 GenericName=Media Player
-Comment=Fast, clean desktop media player powered by FFmpeg
+Comment=Desktop video and audio player using FFmpeg
 Exec=kino %f
 Icon=kino
 Terminal=false

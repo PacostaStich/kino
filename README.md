@@ -5,7 +5,7 @@
 <h1 align="center">Kino</h1>
 
 <p align="center">
-  A blazing-fast, clean desktop media player <strong>written in Rust</strong> and powered by FFmpeg.
+  A desktop video and audio player written in Rust, backed by FFmpeg.
 </p>
 
 <p align="center">
@@ -19,11 +19,9 @@
   <img src="docs/screenshots/player.png" alt="Kino video player with floating frosted-glass controls" width="900" />
 </p>
 
----
-
 ## Overview
 
-**Kino** is a modern, native desktop video and audio player **built from scratch in Rust** to stay fast, lightweight, and out of your way. It plays virtually any media format supported by FFmpeg inside a dark, distraction-free window with floating frosted-glass controls that gently fade out while you watch.
+Kino is a native desktop player written in Rust for local video and audio files. It plays most formats supported by FFmpeg in a dark window with translucent controls that hide automatically during playback.
 
 ## Screenshots
 
@@ -31,59 +29,59 @@
   <tr>
     <td align="center" width="50%">
       <img src="docs/screenshots/audio.png" alt="Kino audio mode with reactive ambient glow" /><br />
-      <sub><strong>Audio mode</strong> — Minimal music view with a soft reactive glow</sub>
+      <sub>Audio mode with animated background colors that react to the music</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/screenshots/settings.png" alt="Kino frosted-glass settings overlay" /><br />
-      <sub><strong>Settings</strong> — Frosted-glass overlay for playback, look, and updates</sub>
+      <sub>Settings overlay for playback, appearance, and updates</sub>
     </td>
   </tr>
 </table>
 
-## Features
+## What it does
 
-- **Native Rust performance** — Built for a small footprint, instant startup, low memory usage, and smooth playback directly inside a single app window (no separate helper programs launched during playback).
-- **Hardware-accelerated video & native resolution** — Plays videos at their original resolution (including 1440p, 4K, and ultrawide) and uses graphics hardware decoding when available, falling back automatically when needed.
-- **Universal format support** — Play video and audio files in MP4, MKV, WebM, AVI, MOV, MP3, FLAC, WAV, and many other formats.
-- **Subtitles** — Displays text subtitle tracks built into video files as well as external `.srt`, `.vtt`, and `.ass`/`.ssa` files, with adjustable text size and drag-and-drop loading.
-- **Distraction-free interface** — Dark, frameless window with floating frosted-glass controls that blur the video behind them and auto-hide during playback.
-- **Audio-only mode** — Dedicated music view with subtle animated background colors that react to the audio.
-- **Playback speed control** — Adjust speed from `0.5×` to `4.0×` while keeping voices and music at natural pitch.
-- **Built-in 3-band equalizer** — Fine-tune **Bass**, **Mid**, and **Treble** (`-12 dB` to `+12 dB`) with ready-to-use presets.
-- **Easy file opening** — Drag and drop files directly onto the window, pick them with the file dialog, or pass a file path when launching Kino.
-- **Customizable settings** — Configure skip intervals (`5s` / `10s` / `15s` / `30s`), loop playback, autoplay, default volume, glass intensity, background blur, auto-hide delay, codec badges, and center feedback icons. Preferences are saved automatically.
-- **Built-in updates** — Automatically checks for new versions from **Settings → Updates** (downloads and launches the installer on Windows and macOS, or opens the release page on Linux).
-- **Native desktop integration** — Rounded frameless window, high-DPI display support, app icon, and desktop launcher/bundle packaging for Windows, macOS, and Linux.
+- Runs directly in a single app window with no separate helper programs launched during playback, keeping startup quick and memory usage low.
+- Plays videos at their native resolution, including 1440p, 4K, and ultrawide files. On Windows, hardware decoding is used when helpful and falls back to software automatically.
+- Opens common video and audio formats through FFmpeg, including MP4, MKV, WebM, AVI, MOV, MP3, FLAC, and WAV.
+- Supports embedded text subtitles and external `.srt`, `.vtt`, and `.ass`/`.ssa` files, with adjustable text size and drag-and-drop loading.
+- Uses a dark, frameless window with translucent controls that blur the video behind them and hide while you watch.
+- Includes a dedicated audio view with animated background colors that respond to playback.
+- Changes playback speed from `0.5×` to `4.0×` while keeping pitch natural.
+- Has a 3-band equalizer for Bass, Mid, and Treble (`-12 dB` to `+12 dB`) with built-in presets.
+- Lets you open files via drag and drop, the file picker, or a command-line path.
+- Saves preferences automatically, including skip interval (`5s`, `10s`, `15s`, `30s`), loop, autoplay, default volume, glass intensity, background blur, auto-hide delay, codec badges, and center feedback icons.
+- Checks for new versions from **Settings → Updates**. On Windows and macOS it downloads and starts the installer; on Linux it opens the release page.
+- Ships with rounded frameless windows, high-DPI scaling, an app icon, and packaging scripts for Windows, macOS, and Linux.
 
 ## Requirements
 
-- **Windows Installer:** Everything is included — **no separate FFmpeg installation is required**.
-- **Building from source:**
-  - **Rust** (`cargo`) and a C compiler.
-  - **FFmpeg** development libraries (and `pkg-config` on macOS/Linux). Set `FFMPEG_DIR` if installed in a custom folder; on Windows, builds detect `Gyan.FFmpeg.Shared` automatically.
+- Windows installer: everything needed for playback is included, so you do not need to install FFmpeg separately.
+- Building from source: Rust (`cargo`), a C compiler, and FFmpeg development libraries (plus `pkg-config` on macOS and Linux). Set `FFMPEG_DIR` if FFmpeg is installed in a custom directory. On Windows, the build picks up `Gyan.FFmpeg.Shared` automatically.
 
 ### Installing build dependencies
 
-- **Windows:**
-  ```powershell
-  winget install Gyan.FFmpeg.Shared
-  ```
-- **macOS (Homebrew):**
-  ```bash
-  brew install ffmpeg pkg-config
-  ```
-- **Linux (Ubuntu / Debian):**
-  ```bash
-  sudo apt install pkg-config libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libswscale-dev libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libgl1-mesa-dev
-  ```
+Windows:
+```powershell
+winget install Gyan.FFmpeg.Shared
+```
+
+macOS (Homebrew):
+```bash
+brew install ffmpeg pkg-config
+```
+
+Linux (Ubuntu / Debian):
+```bash
+sudo apt install pkg-config libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libswscale-dev libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libgl1-mesa-dev
+```
 
 ## Getting Started
 
 ### Windows Installer (Recommended)
 
-Download **`Kino-0.1.2-setup.exe`** (~40 MB) from the [latest release](https://github.com/PacostaStich/kino/releases/latest) and run it. Everything needed for playback is bundled, no administrator privileges are required, and nothing is added to your system `PATH`.
+Download `Kino-0.1.2-setup.exe` (~40 MB) from the [latest release](https://github.com/PacostaStich/kino/releases/latest) and run it. It bundles everything required for playback, does not ask for administrator rights, and leaves your system `PATH` untouched.
 
-> **Note:** Starting with **v0.1.2**, Kino includes an **in-app updater** (**Settings → Updates**). If you are on v0.1.1 or earlier, install this new setup once — future updates can be installed directly from inside Kino.
+> Starting with v0.1.2, Kino includes an in-app updater under **Settings → Updates**. If you are on v0.1.1 or earlier, install this release manually once; later updates can be installed from inside the app.
 
 ### Build from Source
 
@@ -95,13 +93,13 @@ cd kino
 cargo build --release
 ```
 
-Run Kino directly:
+Run Kino:
 
 ```bash
 cargo run --release
 ```
 
-Or open a media file immediately from the command line:
+Or pass a file path on launch:
 
 ```bash
 kino path/to/video.mkv
@@ -109,16 +107,17 @@ kino path/to/video.mkv
 
 ### Desktop Installation (macOS & Linux)
 
-- **macOS** — Build a standalone `Kino.app` bundle and `.dmg` disk image (with FFmpeg bundled inside):
-  ```bash
-  cargo build --release
-  bash packaging/macos/package.sh
-  ```
-- **Linux** — Install the binary, desktop entry, and app icon into `~/.local`:
-  ```bash
-  cargo build --release
-  sh packaging/linux/install.sh
-  ```
+On macOS, build a standalone `Kino.app` bundle and `.dmg` image with FFmpeg bundled inside:
+```bash
+cargo build --release
+bash packaging/macos/package.sh
+```
+
+On Linux, install the binary, desktop entry, and app icon into `~/.local`:
+```bash
+cargo build --release
+sh packaging/linux/install.sh
+```
 
 ## Keyboard Shortcuts & Controls
 
@@ -139,21 +138,21 @@ kino path/to/video.mkv
 
 ## Settings Storage
 
-Kino saves your preferences automatically as a JSON file at:
+Kino stores preferences as a JSON file at:
 
-- **Windows:** `%APPDATA%\Kino\settings.json`
-- **macOS:** `~/Library/Application Support/Kino/settings.json`
-- **Linux:** `~/.config/kino/settings.json` (or `$XDG_CONFIG_HOME/kino/settings.json`)
+- Windows: `%APPDATA%\Kino\settings.json`
+- macOS: `~/Library/Application Support/Kino/settings.json`
+- Linux: `~/.config/kino/settings.json` (or `$XDG_CONFIG_HOME/kino/settings.json`)
 
 ## Known Limitations
 
-- Hardware-accelerated zero-copy playback is currently enabled on Windows; macOS and Linux use fast software decoding with GPU color conversion.
-- Playlist queues and image-based (bitmap) subtitle tracks are not supported yet.
+- Hardware-accelerated zero-copy playback is currently enabled only on Windows. macOS and Linux decode in software and use the GPU for color conversion.
+- Playlists and image-based (bitmap) subtitle tracks are not supported yet.
 
 ## Security
 
-Please see [SECURITY.md](SECURITY.md) for supported versions and how to report security issues.
+See [SECURITY.md](SECURITY.md) for supported versions and how to report a vulnerability.
 
 ## License
 
-Released under the [MIT License](LICENSE) — © 2026 [PacostaStich](https://github.com/PacostaStich).
+Released under the [MIT License](LICENSE), © 2026 [PacostaStich](https://github.com/PacostaStich).

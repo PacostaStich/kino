@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Only the latest released version of Kino receives security updates.
+Only the latest release of Kino gets security updates.
 
 | Version | Supported |
 | :--- | :---: |
@@ -10,26 +10,23 @@ Only the latest released version of Kino receives security updates.
 
 ## Reporting a Vulnerability
 
-If you discover a security issue in Kino, **please do not open a public GitHub issue**.
+Do not open a public GitHub issue for security bugs. Report them privately using either option:
 
-Instead, report it privately using one of the following methods:
+1. Open a private report under **Security → Advisories → Report a vulnerability** on this repository (preferred).
+2. Email `pacostastichh@proton.me` with `[Kino Security]` in the subject line.
 
-1. **GitHub Security Advisories** (preferred): Open a private report via the **Security → Advisories → Report a vulnerability** page on this repository.
-2. **Email**: Send details to `pacostastichh@proton.me` with `[Kino Security]` in the subject line.
+Please include:
 
-When reporting an issue, please include:
-
-- A clear description of the vulnerability and its potential impact.
-- Steps to reproduce or a minimal sample file (if safe to share).
+- What the bug is and what it could affect.
+- Steps to reproduce it, or a small sample file if it is safe to share.
 - Your operating system, Kino version, and FFmpeg version (`ffmpeg -version`).
 
-### Response Expectations
+### What to expect
 
-- You can expect an initial acknowledgment within **3–5 business days**.
-- Confirmed issues will be investigated and addressed in a patch release as soon as practical, and reporters will be credited if desired.
+We aim to reply within 3–5 business days. Confirmed issues will be fixed in a patch release when practical, and we will credit you if you would like.
 
 ## Scope & External Dependencies
 
-- Kino bundles shared FFmpeg media libraries directly alongside the executable instead of launching external `ffmpeg` or `ffprobe` programs. Vulnerabilities inside FFmpeg itself, media codecs, or system audio drivers should be reported to their respective upstream projects (for example, the [FFmpeg security page](https://ffmpeg.org/security.html)).
-- Keeping Kino updated ensures you receive the latest bundled media library updates when opening untrusted media files.
-- Kino does not collect telemetry, create user accounts, or make outbound network requests on its own.
+- Kino bundles shared FFmpeg libraries next to the executable instead of launching separate `ffmpeg` or `ffprobe` programs. Report bugs in FFmpeg, codecs, or system audio drivers upstream (for example, on the [FFmpeg security page](https://ffmpeg.org/security.html)).
+- Updating Kino also updates the bundled media libraries used when opening untrusted files.
+- Kino does not collect telemetry or require user accounts. Starting with v0.1.2, its updater contacts GitHub to check for newer releases and downloads the installer only when you choose to update.
