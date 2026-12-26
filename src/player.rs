@@ -647,8 +647,16 @@ mod tests {
         let mut p = Player::new();
         p.open(flac.clone(), false);
         assert!(!p.needs_preview_frame());
-        assert_eq!(*p.state(), PlayerState::Paused);
-        std::thread::sleep(Duration::from_millis(80));
+        match p.state() {
+            PlayerState::Paused => {
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            // Runner headless (es. CI Windows/Linux) possono non avere un dispositivo audio.
+            PlayerState::Error(err)
+                if err.starts_with("No audio output device")
+                    || err.starts_with("Audio configuration error:") => {}
+            other => panic!("stato inatteso per flac in pausa: {other:?}"),
+        }
         p.close();
         assert_eq!(*p.state(), PlayerState::Idle);
 
