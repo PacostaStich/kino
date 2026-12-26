@@ -40,7 +40,7 @@ pub(crate) fn font_semibold(size: f32) -> egui::FontId {
 }
 
 pub fn configure_theme(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
+    let mut fonts = egui::FontDefinitions::empty();
     fonts.font_data.insert(
         "google_sans_regular".to_owned(),
         std::sync::Arc::new(egui::FontData::from_static(FONT_GOOGLE_SANS_REGULAR)),
@@ -61,30 +61,28 @@ pub fn configure_theme(ctx: &egui::Context) {
         egui::FontFamily::Name("icons".into()),
         vec!["material_symbols".to_owned()],
     );
-
-    fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default()
-        .insert(0, "google_sans_regular".to_owned());
-
-    let prop_fallbacks = fonts
-        .families
-        .get(&egui::FontFamily::Proportional)
-        .cloned()
-        .unwrap_or_default();
-
-    let mut medium_family = vec!["google_sans_medium".to_owned()];
-    medium_family.extend(prop_fallbacks.iter().cloned());
-    fonts
-        .families
-        .insert(egui::FontFamily::Name("medium".into()), medium_family);
-
-    let mut semibold_family = vec!["google_sans_semibold".to_owned()];
-    semibold_family.extend(prop_fallbacks);
-    fonts
-        .families
-        .insert(egui::FontFamily::Name("semibold".into()), semibold_family);
+    fonts.families.insert(
+        egui::FontFamily::Proportional,
+        vec!["google_sans_regular".to_owned()],
+    );
+    fonts.families.insert(
+        egui::FontFamily::Monospace,
+        vec!["google_sans_regular".to_owned()],
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name("medium".into()),
+        vec![
+            "google_sans_medium".to_owned(),
+            "google_sans_regular".to_owned(),
+        ],
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name("semibold".into()),
+        vec![
+            "google_sans_semibold".to_owned(),
+            "google_sans_regular".to_owned(),
+        ],
+    );
 
     ctx.set_fonts(fonts);
 
@@ -376,6 +374,7 @@ impl MediaPlayerApp {
         ctx: &egui::Context,
         initial_file: Option<PathBuf>,
         max_texture_side: Option<u32>,
+        gpu_interop: bool,
     ) -> Self {
         let now = Instant::now();
         let settings = AppSettings::load();
@@ -383,6 +382,7 @@ impl MediaPlayerApp {
         if let Some(max_side) = max_texture_side {
             player.set_max_texture_side(max_side);
         }
+        player.set_gpu_interop(gpu_interop);
         player.set_volume(settings.default_volume);
         player.set_loop_playback(settings.loop_playback);
 
@@ -2319,15 +2319,17 @@ impl eframe::App for MediaPlayerApp {
                     || self.settings_open
                     || self.video_blur_texture.is_none());
             if need_blur {
-                let blur_img = make_frosted_backdrop_image(&frame.nv12, frame.width, frame.height);
-                match &mut self.video_blur_texture {
-                    Some(tex) => tex.set(blur_img, egui::TextureOptions::LINEAR),
-                    None => {
-                        self.video_blur_texture = Some(ctx.load_texture(
-                            "video_frame_blur",
-                            blur_img,
-                            egui::TextureOptions::LINEAR,
-                        ));
+                if let Some(nv12) = frame.nv12_slice() {
+                    let blur_img = make_frosted_backdrop_image(nv12, frame.width, frame.height);
+                    match &mut self.video_blur_texture {
+                        Some(tex) => tex.set(blur_img, egui::TextureOptions::LINEAR),
+                        None => {
+                            self.video_blur_texture = Some(ctx.load_texture(
+                                "video_frame_blur",
+                                blur_img,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                        }
                     }
                 }
             }

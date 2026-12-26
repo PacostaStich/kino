@@ -1,4 +1,4 @@
-use crate::ffmpeg_ffi::AudioContext;
+use crate::ffmpeg_ffi::{AudioContext, DemuxerContext};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
 use std::path::Path;
@@ -370,7 +370,30 @@ impl AudioEngine {
         })
     }
 
+    #[allow(dead_code)]
     pub fn start(&mut self, path: &Path, start_secs: f64, speed: f64) -> Result<(), String> {
+        let start = start_secs.max(0.0);
+        let ctx = AudioContext::open(path, start, self.sample_rate, self.channels)?;
+        self.start_with_ctx(ctx, start, speed)
+    }
+
+    pub fn start_shared(
+        &mut self,
+        demux: &DemuxerContext,
+        start_secs: f64,
+        speed: f64,
+    ) -> Result<(), String> {
+        let start = start_secs.max(0.0);
+        let ctx = AudioContext::open_shared(demux, start, self.sample_rate, self.channels)?;
+        self.start_with_ctx(ctx, start, speed)
+    }
+
+    fn start_with_ctx(
+        &mut self,
+        mut ctx: AudioContext,
+        start_secs: f64,
+        speed: f64,
+    ) -> Result<(), String> {
         self.stop();
 
         self.start_secs = start_secs.max(0.0);
@@ -381,7 +404,6 @@ impl AudioEngine {
         self.shared.eof.store(false, Ordering::Relaxed);
         self.shared.buffer.lock().unwrap().clear();
 
-        let mut ctx = AudioContext::open(path, self.start_secs, self.sample_rate, self.channels)?;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let shared_clone = Arc::clone(&self.shared);
         let stop_clone = Arc::clone(&stop_flag);

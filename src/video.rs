@@ -1,11 +1,14 @@
 use crate::audio::{MAX_SPEED, MIN_SPEED};
-use crate::ffmpeg_ffi::VideoContext;
+use crate::ffmpeg_ffi::{
+    DemuxerContext, GpuPool, VideoContext, VideoReadOutcome, KINO_GPU_SLOTS,
+};
 use crate::probe::VideoInfo;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 const MAX_DISPLAY_FPS: f64 = 60.0;
 const FAST_SPEED_MAX_DISPLAY_FPS: f64 = 30.0;
@@ -55,21 +58,51 @@ pub fn compute_decode_dimensions(
     )
 }
 
+pub enum VideoFrameData {
+    /// Frame NV12 in RAM (piano Y: `width * height`, piano UV: `width * height / 2`).
+    Nv12 {
+        buf: Vec<u8>,
+        recycle: Option<SyncSender<Vec<u8>>>,
+    },
+    /// Frame RGBA zero-copy già in VRAM D3D11 (condiviso con OpenGL via WGL_NV_DX_interop2).
+    GpuD3d11 {
+        pool: Arc<GpuPool>,
+        slot: usize,
+        recycle: Option<SyncSender<usize>>,
+    },
+}
+
 pub struct VideoFrame {
     pub width: usize,
     pub height: usize,
-    /// Frame in formato NV12 (piano Y: `width * height`, piano UV: `width * height / 2`).
-    pub nv12: Vec<u8>,
+    pub data: VideoFrameData,
     pub pts_secs: f64,
-    recycle: Option<SyncSender<Vec<u8>>>,
+}
+
+impl VideoFrame {
+    pub fn nv12_slice(&self) -> Option<&[u8]> {
+        match &self.data {
+            VideoFrameData::Nv12 { buf, .. } => Some(buf.as_slice()),
+            VideoFrameData::GpuD3d11 { .. } => None,
+        }
+    }
 }
 
 impl Drop for VideoFrame {
     fn drop(&mut self) {
-        if let Some(tx) = self.recycle.take() {
-            let buf = std::mem::take(&mut self.nv12);
-            if !buf.is_empty() {
-                let _ = tx.try_send(buf);
+        match &mut self.data {
+            VideoFrameData::Nv12 { buf, recycle } => {
+                if let Some(tx) = recycle.take() {
+                    let b = std::mem::take(buf);
+                    if !b.is_empty() {
+                        let _ = tx.try_send(b);
+                    }
+                }
+            }
+            VideoFrameData::GpuD3d11 { slot, recycle, .. } => {
+                if let Some(tx) = recycle.take() {
+                    let _ = tx.try_send(*slot);
+                }
             }
         }
     }
@@ -82,6 +115,7 @@ pub struct VideoDecoder {
 }
 
 impl VideoDecoder {
+    #[allow(dead_code)]
     pub fn start(
         path: &Path,
         info: &VideoInfo,
@@ -91,6 +125,36 @@ impl VideoDecoder {
     ) -> Result<Self, String> {
         let (out_w, out_h, _) =
             compute_decode_dimensions(info.width, info.height, max_texture_side);
+        let ctx = VideoContext::open(path, start_secs, out_w, out_h, true, false)?;
+        Self::spawn_worker(ctx, info, out_w, out_h, start_secs, speed)
+    }
+
+    pub fn start_shared(
+        demux: &DemuxerContext,
+        info: &VideoInfo,
+        start_secs: f64,
+        speed: f64,
+        max_texture_side: Option<u32>,
+        enable_gpu_out: bool,
+    ) -> Result<Self, String> {
+        let (out_w, out_h, _) =
+            compute_decode_dimensions(info.width, info.height, max_texture_side);
+        // Il bridge WGL_NV_DX_interop2 + VideoProcessor ha un costo fisso lato driver (~50 MB):
+        // conviene attivarlo oltre il 1440p (4K/8K), dove elimina i grandi buffer NV12 in RAM.
+        let use_gpu_out = enable_gpu_out && (out_w as u64 * out_h as u64 > 2560 * 1440);
+        let ctx =
+            VideoContext::open_shared(demux, start_secs, out_w, out_h, true, use_gpu_out)?;
+        Self::spawn_worker(ctx, info, out_w, out_h, start_secs, speed)
+    }
+
+    fn spawn_worker(
+        mut ctx: VideoContext,
+        info: &VideoInfo,
+        out_w: u32,
+        out_h: u32,
+        start_secs: f64,
+        speed: f64,
+    ) -> Result<Self, String> {
         let width = out_w as usize;
         let height = out_h as usize;
         let frame_bytes = width
@@ -105,17 +169,69 @@ impl VideoDecoder {
             0.0
         };
 
-        let mut ctx = VideoContext::open(path, start_secs, out_w, out_h, true)?;
-
+        let gpu_pool = ctx.gpu_pool();
         let (tx, rx) = mpsc::sync_channel::<VideoFrame>(1);
         let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(2);
+        let (slot_tx, slot_rx) = mpsc::sync_channel::<usize>(KINO_GPU_SLOTS);
+        for s in 0..KINO_GPU_SLOTS {
+            let _ = slot_tx.try_send(s);
+        }
+
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
 
         let worker = thread::spawn(move || {
             let mut next_min_pts = start_secs.max(0.0);
+            let mut use_gpu = gpu_pool.is_some();
 
             while !stop_clone.load(Ordering::Relaxed) {
+                if use_gpu {
+                    let Some(pool) = gpu_pool.as_ref() else {
+                        use_gpu = false;
+                        continue;
+                    };
+                    let slot = loop {
+                        if stop_clone.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        match slot_rx.recv_timeout(Duration::from_millis(10)) {
+                            Ok(s) => break s,
+                            Err(RecvTimeoutError::Timeout) => continue,
+                            Err(RecvTimeoutError::Disconnected) => return,
+                        }
+                    };
+
+                    match ctx.read_gpu(slot, next_min_pts) {
+                        Ok(VideoReadOutcome::GpuFrame(pts)) => {
+                            if step_secs > 0.0 {
+                                next_min_pts = pts + step_secs;
+                            }
+                            let frame = VideoFrame {
+                                width,
+                                height,
+                                data: VideoFrameData::GpuD3d11 {
+                                    pool: Arc::clone(pool),
+                                    slot,
+                                    recycle: Some(slot_tx.clone()),
+                                },
+                                pts_secs: pts,
+                            };
+                            if tx.send(frame).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(VideoReadOutcome::NeedCpuBuffer) => {
+                            let _ = slot_tx.try_send(slot);
+                            use_gpu = false;
+                        }
+                        Ok(VideoReadOutcome::Eof) | Err(_) => {
+                            let _ = slot_tx.try_send(slot);
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
                 let mut buf = match free_rx.try_recv() {
                     Ok(recycled) if recycled.len() == frame_bytes => recycled,
                     _ => vec![0u8; frame_bytes],
@@ -129,9 +245,11 @@ impl VideoDecoder {
                         let frame = VideoFrame {
                             width,
                             height,
-                            nv12: buf,
+                            data: VideoFrameData::Nv12 {
+                                buf,
+                                recycle: Some(free_tx.clone()),
+                            },
                             pts_secs: pts,
-                            recycle: Some(free_tx.clone()),
                         };
                         if tx.send(frame).is_err() {
                             break;
@@ -155,7 +273,6 @@ impl VideoDecoder {
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
-        // Svuota il canale per sbloccare un eventuale `tx.send()` sul worker
         while self.rx.try_recv().is_ok() {}
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();

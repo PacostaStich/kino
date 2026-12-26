@@ -166,6 +166,9 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport,
         centered: true,
+        depth_buffer: 0,
+        stencil_buffer: 0,
+        multisampling: 0,
         ..Default::default()
     };
 
@@ -187,10 +190,12 @@ fn main() -> eframe::Result<()> {
                 })
                 .filter(|&v| v > 0)
                 .map(|v| v as u32);
+            let gpu_interop = cc.gl.is_some() && video_renderer::gpu_interop_supported();
             Ok(Box::new(ui::MediaPlayerApp::new(
                 &cc.egui_ctx,
                 initial_file,
                 max_texture_side,
+                gpu_interop,
             )))
         }),
     )

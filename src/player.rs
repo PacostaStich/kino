@@ -1,4 +1,5 @@
 use crate::audio::{AudioEngine, EqBands, MAX_SPEED, MIN_SPEED};
+use crate::ffmpeg_ffi::DemuxerContext;
 use crate::probe::{probe_media, MediaInfo};
 use crate::video::{VideoDecoder, VideoFrame};
 use std::path::PathBuf;
@@ -72,6 +73,7 @@ pub struct Player {
     speed: f64,
     eq: EqBands,
     max_texture_side: Option<u32>,
+    gpu_interop: bool,
 }
 
 impl Player {
@@ -92,6 +94,7 @@ impl Player {
             speed: 1.0,
             eq: EqBands::default(),
             max_texture_side: None,
+            gpu_interop: false,
         }
     }
 
@@ -99,6 +102,10 @@ impl Player {
         if max_side >= 2048 {
             self.max_texture_side = Some(max_side);
         }
+    }
+
+    pub fn set_gpu_interop(&mut self, enabled: bool) {
+        self.gpu_interop = enabled;
     }
 
     pub fn set_loop_playback(&mut self, enabled: bool) {
@@ -348,12 +355,19 @@ impl Player {
         self.video_finished = info.video.is_none();
         self.need_preview_frame = info.video.is_some();
 
+        let demux = DemuxerContext::open(
+            &info.path,
+            start_secs,
+            info.video.is_some(),
+            info.audio.is_some(),
+        )?;
+
         if info.audio.is_some() {
             if self.audio.is_none() {
                 self.audio = Some(AudioEngine::new()?);
             }
             if let Some(audio) = &mut self.audio {
-                audio.start(&info.path, start_secs, self.speed)?;
+                audio.start_shared(&demux, start_secs, self.speed)?;
                 audio.set_volume(self.volume);
                 audio.set_muted(self.muted);
                 audio.set_eq(self.eq);
@@ -366,12 +380,13 @@ impl Player {
         }
 
         if let Some(video_info) = &info.video {
-            self.video = Some(VideoDecoder::start(
-                &info.path,
+            self.video = Some(VideoDecoder::start_shared(
+                &demux,
                 video_info,
                 start_secs,
                 self.speed,
                 self.max_texture_side,
+                self.gpu_interop,
             )?);
         }
 
@@ -537,7 +552,7 @@ mod tests {
         let frame = received.expect("nessun frame NV12 ricevuto da ffmpeg");
         assert_eq!(frame.width, 320);
         assert_eq!(frame.height, 240);
-        assert_eq!(frame.nv12.len(), 320 * 240 * 3 / 2);
+        assert_eq!(frame.nv12_slice().unwrap().len(), 320 * 240 * 3 / 2);
 
         let mut fast_dec = VideoDecoder::start(&mkv, vinfo, 0.0, 4.0, None)
             .expect("avvio video decoder 4x fallito");

@@ -1,8 +1,10 @@
 use crate::probe::{AudioInfo, MediaInfo, SubtitleStreamInfo, VideoInfo};
 use std::ffi::{c_char, c_double, c_float, c_int, c_void, CStr, CString};
 use std::path::Path;
+use std::sync::Arc;
 
 const KINO_MAX_SUBS: usize = 32;
+pub const KINO_GPU_SLOTS: usize = 2;
 
 #[repr(C)]
 struct KinoProbeSub {
@@ -42,18 +44,44 @@ extern "C" {
         err_len: c_int,
     ) -> c_int;
 
+    fn kino_demuxer_open(
+        path: *const c_char,
+        start_secs: c_double,
+        want_video: c_int,
+        want_audio: c_int,
+        err_buf: *mut c_char,
+        err_len: c_int,
+    ) -> *mut c_void;
+
+    fn kino_demuxer_release(d: *mut c_void);
+
     fn kino_video_open(
         path: *const c_char,
         start_secs: c_double,
         out_w: c_int,
         out_h: c_int,
         use_hw: c_int,
+        enable_gpu_out: c_int,
         err_buf: *mut c_char,
         err_len: c_int,
     ) -> *mut c_void;
 
-    fn kino_video_read_nv12(
+    fn kino_video_open_shared(
+        demux: *mut c_void,
+        start_secs: c_double,
+        out_w: c_int,
+        out_h: c_int,
+        use_hw: c_int,
+        enable_gpu_out: c_int,
+        err_buf: *mut c_char,
+        err_len: c_int,
+    ) -> *mut c_void;
+
+    fn kino_video_get_gpu_pool(ctx: *mut c_void) -> *mut c_void;
+
+    fn kino_video_read_frame(
         ctx: *mut c_void,
+        gpu_slot: c_int,
         dst_nv12: *mut u8,
         dst_len: c_int,
         min_pts: c_double,
@@ -62,8 +90,21 @@ extern "C" {
 
     fn kino_video_close(ctx: *mut c_void);
 
+    fn kino_gpu_pool_release(p: *mut c_void);
+    fn kino_gpu_pool_device(p: *mut c_void) -> *mut c_void;
+    fn kino_gpu_pool_texture(p: *mut c_void, slot: c_int) -> *mut c_void;
+
     fn kino_audio_open(
         path: *const c_char,
+        start_secs: c_double,
+        out_sample_rate: c_int,
+        out_channels: c_int,
+        err_buf: *mut c_char,
+        err_len: c_int,
+    ) -> *mut c_void;
+
+    fn kino_audio_open_shared(
+        demux: *mut c_void,
         start_secs: c_double,
         out_sample_rate: c_int,
         out_channels: c_int,
@@ -165,11 +206,12 @@ pub fn probe_file(path: &Path) -> Result<MediaInfo, String> {
         });
     }
 
-    let duration_secs = if raw.has_duration != 0 && raw.duration_secs.is_finite() && raw.duration_secs > 0.0 {
-        Some(raw.duration_secs)
-    } else {
-        None
-    };
+    let duration_secs =
+        if raw.has_duration != 0 && raw.duration_secs.is_finite() && raw.duration_secs > 0.0 {
+            Some(raw.duration_secs)
+        } else {
+            None
+        };
 
     Ok(MediaInfo {
         path: path.to_path_buf(),
@@ -179,6 +221,87 @@ pub fn probe_file(path: &Path) -> Result<MediaInfo, String> {
         audio,
         subtitles,
     })
+}
+
+/// Demuxer condiviso (un solo `AVFormatContext` per video + audio).
+pub struct DemuxerContext {
+    ptr: *mut c_void,
+}
+
+unsafe impl Send for DemuxerContext {}
+unsafe impl Sync for DemuxerContext {}
+
+impl DemuxerContext {
+    pub fn open(
+        path: &Path,
+        start_secs: f64,
+        want_video: bool,
+        want_audio: bool,
+    ) -> Result<Self, String> {
+        let c_path = path_to_cstring(path)?;
+        let mut err_buf = [0 as c_char; 256];
+        let ptr = unsafe {
+            kino_demuxer_open(
+                c_path.as_ptr(),
+                start_secs,
+                if want_video { 1 } else { 0 },
+                if want_audio { 1 } else { 0 },
+                err_buf.as_mut_ptr(),
+                err_buf.len() as c_int,
+            )
+        };
+        if ptr.is_null() {
+            let msg = cbuf_to_string(&err_buf);
+            return Err(if msg.is_empty() {
+                "Failed to open media demuxer.".to_string()
+            } else {
+                msg
+            });
+        }
+        Ok(Self { ptr })
+    }
+}
+
+impl Drop for DemuxerContext {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { kino_demuxer_release(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Mantiene vivi il `ID3D11Device` e i 2 slot texture RGBA finché il renderer OpenGL non li deregistra.
+pub struct GpuPool {
+    ptr: *mut c_void,
+}
+
+unsafe impl Send for GpuPool {}
+unsafe impl Sync for GpuPool {}
+
+impl GpuPool {
+    pub fn d3d_device(&self) -> *mut c_void {
+        unsafe { kino_gpu_pool_device(self.ptr) }
+    }
+
+    pub fn d3d_texture(&self, slot: usize) -> *mut c_void {
+        unsafe { kino_gpu_pool_texture(self.ptr, slot as c_int) }
+    }
+}
+
+impl Drop for GpuPool {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { kino_gpu_pool_release(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+pub enum VideoReadOutcome {
+    GpuFrame(f64),
+    NeedCpuBuffer,
+    Eof,
 }
 
 pub struct VideoContext {
@@ -194,6 +317,7 @@ impl VideoContext {
         out_w: u32,
         out_h: u32,
         use_hw: bool,
+        enable_gpu_out: bool,
     ) -> Result<Self, String> {
         let c_path = path_to_cstring(path)?;
         let mut err_buf = [0 as c_char; 256];
@@ -204,6 +328,7 @@ impl VideoContext {
                 out_w as c_int,
                 out_h as c_int,
                 if use_hw { 1 } else { 0 },
+                if enable_gpu_out { 1 } else { 0 },
                 err_buf.as_mut_ptr(),
                 err_buf.len() as c_int,
             )
@@ -219,12 +344,74 @@ impl VideoContext {
         Ok(Self { ptr })
     }
 
+    pub fn open_shared(
+        demux: &DemuxerContext,
+        start_secs: f64,
+        out_w: u32,
+        out_h: u32,
+        use_hw: bool,
+        enable_gpu_out: bool,
+    ) -> Result<Self, String> {
+        let mut err_buf = [0 as c_char; 256];
+        let ptr = unsafe {
+            kino_video_open_shared(
+                demux.ptr,
+                start_secs,
+                out_w as c_int,
+                out_h as c_int,
+                if use_hw { 1 } else { 0 },
+                if enable_gpu_out { 1 } else { 0 },
+                err_buf.as_mut_ptr(),
+                err_buf.len() as c_int,
+            )
+        };
+        if ptr.is_null() {
+            let msg = cbuf_to_string(&err_buf);
+            return Err(if msg.is_empty() {
+                "Failed to open video decoder.".to_string()
+            } else {
+                msg
+            });
+        }
+        Ok(Self { ptr })
+    }
+
+    pub fn gpu_pool(&self) -> Option<Arc<GpuPool>> {
+        let p = unsafe { kino_video_get_gpu_pool(self.ptr) };
+        if p.is_null() {
+            None
+        } else {
+            Some(Arc::new(GpuPool { ptr: p }))
+        }
+    }
+
+    pub fn read_gpu(&mut self, slot: usize, min_pts: f64) -> Result<VideoReadOutcome, String> {
+        let mut pts: c_double = 0.0;
+        let rc = unsafe {
+            kino_video_read_frame(
+                self.ptr,
+                slot as c_int,
+                std::ptr::null_mut(),
+                0,
+                min_pts,
+                &mut pts,
+            )
+        };
+        match rc {
+            2 => Ok(VideoReadOutcome::GpuFrame(pts)),
+            0 => Ok(VideoReadOutcome::Eof),
+            -2 => Ok(VideoReadOutcome::NeedCpuBuffer),
+            other => Err(format!("Video decode error ({other})")),
+        }
+    }
+
     /// Legge il prossimo frame NV12 con `pts >= min_pts`. Ritorna `Ok(Some(pts))`, `Ok(None)` su EOF.
     pub fn read_nv12(&mut self, dst: &mut [u8], min_pts: f64) -> Result<Option<f64>, String> {
         let mut pts: c_double = 0.0;
         let rc = unsafe {
-            kino_video_read_nv12(
+            kino_video_read_frame(
                 self.ptr,
+                -1,
                 dst.as_mut_ptr(),
                 dst.len() as c_int,
                 min_pts,
@@ -257,6 +444,7 @@ pub struct AudioContext {
 unsafe impl Send for AudioContext {}
 
 impl AudioContext {
+    #[allow(dead_code)]
     pub fn open(
         path: &Path,
         start_secs: f64,
@@ -268,6 +456,34 @@ impl AudioContext {
         let ptr = unsafe {
             kino_audio_open(
                 c_path.as_ptr(),
+                start_secs,
+                out_sample_rate as c_int,
+                out_channels as c_int,
+                err_buf.as_mut_ptr(),
+                err_buf.len() as c_int,
+            )
+        };
+        if ptr.is_null() {
+            let msg = cbuf_to_string(&err_buf);
+            return Err(if msg.is_empty() {
+                "Failed to open audio decoder.".to_string()
+            } else {
+                msg
+            });
+        }
+        Ok(Self { ptr })
+    }
+
+    pub fn open_shared(
+        demux: &DemuxerContext,
+        start_secs: f64,
+        out_sample_rate: u32,
+        out_channels: u16,
+    ) -> Result<Self, String> {
+        let mut err_buf = [0 as c_char; 256];
+        let ptr = unsafe {
+            kino_audio_open_shared(
+                demux.ptr,
                 start_secs,
                 out_sample_rate as c_int,
                 out_channels as c_int,

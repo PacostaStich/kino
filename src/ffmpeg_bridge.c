@@ -1,3 +1,12 @@
+#ifdef _WIN32
+#define COBJMACROS
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d11.h>
+#else
+#include <pthread.h>
+#endif
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,12 +19,38 @@
 #include <libavutil/dict.h>
 #include <libavutil/error.h>
 #include <libavutil/hwcontext.h>
+#ifdef _WIN32
+#include <libavutil/hwcontext_d3d11va.h>
+#endif
 #include <libavutil/imgutils.h>
 #include <libavutil/pixfmt.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 
 #define KINO_MAX_SUBS 32
+#define KINO_GPU_SLOTS 2
+#define KINO_NEED_CPU_BUF (-2)
+
+#ifdef _WIN32
+typedef SRWLOCK KinoMutex;
+#define kino_mutex_init(m) InitializeSRWLock(m)
+#define kino_mutex_lock(m) AcquireSRWLockExclusive(m)
+#define kino_mutex_unlock(m) ReleaseSRWLockExclusive(m)
+#define kino_mutex_destroy(m) ((void)(m))
+
+static const GUID KINO_IID_ID3D11VideoDevice = {
+    0x10EC4D5B, 0x975A, 0x4689, { 0xB9, 0xE4, 0xD0, 0xAA, 0xC3, 0x0F, 0xE3, 0x33 }
+};
+static const GUID KINO_IID_ID3D11VideoContext = {
+    0x61F21C45, 0x3C0E, 0x4a74, { 0x9C, 0xEA, 0x67, 0x10, 0x0D, 0x9A, 0xD5, 0xE4 }
+};
+#else
+typedef pthread_mutex_t KinoMutex;
+#define kino_mutex_init(m) pthread_mutex_init((m), NULL)
+#define kino_mutex_lock(m) pthread_mutex_lock(m)
+#define kino_mutex_unlock(m) pthread_mutex_unlock(m)
+#define kino_mutex_destroy(m) pthread_mutex_destroy(m)
+#endif
 
 typedef struct {
     int subtitle_index;
@@ -166,12 +201,494 @@ int kino_probe_file(const char *path, KinoProbeResult *out, char *err_buf, int e
     return 0;
 }
 
-/* ==================== VIDEO DECODER (D3D11VA + NV12) ==================== */
+/* ==================== SHARED DEMUXER (single AVFormatContext) ==================== */
+
+typedef struct {
+    AVPacket **items;
+    int cap;
+    int head;
+    int tail;
+    int len;
+} PktQueue;
+
+static void pkt_queue_clear(PktQueue *q) {
+    if (!q || !q->items) return;
+    while (q->len > 0) {
+        AVPacket *p = q->items[q->head];
+        q->head = (q->head + 1) % q->cap;
+        q->len--;
+        if (p) av_packet_free(&p);
+    }
+    q->head = 0;
+    q->tail = 0;
+}
+
+static void pkt_queue_free(PktQueue *q) {
+    pkt_queue_clear(q);
+    free(q->items);
+    q->items = NULL;
+    q->cap = 0;
+}
+
+static int pkt_queue_push(PktQueue *q, AVPacket *src_move) {
+    if (q->len == q->cap) {
+        int new_cap = q->cap > 0 ? q->cap * 2 : 16;
+        AVPacket **next = (AVPacket **)calloc((size_t)new_cap, sizeof(AVPacket *));
+        if (!next) return -1;
+        for (int i = 0; i < q->len; i++) {
+            next[i] = q->items[(q->head + i) % q->cap];
+        }
+        free(q->items);
+        q->items = next;
+        q->cap = new_cap;
+        q->head = 0;
+        q->tail = q->len;
+    }
+    AVPacket *slot = av_packet_alloc();
+    if (!slot) return -1;
+    av_packet_move_ref(slot, src_move);
+    q->items[q->tail] = slot;
+    q->tail = (q->tail + 1) % q->cap;
+    q->len++;
+    return 0;
+}
+
+static int pkt_queue_pop(PktQueue *q, AVPacket *dst) {
+    if (q->len <= 0) return 0;
+    AVPacket *p = q->items[q->head];
+    q->items[q->head] = NULL;
+    q->head = (q->head + 1) % q->cap;
+    q->len--;
+    av_packet_move_ref(dst, p);
+    av_packet_free(&p);
+    return 1;
+}
 
 typedef struct {
     AVFormatContext *fmt;
+    AVPacket *read_pkt;
+    int video_stream_idx;
+    int audio_stream_idx;
+    int want_video;
+    int want_audio;
+    int eof;
+    int refcount;
+    PktQueue video_q;
+    PktQueue audio_q;
+    KinoMutex lock;
+} KinoDemuxer;
+
+KinoDemuxer *kino_demuxer_open(
+    const char *path,
+    double start_secs,
+    int want_video,
+    int want_audio,
+    char *err_buf,
+    int err_len
+) {
+    init_av_once();
+    KinoDemuxer *d = (KinoDemuxer *)calloc(1, sizeof(KinoDemuxer));
+    if (!d) return NULL;
+    d->video_stream_idx = -1;
+    d->audio_stream_idx = -1;
+    d->want_video = want_video ? 1 : 0;
+    d->want_audio = want_audio ? 1 : 0;
+    d->refcount = 1;
+    kino_mutex_init(&d->lock);
+
+    int ret = avformat_open_input(&d->fmt, path, NULL, NULL);
+    if (ret < 0) {
+        write_av_err(err_buf, err_len, "Failed to open media", ret);
+        kino_mutex_destroy(&d->lock);
+        free(d);
+        return NULL;
+    }
+
+    d->fmt->probesize = 2 * 1024 * 1024;
+    d->fmt->max_analyze_duration = 2 * AV_TIME_BASE;
+    ret = avformat_find_stream_info(d->fmt, NULL);
+    if (ret < 0) {
+        write_av_err(err_buf, err_len, "Failed to inspect media", ret);
+        avformat_close_input(&d->fmt);
+        kino_mutex_destroy(&d->lock);
+        free(d);
+        return NULL;
+    }
+
+    for (unsigned i = 0; i < d->fmt->nb_streams; i++) {
+        AVStream *st = d->fmt->streams[i];
+        if (!st->codecpar) continue;
+        if (d->want_video && d->video_stream_idx < 0 &&
+            st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+            !(st->disposition & AV_DISPOSITION_ATTACHED_PIC) &&
+            st->codecpar->width > 0 && st->codecpar->height > 0) {
+            d->video_stream_idx = (int)i;
+        } else if (d->want_audio && d->audio_stream_idx < 0 &&
+                   st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+            d->audio_stream_idx = (int)i;
+        }
+    }
+
+    for (unsigned i = 0; i < d->fmt->nb_streams; i++) {
+        int idx = (int)i;
+        if (idx != d->video_stream_idx && idx != d->audio_stream_idx) {
+            d->fmt->streams[i]->discard = AVDISCARD_ALL;
+        }
+    }
+
+    d->read_pkt = av_packet_alloc();
+    if (!d->read_pkt) {
+        copy_str(err_buf, (size_t)err_len, "Out of memory allocating demuxer packet");
+        avformat_close_input(&d->fmt);
+        kino_mutex_destroy(&d->lock);
+        free(d);
+        return NULL;
+    }
+
+    if (start_secs > 0.001) {
+        int seek_stream = (d->video_stream_idx >= 0) ? d->video_stream_idx : d->audio_stream_idx;
+        if (seek_stream >= 0) {
+            AVStream *st = d->fmt->streams[seek_stream];
+            double tb = av_q2d(st->time_base);
+            if (tb > 0.0) {
+                int64_t ts = (int64_t)(start_secs / tb);
+                av_seek_frame(d->fmt, seek_stream, ts, AVSEEK_FLAG_BACKWARD);
+            }
+        }
+    }
+
+    return d;
+}
+
+static void kino_demuxer_retain(KinoDemuxer *d) {
+    if (!d) return;
+    kino_mutex_lock(&d->lock);
+    d->refcount++;
+    kino_mutex_unlock(&d->lock);
+}
+
+static void kino_demuxer_detach(KinoDemuxer *d, int is_video) {
+    if (!d) return;
+    kino_mutex_lock(&d->lock);
+    if (is_video) {
+        d->want_video = 0;
+        pkt_queue_clear(&d->video_q);
+        if (d->video_stream_idx >= 0 && d->fmt) {
+            d->fmt->streams[d->video_stream_idx]->discard = AVDISCARD_ALL;
+        }
+    } else {
+        d->want_audio = 0;
+        pkt_queue_clear(&d->audio_q);
+        if (d->audio_stream_idx >= 0 && d->fmt) {
+            d->fmt->streams[d->audio_stream_idx]->discard = AVDISCARD_ALL;
+        }
+    }
+    kino_mutex_unlock(&d->lock);
+}
+
+void kino_demuxer_release(KinoDemuxer *d) {
+    if (!d) return;
+    kino_mutex_lock(&d->lock);
+    d->refcount--;
+    int dead = (d->refcount <= 0);
+    kino_mutex_unlock(&d->lock);
+    if (!dead) return;
+
+    pkt_queue_free(&d->video_q);
+    pkt_queue_free(&d->audio_q);
+    if (d->read_pkt) av_packet_free(&d->read_pkt);
+    if (d->fmt) avformat_close_input(&d->fmt);
+    kino_mutex_destroy(&d->lock);
+    free(d);
+}
+
+/* Ritorna 1 se ha letto un pacchetto per lo stream richiesto, 0 su EOF. */
+static int kino_demuxer_read_packet(KinoDemuxer *d, int is_video, AVPacket *out_pkt) {
+    kino_mutex_lock(&d->lock);
+    PktQueue *my_q = is_video ? &d->video_q : &d->audio_q;
+    PktQueue *other_q = is_video ? &d->audio_q : &d->video_q;
+    int my_idx = is_video ? d->video_stream_idx : d->audio_stream_idx;
+    int other_idx = is_video ? d->audio_stream_idx : d->video_stream_idx;
+
+    if (pkt_queue_pop(my_q, out_pkt)) {
+        kino_mutex_unlock(&d->lock);
+        return 1;
+    }
+
+    while (!d->eof) {
+        int r = av_read_frame(d->fmt, d->read_pkt);
+        if (r < 0) {
+            d->eof = 1;
+            break;
+        }
+        if (d->read_pkt->stream_index == my_idx) {
+            av_packet_move_ref(out_pkt, d->read_pkt);
+            kino_mutex_unlock(&d->lock);
+            return 1;
+        }
+        int other_wanted = is_video ? d->want_audio : d->want_video;
+        if (other_wanted && d->read_pkt->stream_index == other_idx) {
+            if (pkt_queue_push(other_q, d->read_pkt) < 0) {
+                av_packet_unref(d->read_pkt);
+            }
+        } else {
+            av_packet_unref(d->read_pkt);
+        }
+    }
+
+    kino_mutex_unlock(&d->lock);
+    return 0;
+}
+
+/* ==================== ZERO-COPY D3D11 GPU POOL (Windows) ==================== */
+
+#ifdef _WIN32
+typedef struct {
+    AVBufferRef *hw_device_ctx;
+    ID3D11Device *device;
+    ID3D11DeviceContext *ctx;
+    ID3D11VideoDevice *video_dev;
+    ID3D11VideoContext *video_ctx;
+    ID3D11VideoProcessorEnumerator *vp_enum;
+    ID3D11VideoProcessor *vp;
+    ID3D11Texture2D *rgba_tex[KINO_GPU_SLOTS];
+    ID3D11VideoProcessorOutputView *out_view[KINO_GPU_SLOTS];
+    int src_w;
+    int src_h;
+    int out_w;
+    int out_h;
+    int refcount;
+    KinoMutex lock;
+} KinoGpuPool;
+
+static void kino_gpu_pool_release_views(KinoGpuPool *p) {
+    for (int i = 0; i < KINO_GPU_SLOTS; i++) {
+        if (p->out_view[i]) {
+            ID3D11VideoProcessorOutputView_Release(p->out_view[i]);
+            p->out_view[i] = NULL;
+        }
+        if (p->rgba_tex[i]) {
+            ID3D11Texture2D_Release(p->rgba_tex[i]);
+            p->rgba_tex[i] = NULL;
+        }
+    }
+    if (p->vp) {
+        ID3D11VideoProcessor_Release(p->vp);
+        p->vp = NULL;
+    }
+    if (p->vp_enum) {
+        ID3D11VideoProcessorEnumerator_Release(p->vp_enum);
+        p->vp_enum = NULL;
+    }
+}
+
+static KinoGpuPool *kino_gpu_pool_create(AVBufferRef *hw_device_ctx, int out_w, int out_h) {
+    if (!hw_device_ctx || out_w < 2 || out_h < 2) return NULL;
+    AVHWDeviceContext *dev_ctx = (AVHWDeviceContext *)hw_device_ctx->data;
+    AVD3D11VADeviceContext *d3d_ctx = (AVD3D11VADeviceContext *)dev_ctx->hwctx;
+    if (!d3d_ctx || !d3d_ctx->device || !d3d_ctx->device_context) return NULL;
+
+    KinoGpuPool *p = (KinoGpuPool *)calloc(1, sizeof(KinoGpuPool));
+    if (!p) return NULL;
+    p->hw_device_ctx = av_buffer_ref(hw_device_ctx);
+    p->device = d3d_ctx->device;
+    p->ctx = d3d_ctx->device_context;
+    p->out_w = out_w;
+    p->out_h = out_h;
+    p->refcount = 1;
+    kino_mutex_init(&p->lock);
+
+    HRESULT hr = ID3D11Device_QueryInterface(p->device, &KINO_IID_ID3D11VideoDevice, (void **)&p->video_dev);
+    if (FAILED(hr) || !p->video_dev) goto fail;
+
+    hr = ID3D11DeviceContext_QueryInterface(p->ctx, &KINO_IID_ID3D11VideoContext, (void **)&p->video_ctx);
+    if (FAILED(hr) || !p->video_ctx) goto fail;
+
+    D3D11_TEXTURE2D_DESC td;
+    memset(&td, 0, sizeof(td));
+    td.Width = (UINT)out_w;
+    td.Height = (UINT)out_h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    for (int i = 0; i < KINO_GPU_SLOTS; i++) {
+        hr = ID3D11Device_CreateTexture2D(p->device, &td, NULL, &p->rgba_tex[i]);
+        if (FAILED(hr) || !p->rgba_tex[i]) goto fail;
+    }
+    return p;
+
+fail:
+    kino_gpu_pool_release_views(p);
+    if (p->video_ctx) ID3D11VideoContext_Release(p->video_ctx);
+    if (p->video_dev) ID3D11VideoDevice_Release(p->video_dev);
+    if (p->hw_device_ctx) av_buffer_unref(&p->hw_device_ctx);
+    kino_mutex_destroy(&p->lock);
+    free(p);
+    return NULL;
+}
+
+static int kino_gpu_pool_ensure_vp(KinoGpuPool *p, int src_w, int src_h) {
+    if (p->vp && p->src_w == src_w && p->src_h == src_h) return 0;
+
+    for (int i = 0; i < KINO_GPU_SLOTS; i++) {
+        if (p->out_view[i]) {
+            ID3D11VideoProcessorOutputView_Release(p->out_view[i]);
+            p->out_view[i] = NULL;
+        }
+    }
+    if (p->vp) {
+        ID3D11VideoProcessor_Release(p->vp);
+        p->vp = NULL;
+    }
+    if (p->vp_enum) {
+        ID3D11VideoProcessorEnumerator_Release(p->vp_enum);
+        p->vp_enum = NULL;
+    }
+
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    desc.InputWidth = (UINT)src_w;
+    desc.InputHeight = (UINT)src_h;
+    desc.OutputWidth = (UINT)p->out_w;
+    desc.OutputHeight = (UINT)p->out_h;
+    desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+
+    HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorEnumerator(p->video_dev, &desc, &p->vp_enum);
+    if (FAILED(hr) || !p->vp_enum) return -1;
+
+    hr = ID3D11VideoDevice_CreateVideoProcessor(p->video_dev, p->vp_enum, 0, &p->vp);
+    if (FAILED(hr) || !p->vp) return -1;
+
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd;
+    memset(&ovd, 0, sizeof(ovd));
+    ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    ovd.Texture2D.MipSlice = 0;
+
+    for (int i = 0; i < KINO_GPU_SLOTS; i++) {
+        hr = ID3D11VideoDevice_CreateVideoProcessorOutputView(
+            p->video_dev,
+            (ID3D11Resource *)p->rgba_tex[i],
+            p->vp_enum,
+            &ovd,
+            &p->out_view[i]
+        );
+        if (FAILED(hr) || !p->out_view[i]) return -1;
+    }
+
+    p->src_w = src_w;
+    p->src_h = src_h;
+    return 0;
+}
+
+static int kino_gpu_pool_blit(KinoGpuPool *p, AVFrame *frame, int slot) {
+    if (!p || !frame || slot < 0 || slot >= KINO_GPU_SLOTS) return -1;
+    ID3D11Texture2D *src_tex = (ID3D11Texture2D *)frame->data[0];
+    UINT src_slice = (UINT)(intptr_t)frame->data[1];
+    if (!src_tex) return -1;
+
+    AVHWDeviceContext *dev_ctx = (AVHWDeviceContext *)p->hw_device_ctx->data;
+    AVD3D11VADeviceContext *d3d_ctx = (AVD3D11VADeviceContext *)dev_ctx->hwctx;
+
+    if (d3d_ctx->lock) d3d_ctx->lock(d3d_ctx->lock_ctx);
+
+    int rc = -1;
+    if (kino_gpu_pool_ensure_vp(p, frame->width, frame->height) == 0) {
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd;
+        memset(&ivd, 0, sizeof(ivd));
+        ivd.FourCC = 0;
+        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        ivd.Texture2D.MipSlice = 0;
+        ivd.Texture2D.ArraySlice = src_slice;
+
+        ID3D11VideoProcessorInputView *in_view = NULL;
+        HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorInputView(
+            p->video_dev,
+            (ID3D11Resource *)src_tex,
+            p->vp_enum,
+            &ivd,
+            &in_view
+        );
+        if (SUCCEEDED(hr) && in_view) {
+            RECT src_rect = { 0, 0, frame->width, frame->height };
+            RECT dst_rect = { 0, 0, p->out_w, p->out_h };
+            ID3D11VideoContext_VideoProcessorSetStreamFrameFormat(
+                p->video_ctx, p->vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE
+            );
+            ID3D11VideoContext_VideoProcessorSetStreamSourceRect(p->video_ctx, p->vp, 0, TRUE, &src_rect);
+            ID3D11VideoContext_VideoProcessorSetStreamDestRect(p->video_ctx, p->vp, 0, TRUE, &dst_rect);
+            ID3D11VideoContext_VideoProcessorSetOutputTargetRect(p->video_ctx, p->vp, TRUE, &dst_rect);
+
+            D3D11_VIDEO_PROCESSOR_STREAM stream;
+            memset(&stream, 0, sizeof(stream));
+            stream.Enable = TRUE;
+            stream.pInputSurface = in_view;
+
+            hr = ID3D11VideoContext_VideoProcessorBlt(
+                p->video_ctx, p->vp, p->out_view[slot], 0, 1, &stream
+            );
+            ID3D11VideoProcessorInputView_Release(in_view);
+            if (SUCCEEDED(hr)) {
+                ID3D11DeviceContext_Flush(p->ctx);
+                rc = 0;
+            }
+        }
+    }
+
+    if (d3d_ctx->unlock) d3d_ctx->unlock(d3d_ctx->lock_ctx);
+    return rc;
+}
+
+void kino_gpu_pool_retain(KinoGpuPool *p) {
+    if (!p) return;
+    kino_mutex_lock(&p->lock);
+    p->refcount++;
+    kino_mutex_unlock(&p->lock);
+}
+
+void kino_gpu_pool_release(KinoGpuPool *p) {
+    if (!p) return;
+    kino_mutex_lock(&p->lock);
+    p->refcount--;
+    int dead = (p->refcount <= 0);
+    kino_mutex_unlock(&p->lock);
+    if (!dead) return;
+
+    kino_gpu_pool_release_views(p);
+    if (p->video_ctx) ID3D11VideoContext_Release(p->video_ctx);
+    if (p->video_dev) ID3D11VideoDevice_Release(p->video_dev);
+    if (p->hw_device_ctx) av_buffer_unref(&p->hw_device_ctx);
+    kino_mutex_destroy(&p->lock);
+    free(p);
+}
+
+void *kino_gpu_pool_device(KinoGpuPool *p) {
+    return p ? (void *)p->device : NULL;
+}
+
+void *kino_gpu_pool_texture(KinoGpuPool *p, int slot) {
+    if (!p || slot < 0 || slot >= KINO_GPU_SLOTS) return NULL;
+    return (void *)p->rgba_tex[slot];
+}
+#else
+typedef struct { int dummy; } KinoGpuPool;
+void kino_gpu_pool_retain(KinoGpuPool *p) { (void)p; }
+void kino_gpu_pool_release(KinoGpuPool *p) { (void)p; }
+void *kino_gpu_pool_device(KinoGpuPool *p) { (void)p; return NULL; }
+void *kino_gpu_pool_texture(KinoGpuPool *p, int slot) { (void)p; (void)slot; return NULL; }
+#endif
+
+/* ==================== VIDEO DECODER (D3D11VA Zero-Copy + NV12 fallback) ==================== */
+
+typedef struct {
+    KinoDemuxer *demux;
     AVCodecContext *codec;
     AVBufferRef *hw_device_ctx;
+    KinoGpuPool *gpu_pool;
     struct SwsContext *sws;
     AVPacket *pkt;
     AVFrame *frame;
@@ -180,6 +697,9 @@ typedef struct {
     int out_w;
     int out_h;
     int hw_active;
+    int gpu_out_enabled;
+    int has_pending_sw;
+    double pending_sw_pts;
     int eof_sent;
     double time_base;
     double start_secs;
@@ -195,7 +715,6 @@ static enum AVPixelFormat get_d3d11_format(AVCodecContext *ctx, const enum AVPix
             return *p;
         }
     }
-    /* Fallback automatico al primo formato software offerto dal decoder */
     return pix_fmts[0];
 }
 #endif
@@ -238,83 +757,57 @@ static int open_video_codec(KinoVideoCtx *v, const AVCodec *dec, AVCodecParamete
     return 0;
 }
 
-KinoVideoCtx *kino_video_open(
-    const char *path,
+KinoVideoCtx *kino_video_open_shared(
+    KinoDemuxer *demux,
     double start_secs,
     int out_w,
     int out_h,
     int use_hw,
+    int enable_gpu_out,
     char *err_buf,
     int err_len
 ) {
-    init_av_once();
+    if (!demux || demux->video_stream_idx < 0) {
+        copy_str(err_buf, (size_t)err_len, "No video stream found");
+        return NULL;
+    }
+
     KinoVideoCtx *v = (KinoVideoCtx *)calloc(1, sizeof(KinoVideoCtx));
     if (!v) return NULL;
-    v->stream_idx = -1;
+    v->stream_idx = demux->video_stream_idx;
     v->out_w = out_w;
     v->out_h = out_h;
     v->start_secs = start_secs > 0.001 ? start_secs : 0.0;
     v->last_pts = v->start_secs;
 
-    int ret = avformat_open_input(&v->fmt, path, NULL, NULL);
-    if (ret < 0) {
-        write_av_err(err_buf, err_len, "Failed to open video", ret);
-        free(v);
-        return NULL;
-    }
-
-    v->fmt->probesize = 2 * 1024 * 1024;
-    v->fmt->max_analyze_duration = 2 * AV_TIME_BASE;
-    ret = avformat_find_stream_info(v->fmt, NULL);
-    if (ret < 0) {
-        write_av_err(err_buf, err_len, "Failed to inspect video", ret);
-        avformat_close_input(&v->fmt);
-        free(v);
-        return NULL;
-    }
-
-    for (unsigned i = 0; i < v->fmt->nb_streams; i++) {
-        AVStream *st = v->fmt->streams[i];
-        if (st->codecpar && st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
-            !(st->disposition & AV_DISPOSITION_ATTACHED_PIC) &&
-            st->codecpar->width > 0 && st->codecpar->height > 0) {
-            v->stream_idx = (int)i;
-            break;
-        }
-    }
-    if (v->stream_idx < 0) {
-        copy_str(err_buf, (size_t)err_len, "No video stream found");
-        avformat_close_input(&v->fmt);
-        free(v);
-        return NULL;
-    }
-
-    for (unsigned i = 0; i < v->fmt->nb_streams; i++) {
-        if ((int)i != v->stream_idx) {
-            v->fmt->streams[i]->discard = AVDISCARD_ALL;
-        }
-    }
-
-    AVStream *st = v->fmt->streams[v->stream_idx];
+    AVStream *st = demux->fmt->streams[v->stream_idx];
     const AVCodec *dec = avcodec_find_decoder(st->codecpar->codec_id);
     if (!dec) {
         copy_str(err_buf, (size_t)err_len, "Unsupported video codec");
-        avformat_close_input(&v->fmt);
         free(v);
         return NULL;
     }
 
-    ret = open_video_codec(v, dec, st->codecpar, use_hw);
+    int ret = open_video_codec(v, dec, st->codecpar, use_hw);
     if (ret < 0 && use_hw) {
-        /* Fallback automatico software se D3D11VA fallisce all'apertura */
         ret = open_video_codec(v, dec, st->codecpar, 0);
     }
     if (ret < 0) {
         write_av_err(err_buf, err_len, "Failed to open video decoder", ret);
-        avformat_close_input(&v->fmt);
         free(v);
         return NULL;
     }
+
+#ifdef _WIN32
+    if (enable_gpu_out && v->hw_active && v->hw_device_ctx) {
+        v->gpu_pool = kino_gpu_pool_create(v->hw_device_ctx, out_w, out_h);
+        if (v->gpu_pool) {
+            v->gpu_out_enabled = 1;
+        }
+    }
+#else
+    (void)enable_gpu_out;
+#endif
 
     v->time_base = av_q2d(st->time_base);
     double fps = pick_fps(st->avg_frame_rate);
@@ -324,27 +817,43 @@ KinoVideoCtx *kino_video_open(
 
     v->pkt = av_packet_alloc();
     v->frame = av_frame_alloc();
-    v->sw_frame = v->hw_active ? av_frame_alloc() : NULL;
-    if (!v->pkt || !v->frame || (v->hw_active && !v->sw_frame)) {
+    if (!v->pkt || !v->frame) {
         copy_str(err_buf, (size_t)err_len, "Out of memory allocating video buffers");
-        /* cleanup via kino_video_close */
         if (v->pkt) av_packet_free(&v->pkt);
         if (v->frame) av_frame_free(&v->frame);
-        if (v->sw_frame) av_frame_free(&v->sw_frame);
+        if (v->gpu_pool) kino_gpu_pool_release(v->gpu_pool);
         avcodec_free_context(&v->codec);
         av_buffer_unref(&v->hw_device_ctx);
-        avformat_close_input(&v->fmt);
         free(v);
         return NULL;
     }
 
-    if (v->start_secs > 0.001) {
-        int64_t ts = (int64_t)(v->start_secs / v->time_base);
-        av_seek_frame(v->fmt, v->stream_idx, ts, AVSEEK_FLAG_BACKWARD);
-        avcodec_flush_buffers(v->codec);
-    }
-
+    kino_demuxer_retain(demux);
+    v->demux = demux;
     return v;
+}
+
+KinoVideoCtx *kino_video_open(
+    const char *path,
+    double start_secs,
+    int out_w,
+    int out_h,
+    int use_hw,
+    int enable_gpu_out,
+    char *err_buf,
+    int err_len
+) {
+    KinoDemuxer *d = kino_demuxer_open(path, start_secs, 1, 0, err_buf, err_len);
+    if (!d) return NULL;
+    KinoVideoCtx *v = kino_video_open_shared(d, start_secs, out_w, out_h, use_hw, enable_gpu_out, err_buf, err_len);
+    kino_demuxer_release(d);
+    return v;
+}
+
+KinoGpuPool *kino_video_get_gpu_pool(KinoVideoCtx *v) {
+    if (!v || !v->gpu_pool || !v->gpu_out_enabled) return NULL;
+    kino_gpu_pool_retain(v->gpu_pool);
+    return v->gpu_pool;
 }
 
 static int copy_or_convert_to_nv12(KinoVideoCtx *v, AVFrame *src, uint8_t *dst_nv12, int dst_len) {
@@ -356,7 +865,6 @@ static int copy_or_convert_to_nv12(KinoVideoCtx *v, AVFrame *src, uint8_t *dst_n
     uint8_t *dst_y = dst_nv12;
     uint8_t *dst_uv = dst_nv12 + y_size;
 
-    /* Fast path: già NV12 alla stessa risoluzione -> copia diretta per riga, zero swscale */
     if (src->format == AV_PIX_FMT_NV12 && src->width == v->out_w && src->height == v->out_h) {
         for (int row = 0; row < v->out_h; row++) {
             memcpy(dst_y + row * v->out_w, src->data[0] + row * src->linesize[0], (size_t)v->out_w);
@@ -396,14 +904,48 @@ static int copy_or_convert_to_nv12(KinoVideoCtx *v, AVFrame *src, uint8_t *dst_n
     return h > 0 ? 0 : -1;
 }
 
-int kino_video_read_nv12(
+static int finish_cpu_frame(KinoVideoCtx *v, uint8_t *dst_nv12, int dst_len, double pts, double *out_pts) {
+    AVFrame *src = v->frame;
+#ifdef _WIN32
+    if (v->frame->format == AV_PIX_FMT_D3D11) {
+        if (!v->sw_frame) {
+            v->sw_frame = av_frame_alloc();
+            if (!v->sw_frame) {
+                av_frame_unref(v->frame);
+                return -1;
+            }
+        }
+        av_frame_unref(v->sw_frame);
+        if (av_hwframe_transfer_data(v->sw_frame, v->frame, 0) < 0) {
+            av_frame_unref(v->frame);
+            return -1;
+        }
+        src = v->sw_frame;
+    }
+#endif
+    int conv = copy_or_convert_to_nv12(v, src, dst_nv12, dst_len);
+    av_frame_unref(v->frame);
+    if (src == v->sw_frame && v->sw_frame) av_frame_unref(v->sw_frame);
+    if (conv < 0) return -1;
+    if (out_pts) *out_pts = pts;
+    return 1;
+}
+
+int kino_video_read_frame(
     KinoVideoCtx *v,
+    int gpu_slot,
     uint8_t *dst_nv12,
     int dst_len,
     double min_pts,
     double *out_pts
 ) {
-    if (!v || !dst_nv12) return -1;
+    if (!v) return -1;
+
+    if (v->has_pending_sw) {
+        if (!dst_nv12) return KINO_NEED_CPU_BUF;
+        v->has_pending_sw = 0;
+        return finish_cpu_frame(v, dst_nv12, dst_len, v->pending_sw_pts, out_pts);
+    }
 
     for (;;) {
         int ret = avcodec_receive_frame(v->codec, v->frame);
@@ -414,32 +956,38 @@ int kino_video_read_nv12(
                 : (v->last_pts + v->fallback_frame_dur);
             v->last_pts = pts;
 
-            /* Salta frame precedenti al seek target o decimation (es. 2x/4x) */
             double threshold = v->start_secs > min_pts ? v->start_secs : min_pts;
             if (threshold > 0.001 && pts + v->fallback_frame_dur * 0.5 < threshold) {
                 av_frame_unref(v->frame);
                 continue;
             }
 
-            AVFrame *src = v->frame;
 #ifdef _WIN32
-            if (v->frame->format == AV_PIX_FMT_D3D11) {
-                av_frame_unref(v->sw_frame);
-                if (av_hwframe_transfer_data(v->sw_frame, v->frame, 0) < 0) {
+            if (gpu_slot >= 0 && v->gpu_out_enabled && v->gpu_pool) {
+                if (v->frame->format == AV_PIX_FMT_D3D11 &&
+                    kino_gpu_pool_blit(v->gpu_pool, v->frame, gpu_slot) == 0) {
                     av_frame_unref(v->frame);
-                    return -1;
+                    if (out_pts) *out_pts = pts;
+                    return 2;
                 }
-                src = v->sw_frame;
+                /* Fallback automatico a CPU NV12 senza perdere il frame corrente */
+                v->gpu_out_enabled = 0;
+                if (!dst_nv12) {
+                    v->has_pending_sw = 1;
+                    v->pending_sw_pts = pts;
+                    return KINO_NEED_CPU_BUF;
+                }
             }
+#else
+            (void)gpu_slot;
 #endif
 
-            int conv = copy_or_convert_to_nv12(v, src, dst_nv12, dst_len);
-            av_frame_unref(v->frame);
-            if (src == v->sw_frame) av_frame_unref(v->sw_frame);
-            if (conv < 0) return -1;
-
-            if (out_pts) *out_pts = pts;
-            return 1;
+            if (!dst_nv12) {
+                v->has_pending_sw = 1;
+                v->pending_sw_pts = pts;
+                return KINO_NEED_CPU_BUF;
+            }
+            return finish_cpu_frame(v, dst_nv12, dst_len, pts, out_pts);
         } else if (ret == AVERROR_EOF) {
             return 0;
         } else if (ret != AVERROR(EAGAIN)) {
@@ -449,20 +997,15 @@ int kino_video_read_nv12(
         if (v->eof_sent) return 0;
 
         for (;;) {
-            int r = av_read_frame(v->fmt, v->pkt);
-            if (r < 0) {
+            int got = kino_demuxer_read_packet(v->demux, 1, v->pkt);
+            if (!got) {
                 avcodec_send_packet(v->codec, NULL);
                 v->eof_sent = 1;
                 break;
             }
-            if (v->pkt->stream_index != v->stream_idx) {
-                av_packet_unref(v->pkt);
-                continue;
-            }
             int s = avcodec_send_packet(v->codec, v->pkt);
             av_packet_unref(v->pkt);
             if (s < 0 && s != AVERROR(EAGAIN)) {
-                /* Salta pacchetti corrotti invece di abortire */
                 continue;
             }
             break;
@@ -472,20 +1015,24 @@ int kino_video_read_nv12(
 
 void kino_video_close(KinoVideoCtx *v) {
     if (!v) return;
+    if (v->demux) {
+        kino_demuxer_detach(v->demux, 1);
+        kino_demuxer_release(v->demux);
+    }
     if (v->sws) sws_freeContext(v->sws);
     if (v->pkt) av_packet_free(&v->pkt);
     if (v->frame) av_frame_free(&v->frame);
     if (v->sw_frame) av_frame_free(&v->sw_frame);
+    if (v->gpu_pool) kino_gpu_pool_release(v->gpu_pool);
     if (v->codec) avcodec_free_context(&v->codec);
     if (v->hw_device_ctx) av_buffer_unref(&v->hw_device_ctx);
-    if (v->fmt) avformat_close_input(&v->fmt);
     free(v);
 }
 
 /* ==================== AUDIO DECODER (libavcodec + libswresample) ==================== */
 
 typedef struct {
-    AVFormatContext *fmt;
+    KinoDemuxer *demux;
     AVCodecContext *codec;
     SwrContext *swr;
     AVPacket *pkt;
@@ -503,64 +1050,30 @@ typedef struct {
     int stash_pos;
 } KinoAudioCtx;
 
-KinoAudioCtx *kino_audio_open(
-    const char *path,
+KinoAudioCtx *kino_audio_open_shared(
+    KinoDemuxer *demux,
     double start_secs,
     int out_sample_rate,
     int out_channels,
     char *err_buf,
     int err_len
 ) {
-    init_av_once();
+    if (!demux || demux->audio_stream_idx < 0) {
+        copy_str(err_buf, (size_t)err_len, "No audio stream found");
+        return NULL;
+    }
+
     KinoAudioCtx *a = (KinoAudioCtx *)calloc(1, sizeof(KinoAudioCtx));
     if (!a) return NULL;
-    a->stream_idx = -1;
+    a->stream_idx = demux->audio_stream_idx;
     a->out_sample_rate = out_sample_rate > 0 ? out_sample_rate : 48000;
     a->out_channels = out_channels > 0 ? out_channels : 2;
     a->start_secs = start_secs > 0.001 ? start_secs : 0.0;
 
-    int ret = avformat_open_input(&a->fmt, path, NULL, NULL);
-    if (ret < 0) {
-        write_av_err(err_buf, err_len, "Failed to open audio", ret);
-        free(a);
-        return NULL;
-    }
-
-    a->fmt->probesize = 2 * 1024 * 1024;
-    a->fmt->max_analyze_duration = 2 * AV_TIME_BASE;
-    ret = avformat_find_stream_info(a->fmt, NULL);
-    if (ret < 0) {
-        write_av_err(err_buf, err_len, "Failed to inspect audio", ret);
-        avformat_close_input(&a->fmt);
-        free(a);
-        return NULL;
-    }
-
-    for (unsigned i = 0; i < a->fmt->nb_streams; i++) {
-        AVStream *st = a->fmt->streams[i];
-        if (st->codecpar && st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
-            a->stream_idx = (int)i;
-            break;
-        }
-    }
-    if (a->stream_idx < 0) {
-        copy_str(err_buf, (size_t)err_len, "No audio stream found");
-        avformat_close_input(&a->fmt);
-        free(a);
-        return NULL;
-    }
-
-    for (unsigned i = 0; i < a->fmt->nb_streams; i++) {
-        if ((int)i != a->stream_idx) {
-            a->fmt->streams[i]->discard = AVDISCARD_ALL;
-        }
-    }
-
-    AVStream *st = a->fmt->streams[a->stream_idx];
+    AVStream *st = demux->fmt->streams[a->stream_idx];
     const AVCodec *dec = avcodec_find_decoder(st->codecpar->codec_id);
     if (!dec) {
         copy_str(err_buf, (size_t)err_len, "Unsupported audio codec");
-        avformat_close_input(&a->fmt);
         free(a);
         return NULL;
     }
@@ -569,17 +1082,15 @@ KinoAudioCtx *kino_audio_open(
     if (!a->codec || avcodec_parameters_to_context(a->codec, st->codecpar) < 0) {
         copy_str(err_buf, (size_t)err_len, "Failed to configure audio decoder");
         if (a->codec) avcodec_free_context(&a->codec);
-        avformat_close_input(&a->fmt);
         free(a);
         return NULL;
     }
     a->codec->thread_count = 1;
 
-    ret = avcodec_open2(a->codec, dec, NULL);
+    int ret = avcodec_open2(a->codec, dec, NULL);
     if (ret < 0) {
         write_av_err(err_buf, err_len, "Failed to open audio decoder", ret);
         avcodec_free_context(&a->codec);
-        avformat_close_input(&a->fmt);
         free(a);
         return NULL;
     }
@@ -611,7 +1122,6 @@ KinoAudioCtx *kino_audio_open(
         copy_str(err_buf, (size_t)err_len, "Failed to initialize audio resampler");
         if (a->swr) swr_free(&a->swr);
         avcodec_free_context(&a->codec);
-        avformat_close_input(&a->fmt);
         free(a);
         return NULL;
     }
@@ -625,17 +1135,27 @@ KinoAudioCtx *kino_audio_open(
         if (a->frame) av_frame_free(&a->frame);
         swr_free(&a->swr);
         avcodec_free_context(&a->codec);
-        avformat_close_input(&a->fmt);
         free(a);
         return NULL;
     }
 
-    if (a->start_secs > 0.001) {
-        int64_t ts = (int64_t)(a->start_secs / a->time_base);
-        av_seek_frame(a->fmt, a->stream_idx, ts, AVSEEK_FLAG_BACKWARD);
-        avcodec_flush_buffers(a->codec);
-    }
+    kino_demuxer_retain(demux);
+    a->demux = demux;
+    return a;
+}
 
+KinoAudioCtx *kino_audio_open(
+    const char *path,
+    double start_secs,
+    int out_sample_rate,
+    int out_channels,
+    char *err_buf,
+    int err_len
+) {
+    KinoDemuxer *d = kino_demuxer_open(path, start_secs, 0, 1, err_buf, err_len);
+    if (!d) return NULL;
+    KinoAudioCtx *a = kino_audio_open_shared(d, start_secs, out_sample_rate, out_channels, err_buf, err_len);
+    kino_demuxer_release(d);
     return a;
 }
 
@@ -733,15 +1253,11 @@ int kino_audio_read_f32(KinoAudioCtx *a, float *dst, int max_samples) {
         if (a->eof_sent) return 0;
 
         for (;;) {
-            int r = av_read_frame(a->fmt, a->pkt);
-            if (r < 0) {
+            int got = kino_demuxer_read_packet(a->demux, 0, a->pkt);
+            if (!got) {
                 avcodec_send_packet(a->codec, NULL);
                 a->eof_sent = 1;
                 break;
-            }
-            if (a->pkt->stream_index != a->stream_idx) {
-                av_packet_unref(a->pkt);
-                continue;
             }
             int s = avcodec_send_packet(a->codec, a->pkt);
             av_packet_unref(a->pkt);
@@ -755,12 +1271,15 @@ int kino_audio_read_f32(KinoAudioCtx *a, float *dst, int max_samples) {
 
 void kino_audio_close(KinoAudioCtx *a) {
     if (!a) return;
+    if (a->demux) {
+        kino_demuxer_detach(a->demux, 0);
+        kino_demuxer_release(a->demux);
+    }
     free(a->stash);
     if (a->pkt) av_packet_free(&a->pkt);
     if (a->frame) av_frame_free(&a->frame);
     if (a->swr) swr_free(&a->swr);
     if (a->codec) avcodec_free_context(&a->codec);
-    if (a->fmt) avformat_close_input(&a->fmt);
     free(a);
 }
 
@@ -768,8 +1287,6 @@ void kino_audio_close(KinoAudioCtx *a) {
 
 typedef void (*KinoSubCallback)(double start_secs, double end_secs, const char *text, void *user_data);
 
-/* Estrae il campo testo da una riga ASS generata da avcodec_decode_subtitle2:
- * formato "ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text" (8 virgole). */
 static const char *extract_ass_rect_text(const char *ass) {
     if (!ass) return NULL;
     int commas = 0;
