@@ -44,6 +44,12 @@
 
 ## Getting Started
 
+### Windows Installer (Recommended)
+
+Download **`Kino-0.1.0-setup.exe`** from the [latest release](https://github.com/PacostaStich/kino/releases/latest) and run it. No administrator privileges are required.
+
+### Build from Source
+
 Clone the repository and build the release binary:
 
 ```bash
