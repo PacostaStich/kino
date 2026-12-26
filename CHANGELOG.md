@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [0.1.0] - 2026-12-26
 
 ### Added
+- **Native desktop media player written in Rust** for a lightweight footprint, fast startup, and smooth playback.
 - **Universal media playback** powered by FFmpeg (`ffmpeg` and `ffprobe`), supporting video and audio formats including MP4, MKV, WebM, AVI, MOV, MP3, FLAC, and WAV.
 - **Frameless dark interface** with floating frosted-glass controls, optional background blur, auto-hide timer, codec/resolution badges, and center feedback animations.
 - **Dedicated audio-only view** with animated background colors that react to the music.

@@ -5,11 +5,12 @@
 <h1 align="center">Kino</h1>
 
 <p align="center">
-  A clean, lightweight desktop media player powered by FFmpeg.
+  A blazing-fast, clean desktop media player <strong>written in Rust</strong> and powered by FFmpeg.
 </p>
 
 <p align="center">
   <a href="https://github.com/PacostaStich/kino/releases/tag/v0.1.0"><img alt="Release" src="https://img.shields.io/badge/release-v0.1.0-f2622a?style=flat-square" /></a>
+  <a href="https://www.rust-lang.org/"><img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square&logo=rust&logoColor=white" /></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" /></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-informational?style=flat-square" />
 </p>
@@ -18,10 +19,11 @@
 
 ## Overview
 
-**Kino** is a modern desktop video and audio player designed to stay out of the way. It plays virtually any media format supported by FFmpeg inside a dark, distraction-free window with floating frosted-glass controls that gently fade out while you watch.
+**Kino** is a modern, native desktop video and audio player **built from scratch in Rust** to stay fast, lightweight, and out of your way. It plays virtually any media format supported by FFmpeg inside a dark, distraction-free window with floating frosted-glass controls that gently fade out while you watch.
 
 ## Features
 
+- **Native Rust performance** — Written in pure Rust for a tiny footprint, instant startup, and smooth, responsive playback.
 - **Universal format support** — Play video and audio files in MP4, MKV, WebM, AVI, MOV, MP3, FLAC, WAV, and many other formats handled by FFmpeg.
 - **Distraction-free interface** — Dark, frameless window with floating frosted-glass controls that blur the video behind them and auto-hide during playback.
 - **Audio-only mode** — Dedicated music view with subtle animated background colors that react to the audio.
