@@ -88,21 +88,26 @@ impl SubtitleManager {
 
         let mut exact_external: Option<usize> = None;
         for (path, is_exact) in discover_external_subtitles(&media.path) {
-            if let Ok(cues) = load_subtitle_file(&path) {
-                let idx = self.tracks.len();
-                if is_exact && exact_external.is_none() {
-                    exact_external = Some(idx);
-                }
-                self.tracks.push(SubtitleTrack {
-                    label: format_external_label(&path, &media.path),
-                    source: SubtitleTrackSource::External(path),
-                    cues: Some(cues),
-                });
+            let idx = self.tracks.len();
+            if is_exact && exact_external.is_none() {
+                exact_external = Some(idx);
             }
+            self.tracks.push(SubtitleTrack {
+                label: format_external_label(&path, &media.path),
+                source: SubtitleTrackSource::External(path),
+                cues: None,
+            });
         }
 
-        if let Some(idx) = exact_external.or(default_embedded) {
+        if let Some(idx) = exact_external {
             self.select_track(Some(idx));
+            if self.active.is_none() {
+                if let Some(emb) = default_embedded {
+                    self.select_track(Some(emb));
+                }
+            }
+        } else if let Some(emb) = default_embedded {
+            self.select_track(Some(emb));
         }
     }
 
@@ -164,40 +169,59 @@ impl SubtitleManager {
             self.loading_track = None;
             return;
         };
-        let Some(track) = self.tracks.get(idx) else {
+        if idx >= self.tracks.len() {
             return;
-        };
+        }
+
+        for (i, t) in self.tracks.iter_mut().enumerate() {
+            if i != idx {
+                t.cues = None;
+            }
+        }
 
         self.active = Some(idx);
         self.last_active = Some(idx);
 
-        if track.cues.is_some() {
+        if self.tracks[idx].cues.is_some() {
             self.loading_track = None;
             return;
         }
 
-        if let SubtitleTrackSource::Embedded {
-            media_path,
-            subtitle_index,
-        } = track.source.clone()
-        {
-            if self.loading_track == Some(idx) {
-                return;
+        match self.tracks[idx].source.clone() {
+            SubtitleTrackSource::External(path) => {
+                self.loading_track = None;
+                match load_subtitle_file(&path) {
+                    Ok(cues) => {
+                        self.tracks[idx].cues = Some(cues);
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err);
+                        self.active = None;
+                    }
+                }
             }
-            self.generation = self.generation.wrapping_add(1);
-            let generation = self.generation;
-            let (tx, rx) = mpsc::channel();
-            self.rx = Some(rx);
-            self.loading_track = Some(idx);
+            SubtitleTrackSource::Embedded {
+                media_path,
+                subtitle_index,
+            } => {
+                if self.loading_track == Some(idx) {
+                    return;
+                }
+                self.generation = self.generation.wrapping_add(1);
+                let generation = self.generation;
+                let (tx, rx) = mpsc::channel();
+                self.rx = Some(rx);
+                self.loading_track = Some(idx);
 
-            thread::spawn(move || {
-                let result = extract_embedded_subtitles(&media_path, subtitle_index);
-                let _ = tx.send(ExtractionResult {
-                    generation,
-                    track_index: idx,
-                    result,
+                thread::spawn(move || {
+                    let result = extract_embedded_subtitles(&media_path, subtitle_index);
+                    let _ = tx.send(ExtractionResult {
+                        generation,
+                        track_index: idx,
+                        result,
+                    });
                 });
-            });
+            }
         }
     }
 
@@ -682,6 +706,40 @@ mod tests {
             .expect("estrazione sottotitoli embedded fallita");
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].text, "Ciao Kino");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazy_loads_external_subtitles_and_drops_inactive_cues() {
+        let dir = std::env::temp_dir().join("kino_subtitles_lazy_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let a = dir.join("movie.en.srt");
+        let b = dir.join("movie.it.srt");
+        std::fs::write(&a, "1\n00:00:01,000 --> 00:00:02,000\nEnglish\n").unwrap();
+        std::fs::write(&b, "1\n00:00:01,000 --> 00:00:02,000\nItaliano\n").unwrap();
+
+        let mut mgr = SubtitleManager::new();
+        mgr.tracks.push(SubtitleTrack {
+            label: "EN".into(),
+            source: SubtitleTrackSource::External(a),
+            cues: None,
+        });
+        mgr.tracks.push(SubtitleTrack {
+            label: "IT".into(),
+            source: SubtitleTrackSource::External(b),
+            cues: None,
+        });
+
+        mgr.select_track(Some(0));
+        assert_eq!(mgr.active_text(1.5).as_deref(), Some("English"));
+        assert!(mgr.tracks[0].cues.is_some());
+        assert!(mgr.tracks[1].cues.is_none());
+
+        mgr.select_track(Some(1));
+        assert_eq!(mgr.active_text(1.5).as_deref(), Some("Italiano"));
+        assert!(mgr.tracks[0].cues.is_none());
+        assert!(mgr.tracks[1].cues.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

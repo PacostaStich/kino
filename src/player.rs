@@ -203,6 +203,7 @@ impl Player {
 
     pub fn close(&mut self) {
         self.stop_pipelines();
+        self.audio = None;
         self.media = None;
         self.wall_clock = WallClock::new(0.0, false, self.speed);
         self.state = PlayerState::Idle;
@@ -360,6 +361,7 @@ impl Player {
                 self.audio_active = true;
             }
         } else {
+            self.audio = None;
             self.audio_active = false;
         }
 

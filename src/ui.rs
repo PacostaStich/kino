@@ -469,6 +469,7 @@ impl MediaPlayerApp {
         self.video_size = None;
         self.video_renderer.lock().unwrap().clear();
         self.video_blur_texture = None;
+        self.ambient_texture = None;
         self.last_video_rect = None;
         self.scrub_value = None;
         self.last_activity = Instant::now();
@@ -487,6 +488,7 @@ impl MediaPlayerApp {
         self.video_size = None;
         self.video_renderer.lock().unwrap().clear();
         self.video_blur_texture = None;
+        self.ambient_texture = None;
         self.last_video_rect = None;
         self.scrub_value = None;
         self.speed_drag = None;
@@ -1008,13 +1010,13 @@ impl MediaPlayerApp {
             ),
         ];
 
-        let w = 240usize;
-        let h = 150usize;
+        let w = 160usize;
+        let h = 100usize;
         let bg_r = BG_CINEMA.r() as f32;
         let bg_g = BG_CINEMA.g() as f32;
         let bg_b = BG_CINEMA.b() as f32;
         let mut pixels = vec![BG_CINEMA; w * h];
-        let trig: Vec<(f32, f32)> = blobs.iter().map(|b| b.4.sin_cos()).collect();
+        let trig = blobs.map(|b| b.4.sin_cos());
 
         for py in 0..h {
             let v = (py as f32 + 0.5) / h as f32;
@@ -2312,7 +2314,11 @@ impl eframe::App for MediaPlayerApp {
         let sub_updated = self.subtitles.poll();
 
         if let Some(frame) = self.player.update() {
-            if self.settings.frosted_blur {
+            let need_blur = self.settings.frosted_blur
+                && (self.hud_alpha > 0.01
+                    || self.settings_open
+                    || self.video_blur_texture.is_none());
+            if need_blur {
                 let blur_img = make_frosted_backdrop_image(&frame.nv12, frame.width, frame.height);
                 match &mut self.video_blur_texture {
                     Some(tex) => tex.set(blur_img, egui::TextureOptions::LINEAR),

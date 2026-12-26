@@ -107,8 +107,8 @@ impl VideoDecoder {
 
         let mut ctx = VideoContext::open(path, start_secs, out_w, out_h, true)?;
 
-        let (tx, rx) = mpsc::sync_channel::<VideoFrame>(2);
-        let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(4);
+        let (tx, rx) = mpsc::sync_channel::<VideoFrame>(1);
+        let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(2);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
 
@@ -117,10 +117,7 @@ impl VideoDecoder {
 
             while !stop_clone.load(Ordering::Relaxed) {
                 let mut buf = match free_rx.try_recv() {
-                    Ok(mut recycled) if recycled.len() == frame_bytes => {
-                        recycled.resize(frame_bytes, 0);
-                        recycled
-                    }
+                    Ok(recycled) if recycled.len() == frame_bytes => recycled,
                     _ => vec![0u8; frame_bytes],
                 };
 

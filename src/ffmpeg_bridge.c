@@ -100,6 +100,8 @@ int kino_probe_file(const char *path, KinoProbeResult *out, char *err_buf, int e
         return ret;
     }
 
+    fmt->probesize = 2 * 1024 * 1024;
+    fmt->max_analyze_duration = 2 * AV_TIME_BASE;
     ret = avformat_find_stream_info(fmt, NULL);
     if (ret < 0) {
         write_av_err(err_buf, err_len, "Failed to read stream info", ret);
@@ -217,7 +219,7 @@ static int open_video_codec(KinoVideoCtx *v, const AVCodec *dec, AVCodecParamete
         if (av_hwdevice_ctx_create(&hw, AV_HWDEVICE_TYPE_D3D11VA, NULL, NULL, 0) == 0 && hw) {
             c->hw_device_ctx = av_buffer_ref(hw);
             c->get_format = get_d3d11_format;
-            c->extra_hw_frames = 2;
+            c->extra_hw_frames = 1;
             v->hw_device_ctx = hw;
             v->hw_active = 1;
         }
@@ -261,6 +263,8 @@ KinoVideoCtx *kino_video_open(
         return NULL;
     }
 
+    v->fmt->probesize = 2 * 1024 * 1024;
+    v->fmt->max_analyze_duration = 2 * AV_TIME_BASE;
     ret = avformat_find_stream_info(v->fmt, NULL);
     if (ret < 0) {
         write_av_err(err_buf, err_len, "Failed to inspect video", ret);
@@ -283,6 +287,12 @@ KinoVideoCtx *kino_video_open(
         avformat_close_input(&v->fmt);
         free(v);
         return NULL;
+    }
+
+    for (unsigned i = 0; i < v->fmt->nb_streams; i++) {
+        if ((int)i != v->stream_idx) {
+            v->fmt->streams[i]->discard = AVDISCARD_ALL;
+        }
     }
 
     AVStream *st = v->fmt->streams[v->stream_idx];
@@ -314,8 +324,8 @@ KinoVideoCtx *kino_video_open(
 
     v->pkt = av_packet_alloc();
     v->frame = av_frame_alloc();
-    v->sw_frame = av_frame_alloc();
-    if (!v->pkt || !v->frame || !v->sw_frame) {
+    v->sw_frame = v->hw_active ? av_frame_alloc() : NULL;
+    if (!v->pkt || !v->frame || (v->hw_active && !v->sw_frame)) {
         copy_str(err_buf, (size_t)err_len, "Out of memory allocating video buffers");
         /* cleanup via kino_video_close */
         if (v->pkt) av_packet_free(&v->pkt);
@@ -516,6 +526,8 @@ KinoAudioCtx *kino_audio_open(
         return NULL;
     }
 
+    a->fmt->probesize = 2 * 1024 * 1024;
+    a->fmt->max_analyze_duration = 2 * AV_TIME_BASE;
     ret = avformat_find_stream_info(a->fmt, NULL);
     if (ret < 0) {
         write_av_err(err_buf, err_len, "Failed to inspect audio", ret);
@@ -536,6 +548,12 @@ KinoAudioCtx *kino_audio_open(
         avformat_close_input(&a->fmt);
         free(a);
         return NULL;
+    }
+
+    for (unsigned i = 0; i < a->fmt->nb_streams; i++) {
+        if ((int)i != a->stream_idx) {
+            a->fmt->streams[i]->discard = AVDISCARD_ALL;
+        }
     }
 
     AVStream *st = a->fmt->streams[a->stream_idx];
@@ -781,6 +799,8 @@ int kino_extract_subtitles(
         return ret;
     }
 
+    fmt->probesize = 2 * 1024 * 1024;
+    fmt->max_analyze_duration = 2 * AV_TIME_BASE;
     ret = avformat_find_stream_info(fmt, NULL);
     if (ret < 0) {
         write_av_err(err_buf, err_len, "Failed to inspect subtitles", ret);
@@ -805,6 +825,12 @@ int kino_extract_subtitles(
         copy_str(err_buf, (size_t)err_len, "Subtitle track not found");
         avformat_close_input(&fmt);
         return -1;
+    }
+
+    for (unsigned i = 0; i < fmt->nb_streams; i++) {
+        if ((int)i != stream_idx) {
+            fmt->streams[i]->discard = AVDISCARD_ALL;
+        }
     }
 
     AVStream *st = fmt->streams[stream_idx];
