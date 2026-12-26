@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/PacostaStich/kino/releases/tag/v0.1.1"><img alt="Release" src="https://img.shields.io/badge/release-v0.1.1-f2622a?style=flat-square" /></a>
+  <a href="https://github.com/PacostaStich/kino/releases/tag/v0.1.2"><img alt="Release" src="https://img.shields.io/badge/release-v0.1.2-f2622a?style=flat-square" /></a>
   <a href="https://www.rust-lang.org/"><img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square&logo=rust&logoColor=white" /></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" /></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows-informational?style=flat-square" />
@@ -33,6 +33,7 @@
 - **Built-in 3-band equalizer** — Fine-tune **Bass**, **Mid**, and **Treble** (`-12 dB` to `+12 dB`) with ready-to-use presets.
 - **Easy file opening** — Drag and drop files directly onto the window, pick them with the file dialog, or pass a file path when launching Kino.
 - **Customizable settings** — Configure skip intervals (`5s` / `10s` / `15s` / `30s`), loop playback, autoplay, default volume, glass intensity, background blur, auto-hide delay, codec badges, and center feedback icons. Preferences are saved automatically.
+- **Built-in updates** — Automatically checks for new versions and lets you download and install updates right from **Settings → Updates**.
 - **Crisp Windows integration** — Rounded corners, dark mode title styling, sharp scaling on high-DPI displays, and a multi-resolution app icon.
 
 ## Requirements
@@ -52,7 +53,9 @@
 
 ### Windows Installer (Recommended)
 
-Download **`Kino-0.1.1-setup.exe`** (~40 MB) from the [latest release](https://github.com/PacostaStich/kino/releases/latest) and run it. Everything needed for playback is bundled, no administrator privileges are required, and nothing is added to your system `PATH`.
+Download **`Kino-0.1.2-setup.exe`** (~40 MB) from the [latest release](https://github.com/PacostaStich/kino/releases/latest) and run it. Everything needed for playback is bundled, no administrator privileges are required, and nothing is added to your system `PATH`.
+
+> **Note:** Starting with **v0.1.2**, Kino includes an **in-app updater** (**Settings → Updates**). If you are on v0.1.1 or earlier, install this new setup once — future updates can be installed directly from inside Kino.
 
 ### Build from Source
 
@@ -99,7 +102,7 @@ Kino saves your preferences automatically as a JSON file at:
 
 `%APPDATA%\Kino\settings.json`
 
-## Known Limitations (v0.1.1)
+## Known Limitations (v0.1.2)
 
 - Windows only.
 - Playlist queues and image-based (bitmap) subtitle tracks are not supported yet.
