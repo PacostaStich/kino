@@ -1,0 +1,159 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing or new release tag (e.g. v0.1.3)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: Linux (x86_64)
+            platform: linux
+          - os: macos-latest
+            name: macOS (arm64)
+            platform: macos
+          - os: windows-latest
+            name: Windows (x64)
+            platform: windows
+
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          if [[ -n "${{ github.event.inputs.tag }}" ]]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies (Linux)
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libavformat-dev \
+            libavcodec-dev \
+            libavutil-dev \
+            libswresample-dev \
+            libswscale-dev \
+            libasound2-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libgl1-mesa-dev
+
+      - name: Install dependencies (macOS)
+        if: matrix.platform == 'macos'
+        run: brew install ffmpeg pkg-config
+
+      - name: Install dependencies (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          winget install --id Gyan.FFmpeg.Shared -e --accept-package-agreements --accept-source-agreements
+          $pkg = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Directory | Where-Object { $_.Name -like 'Gyan.FFmpeg.Shared*' } | Select-Object -First 1
+          $sub = Get-ChildItem $pkg.FullName -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'bin') } | Select-Object -First 1
+          if (-not $sub) { throw "FFmpeg shared directory not found" }
+          "FFMPEG_DIR=$($sub.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$($sub.FullName)\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Package Linux archive
+        if: matrix.platform == 'linux'
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          ARCHIVE="Kino-${VERSION}-linux-x86_64.tar.gz"
+          STAGE="$(mktemp -d)/Kino-${VERSION}"
+          mkdir -p "$STAGE/packaging/linux" "$STAGE/assets" dist
+          cp target/release/kino "$STAGE/kino"
+          cp packaging/linux/kino.desktop packaging/linux/install.sh "$STAGE/packaging/linux/"
+          cp assets/kino-icon.png assets/kino-icon.svg "$STAGE/assets/"
+          cp README.md LICENSE "$STAGE/"
+          chmod +x "$STAGE/kino" "$STAGE/packaging/linux/install.sh"
+          tar -C "$(dirname "$STAGE")" -czf "dist/${ARCHIVE}" "$(basename "$STAGE")"
+
+      - name: Package macOS bundle and DMG
+        if: matrix.platform == 'macos'
+        run: bash packaging/macos/package.sh
+
+      - name: Package Windows installer
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "iscc" }
+          & $iscc "/DMyAppVersion=${{ steps.version.outputs.version }}" "/DFFMPEG_DIR=$env:FFMPEG_DIR" installer\kino.iss
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.platform }}
+          path: |
+            dist/*.tar.gz
+            dist/*.dmg
+            dist/*.exe
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Resolve tag
+        id: version
+        run: |
+          if [[ -n "${{ github.event.inputs.tag }}" ]]; then
+            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          ls -la artifacts
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber
+          else
+            gh release create "$TAG" artifacts/* --title "Kino $TAG" --generate-notes
+          fi
