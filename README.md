@@ -12,7 +12,7 @@
   <a href="https://github.com/PacostaStich/kino/releases/tag/v0.1.2"><img alt="Release" src="https://img.shields.io/badge/release-v0.1.2-f2622a?style=flat-square" /></a>
   <a href="https://www.rust-lang.org/"><img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square&logo=rust&logoColor=white" /></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" /></a>
-  <img alt="Platform" src="https://img.shields.io/badge/platform-Windows-informational?style=flat-square" />
+  <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-informational?style=flat-square" />
 </p>
 
 ---
@@ -33,21 +33,30 @@
 - **Built-in 3-band equalizer** — Fine-tune **Bass**, **Mid**, and **Treble** (`-12 dB` to `+12 dB`) with ready-to-use presets.
 - **Easy file opening** — Drag and drop files directly onto the window, pick them with the file dialog, or pass a file path when launching Kino.
 - **Customizable settings** — Configure skip intervals (`5s` / `10s` / `15s` / `30s`), loop playback, autoplay, default volume, glass intensity, background blur, auto-hide delay, codec badges, and center feedback icons. Preferences are saved automatically.
-- **Built-in updates** — Automatically checks for new versions and lets you download and install updates right from **Settings → Updates**.
-- **Crisp Windows integration** — Rounded corners, dark mode title styling, sharp scaling on high-DPI displays, and a multi-resolution app icon.
+- **Built-in updates** — Automatically checks for new versions from **Settings → Updates** (downloads and launches the installer on Windows and macOS, or opens the release page on Linux).
+- **Native desktop integration** — Rounded frameless window, high-DPI display support, app icon, and desktop launcher/bundle packaging for Windows, macOS, and Linux.
 
 ## Requirements
 
-- **Windows Installer:** Everything is included — **no separate FFmpeg installation is required** (the needed media libraries are bundled right next to `kino.exe`).
+- **Windows Installer:** Everything is included — **no separate FFmpeg installation is required**.
 - **Building from source:**
-  - **FFmpeg (Shared)** development files (headers and libraries). Set `FFMPEG_DIR` if installed in a custom folder; on Windows, builds detect `Gyan.FFmpeg.Shared` automatically.
-  - **Rust** toolchain (`cargo`).
-  - A C compiler (`gcc` on the GNU toolchain or `cl.exe` on MSVC) plus `windres` or `rc.exe` for the Windows app icon and manifest.
+  - **Rust** (`cargo`) and a C compiler.
+  - **FFmpeg** development libraries (and `pkg-config` on macOS/Linux). Set `FFMPEG_DIR` if installed in a custom folder; on Windows, builds detect `Gyan.FFmpeg.Shared` automatically.
 
-> **Tip (Windows source builds):** You can install FFmpeg (Shared) quickly using [winget](https://learn.microsoft.com/windows/package-manager/winget/):
-> ```powershell
-> winget install Gyan.FFmpeg.Shared
-> ```
+### Installing build dependencies
+
+- **Windows:**
+  ```powershell
+  winget install Gyan.FFmpeg.Shared
+  ```
+- **macOS (Homebrew):**
+  ```bash
+  brew install ffmpeg pkg-config
+  ```
+- **Linux (Ubuntu / Debian):**
+  ```bash
+  sudo apt install pkg-config libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libswscale-dev libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libgl1-mesa-dev
+  ```
 
 ## Getting Started
 
@@ -79,6 +88,19 @@ Or open a media file immediately from the command line:
 kino path/to/video.mkv
 ```
 
+### Desktop Installation (macOS & Linux)
+
+- **macOS** — Build a standalone `Kino.app` bundle and `.dmg` disk image (with FFmpeg bundled inside):
+  ```bash
+  cargo build --release
+  bash packaging/macos/package.sh
+  ```
+- **Linux** — Install the binary, desktop entry, and app icon into `~/.local`:
+  ```bash
+  cargo build --release
+  sh packaging/linux/install.sh
+  ```
+
 ## Keyboard Shortcuts & Controls
 
 | Input | Action |
@@ -100,11 +122,13 @@ kino path/to/video.mkv
 
 Kino saves your preferences automatically as a JSON file at:
 
-`%APPDATA%\Kino\settings.json`
+- **Windows:** `%APPDATA%\Kino\settings.json`
+- **macOS:** `~/Library/Application Support/Kino/settings.json`
+- **Linux:** `~/.config/kino/settings.json` (or `$XDG_CONFIG_HOME/kino/settings.json`)
 
-## Known Limitations (v0.1.2)
+## Known Limitations
 
-- Windows only.
+- Hardware-accelerated zero-copy playback is currently enabled on Windows; macOS and Linux use fast software decoding with GPU color conversion.
 - Playlist queues and image-based (bitmap) subtitle tracks are not supported yet.
 
 ## Security

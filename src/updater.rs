@@ -171,7 +171,7 @@ impl UpdateManager {
                     match launch_installer(&path) {
                         Ok(()) => {
                             self.state = UpdateState::Launching { version };
-                            out.should_exit = true;
+                            out.should_exit = cfg!(target_os = "windows");
                         }
                         Err(err) => {
                             self.state = UpdateState::Error(err);
@@ -252,28 +252,73 @@ fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
 }
 
 fn select_installer_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
+    select_installer_asset_for(assets, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn select_installer_asset_for<'a>(
+    assets: &'a [GithubAsset],
+    target_os: &str,
+    target_arch: &str,
+) -> Option<&'a GithubAsset> {
     let is_valid = |a: &&GithubAsset| {
-        a.browser_download_url.starts_with("https://") && sanitize_installer_name(&a.name).is_some()
+        a.browser_download_url.starts_with("https://")
+            && sanitize_installer_name_for(&a.name, target_os).is_some()
     };
-    assets
-        .iter()
-        .filter(is_valid)
-        .find(|a| a.name.to_ascii_lowercase().ends_with("-setup.exe"))
-        .or_else(|| {
+    match target_os {
+        "windows" => assets
+            .iter()
+            .filter(is_valid)
+            .find(|a| a.name.to_ascii_lowercase().ends_with("-setup.exe"))
+            .or_else(|| {
+                assets
+                    .iter()
+                    .filter(is_valid)
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+            }),
+        "macos" => {
+            let arch_tokens: &[&str] = match target_arch {
+                "aarch64" => &["arm64", "aarch64", "apple-silicon"],
+                "x86_64" => &["x86_64", "x64", "intel"],
+                _ => &[],
+            };
             assets
                 .iter()
                 .filter(is_valid)
-                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-        })
+                .find(|a| {
+                    let lower = a.name.to_ascii_lowercase();
+                    arch_tokens.iter().any(|t| lower.contains(t))
+                })
+                .or_else(|| {
+                    assets.iter().filter(is_valid).find(|a| {
+                        let lower = a.name.to_ascii_lowercase();
+                        lower.contains("universal")
+                            || (!lower.contains("arm64")
+                                && !lower.contains("aarch64")
+                                && !lower.contains("x86_64")
+                                && !lower.contains("x64")
+                                && !lower.contains("intel"))
+                    })
+                })
+        }
+        _ => None,
+    }
 }
 
 fn sanitize_installer_name(name: &str) -> Option<String> {
-    if name.is_empty()
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains("..")
-        || !name.to_ascii_lowercase().ends_with(".exe")
-    {
+    sanitize_installer_name_for(name, std::env::consts::OS)
+}
+
+fn sanitize_installer_name_for(name: &str, target_os: &str) -> Option<String> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    let valid_ext = match target_os {
+        "windows" => lower.ends_with(".exe"),
+        "macos" => lower.ends_with(".dmg"),
+        _ => false,
+    };
+    if !valid_ext {
         return None;
     }
     Some(name.to_owned())
@@ -316,10 +361,18 @@ fn launch_installer(path: &Path) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| format!("Failed to launch installer: {e}"))
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to open disk image: {e}"))
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let _ = path;
-        Err("In-app installer is only supported on Windows.".into())
+        Err("Open the GitHub release page to install updates on Linux.".into())
     }
 }
 
@@ -386,8 +439,38 @@ fn http_get_bytes(url: &str, extra_headers: &str) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn http_get_bytes(_url: &str, _extra_headers: &str) -> Result<Vec<u8>, String> {
-    Err("In-app updates are only supported on Windows.".into())
+fn http_get_bytes(url: &str, extra_headers: &str) -> Result<Vec<u8>, String> {
+    let _ = parse_https_url(url)?;
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "--proto",
+        "=https",
+        "--tlsv1.2",
+        "-fsSL",
+        "--max-time",
+        "30",
+        "-A",
+    ])
+    .arg(format!("Kino/{CURRENT_VERSION}"));
+
+    for line in extra_headers.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            cmd.arg("-H").arg(trimmed);
+        }
+    }
+    cmd.arg(url);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Could not run curl to check for updates: {e}"))?;
+    if !output.status.success() {
+        return Err("Could not reach GitHub. Check your internet connection.".into());
+    }
+    if output.stdout.len() > 2 * 1024 * 1024 {
+        return Err("Update metadata response too large.".into());
+    }
+    Ok(output.stdout)
 }
 
 #[cfg(target_os = "windows")]
@@ -432,12 +515,73 @@ fn http_download_to_file(
 
 #[cfg(not(target_os = "windows"))]
 fn http_download_to_file(
-    _url: &str,
-    _dest: &Path,
-    _expected_size: u64,
-    _on_progress: &mut impl FnMut(u64, u64),
+    url: &str,
+    dest: &Path,
+    expected_size: u64,
+    on_progress: &mut impl FnMut(u64, u64),
 ) -> Result<(), String> {
-    Err("In-app updates are only supported on Windows.".into())
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+
+    let _ = parse_https_url(url)?;
+    let mut child = std::process::Command::new("curl")
+        .args([
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "-fsSL",
+            "--max-time",
+            "600",
+            "-A",
+        ])
+        .arg(format!("Kino/{CURRENT_VERSION}"))
+        .arg(url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Could not run curl to download update: {e}"))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture download stream.".to_owned())?;
+    let mut file = std::fs::File::create(dest)
+        .map_err(|e| format!("Failed to create installer file: {e}"))?;
+
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut downloaded: u64 = 0;
+    let mut last_report = Instant::now();
+
+    loop {
+        let n = stdout
+            .read(&mut buf)
+            .map_err(|e| format!("Connection interrupted while downloading update: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("Failed to write installer: {e}"))?;
+        downloaded = downloaded.saturating_add(n as u64);
+        if last_report.elapsed() >= Duration::from_millis(50) {
+            on_progress(downloaded, expected_size);
+            last_report = Instant::now();
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed to wait for download: {e}"))?;
+    if !status.success() {
+        return Err("Download failed. Please try again or open the release page.".into());
+    }
+
+    file.flush()
+        .map_err(|e| format!("Failed to flush installer file: {e}"))?;
+    if downloaded == 0 {
+        return Err("Downloaded installer is empty.".into());
+    }
+    on_progress(downloaded, expected_size.max(downloaded));
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -701,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    fn selects_setup_exe_and_rejects_unsafe_names() {
+    fn selects_platform_assets_and_rejects_unsafe_names() {
         let assets = vec![
             GithubAsset {
                 name: "../evil-setup.exe".into(),
@@ -713,8 +857,27 @@ mod tests {
                 browser_download_url: "https://github.com/x/Kino-0.2.0-setup.exe".into(),
                 size: 42_000_000,
             },
+            GithubAsset {
+                name: "Kino-0.2.0-macos-arm64.dmg".into(),
+                browser_download_url: "https://github.com/x/Kino-0.2.0-macos-arm64.dmg".into(),
+                size: 38_000_000,
+            },
+            GithubAsset {
+                name: "Kino-0.2.0-macos-x86_64.dmg".into(),
+                browser_download_url: "https://github.com/x/Kino-0.2.0-macos-x86_64.dmg".into(),
+                size: 39_000_000,
+            },
         ];
-        let picked = select_installer_asset(&assets).unwrap();
-        assert_eq!(picked.name, "Kino-0.2.0-setup.exe");
+
+        let win = select_installer_asset_for(&assets, "windows", "x86_64").unwrap();
+        assert_eq!(win.name, "Kino-0.2.0-setup.exe");
+
+        let mac_arm = select_installer_asset_for(&assets, "macos", "aarch64").unwrap();
+        assert_eq!(mac_arm.name, "Kino-0.2.0-macos-arm64.dmg");
+
+        let mac_x64 = select_installer_asset_for(&assets, "macos", "x86_64").unwrap();
+        assert_eq!(mac_x64.name, "Kino-0.2.0-macos-x86_64.dmg");
+
+        assert!(select_installer_asset_for(&assets, "linux", "x86_64").is_none());
     }
 }

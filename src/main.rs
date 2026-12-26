@@ -147,22 +147,43 @@ mod win32 {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn load_window_icon() -> egui::IconData {
+    // Pass empty IconData so eframe skips both its default "e" icon and
+    // AppTitleIconSetter, keeping our multi-resolution Win32 .ico resource intact.
+    egui::IconData::default()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn load_window_icon() -> egui::IconData {
+    image::load_from_memory(APP_ICON_PNG)
+        .map(|img| {
+            let rgba = img.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            egui::IconData {
+                rgba: rgba.into_raw(),
+                width,
+                height,
+            }
+        })
+        .unwrap_or_default()
+}
+
 fn main() -> eframe::Result<()> {
     #[cfg(target_os = "windows")]
     win32::enable_high_dpi();
 
     let initial_file = std::env::args().nth(1).map(PathBuf::from);
 
-    // Pass empty IconData so eframe skips both its default "e" icon and
-    // AppTitleIconSetter, keeping our multi-resolution Win32 .ico resource intact.
     let viewport = egui::ViewportBuilder::default()
+        .with_app_id("kino")
         .with_inner_size([1100.0, 700.0])
         .with_min_inner_size([640.0, 420.0])
         .with_decorations(false)
         .with_transparent(!cfg!(target_os = "windows"))
         .with_resizable(true)
         .with_drag_and_drop(true)
-        .with_icon(Arc::new(egui::IconData::default()));
+        .with_icon(Arc::new(load_window_icon()));
 
     let options = eframe::NativeOptions {
         viewport,

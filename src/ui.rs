@@ -588,9 +588,17 @@ impl MediaPlayerApp {
         let mut open_dialog = false;
         let mut toggle_settings = false;
         let mut close_settings = false;
+        let mut close_window = false;
         let step = self.settings.seek_step_secs;
 
         ctx.input(|i| {
+            if cfg!(target_os = "macos")
+                && i.modifiers.command
+                && (i.key_pressed(egui::Key::Q) || i.key_pressed(egui::Key::W))
+            {
+                close_window = true;
+                return;
+            }
             if i.key_pressed(egui::Key::Comma) {
                 toggle_settings = true;
             }
@@ -635,6 +643,10 @@ impl MediaPlayerApp {
             }
         });
 
+        if close_window {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         if close_settings {
             self.settings_open = false;
             return;

@@ -1,3 +1,4 @@
+#[cfg(target_os = "windows")]
 use crate::ffmpeg_ffi::GpuPool;
 use crate::video::{VideoFrame, VideoFrameData};
 use eframe::glow::{self, HasContext};

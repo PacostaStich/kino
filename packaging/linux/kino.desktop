@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Kino
+GenericName=Media Player
+Comment=Fast, clean desktop media player powered by FFmpeg
+Exec=kino %f
+Icon=kino
+Terminal=false
+Categories=AudioVideo;Audio;Video;Player;
+MimeType=video/mp4;video/x-matroska;video/webm;video/x-msvideo;video/quicktime;video/mpeg;video/ogg;audio/mpeg;audio/flac;audio/wav;audio/ogg;audio/aac;audio/mp4;audio/x-matroska;
+StartupNotify=true
+StartupWMClass=kino

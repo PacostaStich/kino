@@ -91,7 +91,18 @@ fn settings_file_path() -> Option<PathBuf> {
             .map(PathBuf::from)
             .map(|p| p.join("Kino").join("settings.json"))
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|h| {
+                h.join("Library")
+                    .join("Application Support")
+                    .join("Kino")
+                    .join("settings.json")
+            })
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
