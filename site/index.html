@@ -1,0 +1,592 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kino 0.1.2 | Native Rust and FFmpeg desktop media player</title>
+  <meta name="description" content="Kino is a native desktop video and audio player written in Rust and backed by FFmpeg. Frameless dark window, frosted-glass controls, 3-band EQ, subtitles, and MIT licensed.">
+  <meta name="theme-color" content="#0B0E13">
+  <link rel="icon" href="assets/kino-icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="assets/kino-icon.png">
+  <link rel="preload" href="assets/fonts/GoogleSans-Regular.ttf" as="font" type="font/ttf" crossorigin>
+  <link rel="preload" href="assets/fonts/GoogleSans-SemiBold.ttf" as="font" type="font/ttf" crossorigin>
+  <link rel="stylesheet" href="scrollcraft.css">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <div class="sc-grain" aria-hidden="true"></div>
+
+  <main id="main">
+    <!-- ================================================================
+         ACT 1: OPENING PLATE (Dimensional layered parallax hero)
+         ================================================================ -->
+    <section id="chapter-opening" class="chapter chapter--obsidian hero" data-sc-act="flow">
+      <div class="hero__aperture" data-sc-parallax="-0.55" aria-hidden="true">
+        <div class="hero__beam"></div>
+        <div class="hero__gate"></div>
+      </div>
+
+      <div class="sc-wrap hero__inner">
+        <header class="hero__copy">
+          <div class="hero__mark hero-anim" style="--hero-delay: 0ms">
+            <img src="assets/kino-icon.svg" alt="Kino emblem" width="40" height="40">
+            <span class="hero__wordmark">Kino</span>
+          </div>
+
+          <h1 class="sc-display sc-display--xl hero__title hero-anim" style="--hero-delay: 80ms">
+            Native playback without the clutter.
+          </h1>
+
+          <p class="sc-lede hero__sub hero-anim" style="--hero-delay: 160ms">
+            A desktop video and audio player built with Rust and FFmpeg. Controls stay out of the way while you watch.
+          </p>
+
+          <div class="hero__actions hero-anim" style="--hero-delay: 240ms">
+            <a
+              class="btn-primary"
+              id="hero-download-btn"
+              href="https://github.com/PacostaStich/kino/releases/download/v0.1.2/Kino-0.1.2-setup.exe"
+              download="Kino-0.1.2-setup.exe"
+              data-download-primary
+            >
+              <svg class="btn-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M8 2.25v7.5m0 0L4.75 6.5M8 9.75l3.25-3.25M2.75 12.75h10.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span data-download-label>Download for Windows</span>
+            </a>
+            <a class="link-quiet" href="#chapter-install">
+              All platforms
+            </a>
+            <a class="link-quiet" href="https://github.com/PacostaStich/kino">
+              Source on GitHub
+            </a>
+          </div>
+
+          <p class="hero__meta hero-anim" id="hero-download-meta" style="--hero-delay: 320ms">
+            <code>Kino-0.1.2-setup.exe</code> (36.7 MB, Windows x64) · macOS &amp; Linux available · MIT License
+          </p>
+        </header>
+
+        <div class="hero__stage hero-anim hero-anim--stage" style="--hero-delay: 180ms" aria-label="Kino video player preview">
+          <div class="hero__backdrop" data-sc-parallax="-0.28" aria-hidden="true"></div>
+
+          <figure class="hero__window" data-sc-parallax="0.24">
+            <img
+              src="assets/player.webp"
+              alt="Kino desktop video player showing a twilight mountain lake inside a dark frameless window with translucent frosted-glass controls"
+              width="1100"
+              height="700"
+              fetchpriority="high"
+            >
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         ACT 2: PLAYBACK ARCHITECTURE (Staggered text + reveal wipe)
+         ================================================================ -->
+    <section id="chapter-playback" class="chapter chapter--slate playback" data-sc-act="flow">
+      <div class="sc-wrap playback__grid">
+        <div class="playback__lead" data-sc-in data-sc-stagger="95">
+          <h2 class="sc-display sc-display--lg">
+            Native resolution in one window
+          </h2>
+          <p class="sc-body playback__intro">
+            Kino runs inside a single native window with no background helpers, so it starts fast and uses little memory.
+          </p>
+
+          <dl class="spec-ledger" data-sc-in data-sc-stagger="100">
+            <div class="spec-ledger__row">
+              <dt>Resolution</dt>
+              <dd>Native playback up to 1440p, 4K, and ultrawide aspect ratios without forced downscaling.</dd>
+            </div>
+            <div class="spec-ledger__row">
+              <dt>Decoding</dt>
+              <dd>Direct FFmpeg integration. Hardware decoding activates on Windows when beneficial, with automatic software fallback.</dd>
+            </div>
+            <div class="spec-ledger__row">
+              <dt>Window chrome</dt>
+              <dd>A dark, rounded frameless window with high-DPI scaling and translucent controls that blur the video behind them.</dd>
+            </div>
+          </dl>
+        </div>
+
+        <figure class="playback__plate" data-sc-reveal="up" data-sc-reveal-at="0.06 0.42">
+          <img
+            src="assets/player.webp"
+            alt="Full-bleed frame inside Kino's frameless dark window"
+            width="1100"
+            height="700"
+            loading="lazy"
+          >
+          <figcaption class="playback__caption" data-sc-in>
+            Frameless video surface with translucent top pill and bottom transport bar.
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         ACT 3: AUTHORED SILENCE (Scroll-driven kinetic word reveal)
+         ================================================================ -->
+    <section id="chapter-breath" class="chapter chapter--obsidian breath" data-sc-act="flow">
+      <div class="sc-wrap breath__inner">
+        <p class="sc-display sc-display--md breath__line" data-sc-cue="0.12 0.96 0.36 0.16" data-sc-kinetic="words">
+          Controls show up when you move the mouse, and fade out while you watch.
+        </p>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         ACT 4: THE PEAK — CINEMA SHOWCASE DECK (Pinned scroll stages)
+         Uncropped 1100x700 viewport + clean side panel (zero double pills)
+         ================================================================ -->
+    <section id="chapter-deck" class="chapter chapter--chamber deck" data-sc-act="pin" data-sc-span="2.8">
+      <div data-sc-stage class="deck__stage" data-sc-verify-state="phase:video;eq:flat;spd:1.0">
+        <div class="deck__ambient" aria-hidden="true"></div>
+
+        <div class="sc-wrap deck__shell">
+          <div class="deck__layout">
+            <!-- Left column: Phase tabs, animated copy, contextual details / EQ -->
+            <div class="deck__info">
+              <div class="deck__nav-row">
+                <span class="deck__step" id="deck-step">01 / 03</span>
+                <div class="deck__phases" role="tablist" aria-label="Player states">
+                  <button type="button" class="phase-btn is-active" role="tab" aria-selected="true" data-phase="0">Video</button>
+                  <button type="button" class="phase-btn" role="tab" aria-selected="false" data-phase="1">Audio &amp; EQ</button>
+                  <button type="button" class="phase-btn" role="tab" aria-selected="false" data-phase="2">Settings</button>
+                </div>
+              </div>
+
+              <div class="deck__copy-wrap" id="deck-copy-wrap">
+                <h2 class="sc-display sc-display--md deck__title" id="deck-phase-title">
+                  Frosted controls over the live frame
+                </h2>
+                <p class="sc-body deck__desc" id="deck-phase-desc">
+                  Translucent controls blur the video underneath and keep the timeline, volume, speed, EQ, and subtitles handy. They fade out while you watch.
+                </p>
+              </div>
+
+              <!-- Contextual panel per phase (sits cleanly beside the window, never over it) -->
+              <div class="deck__details">
+                <!-- Phase 0: Video highlights -->
+                <ul class="deck__facts is-active" data-detail="0">
+                  <li>
+                    <strong>Auto-hide glass</strong>
+                    <span>The top pill and transport bar fade out after your idle delay and come back when you move the mouse.</span>
+                  </li>
+                  <li>
+                    <strong>Direct FFmpeg pipeline</strong>
+                    <span>Hardware decoding on Windows with automatic software fallback, plus embedded and external subtitles.</span>
+                  </li>
+                  <li>
+                    <strong>Drag and drop</strong>
+                    <span>Drop any video or subtitle file onto the window to open it.</span>
+                  </li>
+                </ul>
+
+                <!-- Phase 1: Interactive 3-Band EQ & Speed -->
+                <div class="deck__eq-card" data-detail="1" id="deck-eq-panel" aria-label="Interactive 3-band equalizer and playback speed">
+                  <div class="eq-card__head">
+                    <div class="eq-card__meta">
+                      <span class="eq-card__track">Northern_Horizon.flac</span>
+                      <span class="eq-card__readout" id="eq-readout">Flat · 1.0× pitch-preserved</span>
+                    </div>
+                    <div class="eq-card__viz" id="eq-viz" aria-hidden="true">
+                      <span></span><span></span><span></span><span></span><span></span>
+                      <span></span><span></span><span></span><span></span><span></span>
+                      <span></span><span></span>
+                    </div>
+                  </div>
+
+                  <div class="eq-sliders">
+                    <label class="eq-band">
+                      <span class="eq-band__name">Bass</span>
+                      <input type="range" min="-12" max="12" step="1" value="0" data-eq="bass" aria-label="Bass gain in decibels">
+                      <output data-eq-out="bass">0 dB</output>
+                    </label>
+                    <label class="eq-band">
+                      <span class="eq-band__name">Mid</span>
+                      <input type="range" min="-12" max="12" step="1" value="0" data-eq="mid" aria-label="Mid gain in decibels">
+                      <output data-eq-out="mid">0 dB</output>
+                    </label>
+                    <label class="eq-band">
+                      <span class="eq-band__name">Treble</span>
+                      <input type="range" min="-12" max="12" step="1" value="0" data-eq="treble" aria-label="Treble gain in decibels">
+                      <output data-eq-out="treble">0 dB</output>
+                    </label>
+                  </div>
+
+                  <div class="eq-groups">
+                    <div class="eq-presets" role="group" aria-label="Equalizer presets">
+                      <button type="button" class="chip-btn is-active" data-preset="flat">Flat</button>
+                      <button type="button" class="chip-btn" data-preset="warm">Warm</button>
+                      <button type="button" class="chip-btn" data-preset="vocal">Vocal</button>
+                      <button type="button" class="chip-btn" data-preset="bass">Bass Boost</button>
+                    </div>
+                    <div class="eq-speeds" role="group" aria-label="Playback speed">
+                      <button type="button" class="chip-btn" data-speed="0.5">0.5×</button>
+                      <button type="button" class="chip-btn is-active" data-speed="1.0">1.0×</button>
+                      <button type="button" class="chip-btn" data-speed="1.5">1.5×</button>
+                      <button type="button" class="chip-btn" data-speed="2.0">2.0×</button>
+                      <button type="button" class="chip-btn" data-speed="4.0">4.0×</button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Phase 2: Settings highlights -->
+                <ul class="deck__facts" data-detail="2">
+                  <li>
+                    <strong>Saved automatically</strong>
+                    <span>Preferences save to a plain JSON file, with no registry entries or hidden profiles.</span>
+                  </li>
+                  <li>
+                    <strong>Tunable dark glass</strong>
+                    <span>Adjust glass intensity, background blur, auto-hide delay, codec badges, and skip interval.</span>
+                  </li>
+                  <li>
+                    <strong>Built-in updates</strong>
+                    <span>Check for new releases under Settings and launch the updated installer directly.</span>
+                  </li>
+                </ul>
+              </div>
+
+              <!-- Subtle 3-segment scroll progress indicator -->
+              <div class="deck__progress" aria-hidden="true">
+                <button type="button" class="deck__seg" data-phase="0" tabindex="-1"><span data-seg-fill="0"></span></button>
+                <button type="button" class="deck__seg" data-phase="1" tabindex="-1"><span data-seg-fill="1"></span></button>
+                <button type="button" class="deck__seg" data-phase="2" tabindex="-1"><span data-seg-fill="2"></span></button>
+              </div>
+            </div>
+
+            <!-- Right column: Full, uncropped 1100x700 real Kino window -->
+            <div class="deck__media">
+              <div class="deck__halo" aria-hidden="true"></div>
+              <div class="deck__viewport" id="deck-viewport">
+                <img class="deck__shot deck__shot--video is-visible" src="assets/player.webp" alt="Kino video playback frame with frosted-glass top pill and bottom transport bar" width="1100" height="700">
+                <img class="deck__shot deck__shot--audio" src="assets/audio.webp" alt="Kino audio mode showing reactive ambient colors and centered waveform card" width="1100" height="700">
+                <img class="deck__shot deck__shot--settings" src="assets/settings.webp" alt="Kino frosted-glass settings overlay with playback, appearance, and credits tabs" width="1100" height="700">
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         ACT 5: EVERYDAY CRAFT (Horizontal pan rail)
+         ================================================================ -->
+    <section id="chapter-craft" class="chapter chapter--slate craft" data-sc-act="pan" data-sc-span="3.8">
+      <div data-sc-stage class="craft__stage">
+        <div class="craft__rail" data-sc-pan="0.06">
+          <div class="craft__intro" data-sc-in data-sc-stagger="90">
+            <h2 class="sc-display sc-display--lg">
+              Made for local files
+            </h2>
+            <p class="sc-body">
+              Open files with drag and drop, the file picker, or the command line. Everything works offline.
+            </p>
+          </div>
+
+          <article class="craft__panel craft__panel--formats">
+            <h3 class="craft__panel-title">Formats</h3>
+            <p class="sc-body">
+              Plays common video and audio formats through FFmpeg. No codec packs needed.
+            </p>
+            <ul class="format-list" aria-label="Supported media formats">
+              <li><code>MP4</code></li>
+              <li><code>MKV</code></li>
+              <li><code>WebM</code></li>
+              <li><code>AVI</code></li>
+              <li><code>MOV</code></li>
+              <li><code>MP3</code></li>
+              <li><code>FLAC</code></li>
+              <li><code>WAV</code></li>
+            </ul>
+          </article>
+
+          <article class="craft__panel craft__panel--subtitles">
+            <h3 class="craft__panel-title">Subtitles</h3>
+            <p class="sc-body">
+              Reads embedded text tracks and external <code>.srt</code>, <code>.vtt</code>, and <code>.ass</code>/<code>.ssa</code> files. Drop a subtitle file directly onto the window and adjust text size at any time.
+            </p>
+            <div class="subtitle-sample" aria-hidden="true">
+              <span>Beneath the fading ember light, the valley falls completely still.</span>
+            </div>
+          </article>
+
+          <article class="craft__panel craft__panel--shortcuts">
+            <h3 class="craft__panel-title">Keyboard</h3>
+            <p class="sc-body">
+              Most actions have a single-key shortcut. Click to pause, double-click for fullscreen.
+            </p>
+            <dl class="key-grid">
+              <div><dt><kbd>Space</kbd></dt><dd>Play / Pause</dd></div>
+              <div><dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>Skip (5s–30s)</dd></div>
+              <div><dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd>Volume (5%)</dd></div>
+              <div><dt><kbd>M</kbd></dt><dd>Mute</dd></div>
+              <div><dt><kbd>C</kbd></dt><dd>Subtitles</dd></div>
+              <div><dt><kbd>F</kbd></dt><dd>Fullscreen</dd></div>
+              <div><dt><kbd>O</kbd></dt><dd>Open file</dd></div>
+              <div><dt><kbd>,</kbd></dt><dd>Settings</dd></div>
+              <div><dt><kbd>Esc</kbd></dt><dd>Close / Exit</dd></div>
+            </dl>
+          </article>
+
+          <article class="craft__panel craft__panel--updates">
+            <h3 class="craft__panel-title">Settings &amp; Updates</h3>
+            <p class="sc-body">
+              Preferences save automatically as plain JSON: skip interval (5s, 10s, 15s, 30s), loop, autoplay, default volume, glass intensity, background blur, auto-hide delay, codec badges, and center feedback icons.
+            </p>
+            <p class="sc-body craft__note">
+              Check for new releases from <strong>Settings, Updates</strong>. Windows and macOS download and launch the installer directly; Linux opens the release page.
+            </p>
+          </article>
+
+          <div class="craft__outro">
+            <p class="craft__outro-line">
+              Open a file from the terminal:
+            </p>
+            <pre class="craft__cli"><code>kino path/to/video.mkv</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         ACT 6: INSTALL & KNOWN LIMITATIONS (Staggered flow reveals)
+         ================================================================ -->
+    <section id="chapter-install" class="chapter chapter--obsidian install" data-sc-act="flow">
+      <div class="sc-wrap install__grid">
+        <div class="install__primary" data-sc-in data-sc-stagger="85">
+          <h2 class="sc-display sc-display--lg" data-release-heading>
+            Download Kino 0.1.2
+          </h2>
+          <p class="sc-body install__lead">
+            Prebuilt packages for Windows, macOS, and Linux download directly from this page. Windows and macOS bundles include FFmpeg with no extra setup.
+          </p>
+
+          <div class="os-tabs" role="tablist" aria-label="Operating system downloads">
+            <button type="button" class="os-tab is-active" role="tab" aria-selected="true" aria-controls="panel-win" id="tab-win" data-os="win">Windows</button>
+            <button type="button" class="os-tab" role="tab" aria-selected="false" aria-controls="panel-mac" id="tab-mac" data-os="mac">macOS</button>
+            <button type="button" class="os-tab" role="tab" aria-selected="false" aria-controls="panel-linux" id="tab-linux" data-os="linux">Linux</button>
+          </div>
+
+          <div class="os-panels">
+            <div class="os-panel is-active" id="panel-win" role="tabpanel" aria-labelledby="tab-win">
+              <div class="download-card">
+                <div class="download-card__info">
+                  <div class="download-card__title-row">
+                    <strong class="download-card__title">Windows Installer (x64)</strong>
+                    <span class="download-card__badge" data-asset-size="win">36.7 MB</span>
+                  </div>
+                  <p class="download-card__meta">
+                    <code data-asset-file="win">Kino-0.1.2-setup.exe</code> · Bundles FFmpeg, no administrator rights required, leaves <code>PATH</code> untouched.
+                  </p>
+                </div>
+                <a
+                  class="btn-primary download-card__btn"
+                  href="https://github.com/PacostaStich/kino/releases/download/v0.1.2/Kino-0.1.2-setup.exe"
+                  download="Kino-0.1.2-setup.exe"
+                  data-asset-link="win"
+                >
+                  <svg class="btn-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M8 2.25v7.5m0 0L4.75 6.5M8 9.75l3.25-3.25M2.75 12.75h10.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                  <span>Download .exe</span>
+                </a>
+              </div>
+
+              <details class="source-fold">
+                <summary>Build from source on Windows</summary>
+                <div class="source-fold__body">
+                  <p class="install__subnote">
+                    Install shared FFmpeg libraries first, then compile with Cargo:
+                  </p>
+                  <div class="code-box">
+                    <pre><code>winget install Gyan.FFmpeg.Shared
+git clone https://github.com/PacostaStich/kino.git
+cd kino &amp;&amp; cargo build --release</code></pre>
+                    <button type="button" class="copy-btn" data-copy="winget install Gyan.FFmpeg.Shared&#10;git clone https://github.com/PacostaStich/kino.git&#10;cd kino &amp;&amp; cargo build --release">Copy</button>
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            <div class="os-panel" id="panel-mac" role="tabpanel" aria-labelledby="tab-mac" hidden>
+              <div class="download-card">
+                <div class="download-card__info">
+                  <div class="download-card__title-row">
+                    <strong class="download-card__title">macOS Disk Image (Apple Silicon)</strong>
+                    <span class="download-card__badge" data-asset-size="mac">18.3 MB</span>
+                  </div>
+                  <p class="download-card__meta">
+                    <code data-asset-file="mac">Kino-0.1.2-macos-arm64.dmg</code> · Standalone <code>Kino.app</code> with FFmpeg packaged inside. Drag to Applications.
+                  </p>
+                </div>
+                <a
+                  class="btn-primary download-card__btn"
+                  href="https://github.com/PacostaStich/kino/releases/download/v0.1.2/Kino-0.1.2-macos-arm64.dmg"
+                  download="Kino-0.1.2-macos-arm64.dmg"
+                  data-asset-link="mac"
+                >
+                  <svg class="btn-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M8 2.25v7.5m0 0L4.75 6.5M8 9.75l3.25-3.25M2.75 12.75h10.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                  <span>Download .dmg</span>
+                </a>
+              </div>
+
+              <details class="source-fold">
+                <summary>Build from source on macOS (Intel or Apple Silicon)</summary>
+                <div class="source-fold__body">
+                  <p class="install__subnote">
+                    Install FFmpeg and <code>pkg-config</code> with Homebrew, then build a standalone <code>Kino.app</code> and <code>.dmg</code>:
+                  </p>
+                  <div class="code-box">
+                    <pre><code>brew install ffmpeg pkg-config
+git clone https://github.com/PacostaStich/kino.git
+cd kino
+cargo build --release
+bash packaging/macos/package.sh</code></pre>
+                    <button type="button" class="copy-btn" data-copy="brew install ffmpeg pkg-config&#10;git clone https://github.com/PacostaStich/kino.git&#10;cd kino&#10;cargo build --release&#10;bash packaging/macos/package.sh">Copy</button>
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            <div class="os-panel" id="panel-linux" role="tabpanel" aria-labelledby="tab-linux" hidden>
+              <div class="download-card">
+                <div class="download-card__info">
+                  <div class="download-card__title-row">
+                    <strong class="download-card__title">Linux Archive (x86_64)</strong>
+                    <span class="download-card__badge" data-asset-size="linux">4.0 MB</span>
+                  </div>
+                  <p class="download-card__meta">
+                    <code data-asset-file="linux">Kino-0.1.2-linux-x86_64.tar.gz</code> · Prebuilt binary with desktop entry, icons, and <code>install.sh</code>.
+                  </p>
+                </div>
+                <a
+                  class="btn-primary download-card__btn"
+                  href="https://github.com/PacostaStich/kino/releases/download/v0.1.2/Kino-0.1.2-linux-x86_64.tar.gz"
+                  download="Kino-0.1.2-linux-x86_64.tar.gz"
+                  data-asset-link="linux"
+                >
+                  <svg class="btn-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M8 2.25v7.5m0 0L4.75 6.5M8 9.75l3.25-3.25M2.75 12.75h10.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                  <span>Download .tar.gz</span>
+                </a>
+              </div>
+
+              <p class="install__subnote">
+                Extract and install into <code>~/.local</code> with desktop integration:
+              </p>
+              <div class="code-box">
+                <pre><code data-linux-install-cmd>tar -xzf Kino-0.1.2-linux-x86_64.tar.gz
+cd Kino-0.1.2
+sh packaging/linux/install.sh ./kino</code></pre>
+                <button type="button" class="copy-btn" data-linux-install-copy data-copy="tar -xzf Kino-0.1.2-linux-x86_64.tar.gz&#10;cd Kino-0.1.2&#10;sh packaging/linux/install.sh ./kino">Copy</button>
+              </div>
+
+              <details class="source-fold">
+                <summary>Build from source on Linux</summary>
+                <div class="source-fold__body">
+                  <p class="install__subnote">
+                    Install FFmpeg and desktop development libraries (Ubuntu/Debian example), then build and install:
+                  </p>
+                  <div class="code-box">
+                    <pre><code>sudo apt install pkg-config libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libswscale-dev libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libgl1-mesa-dev
+git clone https://github.com/PacostaStich/kino.git
+cd kino
+cargo build --release
+sh packaging/linux/install.sh</code></pre>
+                    <button type="button" class="copy-btn" data-copy="sudo apt install pkg-config libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libswscale-dev libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libgl1-mesa-dev&#10;git clone https://github.com/PacostaStich/kino.git&#10;cd kino&#10;cargo build --release&#10;sh packaging/linux/install.sh">Copy</button>
+                  </div>
+                </div>
+              </details>
+            </div>
+          </div>
+        </div>
+
+        <aside class="install__limits" aria-labelledby="limits-heading" data-sc-in data-sc-stagger="90">
+          <h3 class="install__limits-title" id="limits-heading">Known limitations</h3>
+          <p class="sc-body">
+            Kino 0.1.2 is an early release with two current limits:
+          </p>
+          <ul class="limits-list" data-sc-in data-sc-stagger="95">
+            <li>
+              <strong>Windows-only zero-copy hardware decoding.</strong> Hardware-accelerated zero-copy playback is currently enabled only on Windows. macOS and Linux decode in software and use the GPU for color conversion.
+            </li>
+            <li>
+              <strong>No playlists or bitmap subtitles yet.</strong> Queue playlists and image-based (bitmap) subtitle tracks are not supported yet.
+            </li>
+          </ul>
+
+          <div class="storage-paths" data-sc-in data-sc-stagger="80">
+            <h4 class="storage-paths__title">Settings storage</h4>
+            <ul>
+              <li><span>Windows</span><code>%APPDATA%\Kino\settings.json</code></li>
+              <li><span>macOS</span><code>~/Library/Application Support/Kino/settings.json</code></li>
+              <li><span>Linux</span><code>~/.config/kino/settings.json</code></li>
+            </ul>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         ACT 7: CLOSING COLOPHON PLATE (Staggered settle + hold)
+         ================================================================ -->
+    <section id="chapter-colophon" class="chapter chapter--slate colophon" data-sc-act="flow">
+      <div class="sc-wrap colophon__inner" data-sc-in data-sc-stagger="95">
+        <img class="colophon__mark" src="assets/kino-icon.svg" alt="Kino logo" width="64" height="64">
+        <h2 class="sc-display sc-display--lg colophon__title">
+          Open source, free to use.
+        </h2>
+        <p class="sc-body colophon__copy">
+          Kino 0.1.2 is written in Rust and backed by FFmpeg under the MIT License.
+        </p>
+        <div class="colophon__actions">
+          <a
+            class="btn-primary"
+            id="colophon-download-btn"
+            href="https://github.com/PacostaStich/kino/releases/download/v0.1.2/Kino-0.1.2-setup.exe"
+            download="Kino-0.1.2-setup.exe"
+            data-download-primary
+          >
+            <svg class="btn-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 2.25v7.5m0 0L4.75 6.5M8 9.75l3.25-3.25M2.75 12.75h10.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span data-download-label>Download for Windows</span>
+          </a>
+          <a class="link-quiet" href="#chapter-install">
+            All platforms
+          </a>
+          <a class="link-quiet" href="https://github.com/PacostaStich/kino">
+            View repository
+          </a>
+          <a class="link-quiet" href="https://github.com/PacostaStich/kino/blob/main/LICENSE">
+            MIT License
+          </a>
+        </div>
+        <footer class="colophon__meta">
+          <span data-release-version>Kino v0.1.2</span>
+          <span>MIT License, © 2026 PacostaStich</span>
+        </footer>
+      </div>
+    </section>
+  </main>
+
+  <div class="dl-toast" id="dl-toast" role="status" aria-live="polite" hidden>
+    <span class="dl-toast__dot" aria-hidden="true"></span>
+    <span class="dl-toast__text" id="dl-toast-text">Starting download…</span>
+  </div>
+
+  <script src="scrollcraft.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
