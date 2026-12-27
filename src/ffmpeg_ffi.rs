@@ -1,10 +1,11 @@
 use crate::probe::{AudioInfo, CoverArt, MediaInfo, MediaMetadata, SubtitleStreamInfo, VideoInfo};
 use std::ffi::{c_char, c_double, c_float, c_int, c_void, CStr, CString};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 const KINO_MAX_SUBS: usize = 32;
-pub const KINO_GPU_SLOTS: usize = 2;
+pub const KINO_GPU_SLOTS: usize = 4;
 
 #[repr(C)]
 struct KinoProbeSub {
@@ -119,6 +120,8 @@ extern "C" {
 
     fn kino_video_close(ctx: *mut c_void);
 
+    fn kino_gpu_pool_lock(p: *mut c_void);
+    fn kino_gpu_pool_unlock(p: *mut c_void);
     fn kino_gpu_pool_release(p: *mut c_void);
     fn kino_gpu_pool_device(p: *mut c_void) -> *mut c_void;
     fn kino_gpu_pool_texture(p: *mut c_void, slot: c_int) -> *mut c_void;
@@ -380,15 +383,41 @@ impl Drop for DemuxerContext {
     }
 }
 
-/// Mantiene vivi il `ID3D11Device` e i 2 slot texture RGBA finché il renderer OpenGL non li deregistra.
+/// Mantiene vivi il `ID3D11Device` e gli slot texture RGBA finché il renderer OpenGL non li deregistra.
 pub struct GpuPool {
     ptr: *mut c_void,
+    interop_failed: AtomicBool,
 }
 
 unsafe impl Send for GpuPool {}
 unsafe impl Sync for GpuPool {}
 
+pub struct GpuPoolGuard<'a>(&'a GpuPool);
+
+impl Drop for GpuPoolGuard<'_> {
+    fn drop(&mut self) {
+        if !self.0.ptr.is_null() {
+            unsafe { kino_gpu_pool_unlock(self.0.ptr) };
+        }
+    }
+}
+
 impl GpuPool {
+    pub fn lock(&self) -> GpuPoolGuard<'_> {
+        if !self.ptr.is_null() {
+            unsafe { kino_gpu_pool_lock(self.ptr) };
+        }
+        GpuPoolGuard(self)
+    }
+
+    pub fn mark_interop_failed(&self) {
+        self.interop_failed.store(true, Ordering::Release);
+    }
+
+    pub fn is_interop_failed(&self) -> bool {
+        self.interop_failed.load(Ordering::Acquire)
+    }
+
     pub fn d3d_device(&self) -> *mut c_void {
         unsafe { kino_gpu_pool_device(self.ptr) }
     }
@@ -490,7 +519,10 @@ impl VideoContext {
         if p.is_null() {
             None
         } else {
-            Some(Arc::new(GpuPool { ptr: p }))
+            Some(Arc::new(GpuPool {
+                ptr: p,
+                interop_failed: AtomicBool::new(false),
+            }))
         }
     }
 

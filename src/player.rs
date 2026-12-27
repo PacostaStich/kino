@@ -331,6 +331,8 @@ impl Player {
     pub fn update(&mut self) -> Option<VideoFrame> {
         let mut frame_to_show: Option<VideoFrame> = None;
 
+        let mut decode_err: Option<String> = None;
+
         if self.need_preview_frame {
             if let Some(decoder) = &self.video {
                 match decoder.try_recv() {
@@ -340,13 +342,23 @@ impl Player {
                     }
                     Err(TryRecvError::Disconnected) => {
                         self.need_preview_frame = false;
-                        self.video_finished = true;
+                        if let Some(err) = decoder.take_error() {
+                            decode_err = Some(err);
+                        } else {
+                            self.video_finished = true;
+                        }
                     }
                     Err(TryRecvError::Empty) => {}
                 }
             } else {
                 self.need_preview_frame = false;
             }
+        }
+
+        if let Some(err) = decode_err {
+            self.stop_pipelines();
+            self.state = PlayerState::Error(err);
+            return None;
         }
 
         if self.state != PlayerState::Playing {
@@ -362,7 +374,11 @@ impl Player {
                         Ok(f) => self.pending_frame = Some(f),
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => {
-                            self.video_finished = true;
+                            if let Some(err) = decoder.take_error() {
+                                decode_err = Some(err);
+                            } else {
+                                self.video_finished = true;
+                            }
                             break;
                         }
                     }
@@ -378,6 +394,12 @@ impl Player {
                     break;
                 }
             }
+        }
+
+        if let Some(err) = decode_err {
+            self.stop_pipelines();
+            self.state = PlayerState::Error(err);
+            return None;
         }
 
         let audio_done = !self.audio_active
@@ -787,6 +809,81 @@ mod tests {
             (cover.width as usize) * (cover.height as usize) * 4
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn integration_decodes_4k_hw_and_cycles_gpu_slots() {
+        let dir = std::env::temp_dir().join("kino_4k_hw_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let uhd_4k = dir.join("test_4k.mkv");
+
+        let status = hidden_command("ffmpeg")
+            .args([
+                "-y",
+                "-f", "lavfi", "-i", "color=c=blue:s=3840x2160:r=24:d=0.5",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            ])
+            .arg(&uhd_4k)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("ffmpeg richiesto per test 4K");
+        assert!(status.success(), "generazione video 4K fallita");
+
+        let mut ctx = crate::ffmpeg_ffi::VideoContext::open(
+            &uhd_4k,
+            0.0,
+            3840,
+            2160,
+            true,
+            cfg!(target_os = "windows"),
+        )
+        .expect("apertura video 4K con hwaccel fallita");
+
+        let pool = ctx.gpu_pool();
+        let target_frames = crate::ffmpeg_ffi::KINO_GPU_SLOTS + 2;
+        let mut decoded = 0usize;
+        let mut cpu_buf: Option<Vec<u8>> = None;
+
+        for i in 0..target_frames {
+            if let Some(p) = &pool {
+                let slot = i % crate::ffmpeg_ffi::KINO_GPU_SLOTS;
+                match ctx.read_gpu(slot, 0.0).expect("lettura frame GPU 4K fallita") {
+                    crate::ffmpeg_ffi::VideoReadOutcome::GpuFrame(_pts) => {
+                        let _guard = p.lock();
+                        assert!(!p.d3d_device().is_null());
+                        assert!(!p.d3d_texture(slot).is_null());
+                        decoded += 1;
+                    }
+                    crate::ffmpeg_ffi::VideoReadOutcome::NeedCpuBuffer => {
+                        let buf = cpu_buf.get_or_insert_with(|| vec![0u8; 3840 * 2160 * 3 / 2]);
+                        if ctx.read_nv12(buf, 0.0).expect("fallback NV12 4K fallito").is_some() {
+                            decoded += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    crate::ffmpeg_ffi::VideoReadOutcome::Eof => break,
+                }
+            } else {
+                let buf = cpu_buf.get_or_insert_with(|| vec![0u8; 3840 * 2160 * 3 / 2]);
+                if ctx.read_nv12(buf, 0.0).expect("lettura NV12 4K fallita").is_some() {
+                    decoded += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        assert!(
+            decoded >= crate::ffmpeg_ffi::KINO_GPU_SLOTS + 2,
+            "attesi almeno {} frame 4K decodificati, ottenuti {decoded}",
+            crate::ffmpeg_ffi::KINO_GPU_SLOTS + 2
+        );
+
+        drop(ctx);
+        drop(pool);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

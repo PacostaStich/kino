@@ -2708,6 +2708,8 @@ impl eframe::App for MediaPlayerApp {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.player.close();
+        self.media_controls.update_media(None);
         if let Some(gl) = gl {
             self.video_renderer.lock().unwrap().destroy(gl);
         }

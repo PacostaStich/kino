@@ -6,7 +6,7 @@ use crate::probe::VideoInfo;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -129,8 +129,9 @@ impl Drop for VideoFrame {
 }
 
 pub struct VideoDecoder {
-    rx: Receiver<VideoFrame>,
+    rx: Option<Receiver<VideoFrame>>,
     stop_flag: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -195,7 +196,7 @@ impl VideoDecoder {
         };
 
         let gpu_pool = ctx.gpu_pool();
-        let (tx, rx) = mpsc::sync_channel::<VideoFrame>(1);
+        let (tx, rx) = mpsc::sync_channel::<VideoFrame>(if gpu_pool.is_some() { 2 } else { 1 });
         let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(1);
         let (slot_tx, slot_rx) = mpsc::sync_channel::<usize>(KINO_GPU_SLOTS);
         for s in 0..KINO_GPU_SLOTS {
@@ -204,6 +205,8 @@ impl VideoDecoder {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
+        let error = Arc::new(Mutex::new(None));
+        let error_clone = Arc::clone(&error);
 
         let worker = thread::spawn(move || {
             let mut next_min_pts = start_secs.max(0.0);
@@ -215,15 +218,26 @@ impl VideoDecoder {
                         use_gpu = false;
                         continue;
                     };
+                    if pool.is_interop_failed() {
+                        use_gpu = false;
+                        continue;
+                    }
                     let slot = loop {
                         if stop_clone.load(Ordering::Relaxed) {
                             return;
                         }
+                        if pool.is_interop_failed() {
+                            use_gpu = false;
+                            break None;
+                        }
                         match slot_rx.recv_timeout(Duration::from_millis(10)) {
-                            Ok(s) => break s,
+                            Ok(s) => break Some(s),
                             Err(RecvTimeoutError::Timeout) => continue,
                             Err(RecvTimeoutError::Disconnected) => return,
                         }
+                    };
+                    let Some(slot) = slot else {
+                        continue;
                     };
 
                     match ctx.read_gpu(slot, next_min_pts) {
@@ -249,8 +263,17 @@ impl VideoDecoder {
                             let _ = slot_tx.try_send(slot);
                             use_gpu = false;
                         }
-                        Ok(VideoReadOutcome::Eof) | Err(_) => {
+                        Ok(VideoReadOutcome::Eof) => {
                             let _ = slot_tx.try_send(slot);
+                            break;
+                        }
+                        Err(e) => {
+                            let _ = slot_tx.try_send(slot);
+                            if !stop_clone.load(Ordering::Relaxed) {
+                                if let Ok(mut guard) = error_clone.lock() {
+                                    *guard = Some(e);
+                                }
+                            }
                             break;
                         }
                     }
@@ -280,25 +303,40 @@ impl VideoDecoder {
                             break;
                         }
                     }
-                    Ok(None) | Err(_) => break,
+                    Ok(None) => break,
+                    Err(e) => {
+                        if !stop_clone.load(Ordering::Relaxed) {
+                            if let Ok(mut guard) = error_clone.lock() {
+                                *guard = Some(e);
+                            }
+                        }
+                        break;
+                    }
                 }
             }
         });
 
         Ok(Self {
-            rx,
+            rx: Some(rx),
             stop_flag,
+            error,
             worker: Some(worker),
         })
     }
 
     pub fn try_recv(&self) -> Result<VideoFrame, TryRecvError> {
-        self.rx.try_recv()
+        self.rx
+            .as_ref()
+            .map_or(Err(TryRecvError::Disconnected), |rx| rx.try_recv())
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|mut g| g.take())
     }
 
     pub fn stop(&mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
-        while self.rx.try_recv().is_ok() {}
+        self.stop_flag.store(true, Ordering::Release);
+        drop(self.rx.take());
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }

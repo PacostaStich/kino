@@ -29,10 +29,10 @@
 #include <libswscale/swscale.h>
 
 #define KINO_MAX_SUBS 32
-#define KINO_GPU_SLOTS 2
+#define KINO_GPU_SLOTS 4
 #define KINO_NEED_CPU_BUF (-2)
-#define KINO_PKT_QUEUE_MAX_LEN 512
-#define KINO_PKT_QUEUE_MAX_BYTES (16 * 1024 * 1024)
+#define KINO_PKT_QUEUE_MAX_LEN 2048
+#define KINO_PKT_QUEUE_MAX_BYTES (64 * 1024 * 1024)
 
 #ifdef _WIN32
 typedef SRWLOCK KinoMutex;
@@ -46,6 +46,23 @@ static const GUID KINO_IID_ID3D11VideoDevice = {
 };
 static const GUID KINO_IID_ID3D11VideoContext = {
     0x61F21C45, 0x3C0E, 0x4a74, { 0x9C, 0xEA, 0x67, 0x10, 0x0D, 0x9A, 0xD5, 0xE4 }
+};
+static const GUID KINO_IID_ID3D10Multithread = {
+    0x9B7E4E00, 0x342C, 0x4106, { 0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89, 0xF0 }
+};
+
+typedef struct KinoID3D10Multithread KinoID3D10Multithread;
+typedef struct {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(KinoID3D10Multithread *This, const GUID *riid, void **ppv);
+    ULONG (STDMETHODCALLTYPE *AddRef)(KinoID3D10Multithread *This);
+    ULONG (STDMETHODCALLTYPE *Release)(KinoID3D10Multithread *This);
+    void (STDMETHODCALLTYPE *Enter)(KinoID3D10Multithread *This);
+    void (STDMETHODCALLTYPE *Leave)(KinoID3D10Multithread *This);
+    BOOL (STDMETHODCALLTYPE *SetMultithreadProtected)(KinoID3D10Multithread *This, BOOL bMTProtect);
+    BOOL (STDMETHODCALLTYPE *GetMultithreadProtected)(KinoID3D10Multithread *This);
+} KinoID3D10MultithreadVtbl;
+struct KinoID3D10Multithread {
+    KinoID3D10MultithreadVtbl *lpVtbl;
 };
 #else
 typedef pthread_mutex_t KinoMutex;
@@ -729,6 +746,12 @@ static KinoGpuPool *kino_gpu_pool_create(AVBufferRef *hw_device_ctx, int out_w, 
     p->refcount = 1;
     kino_mutex_init(&p->lock);
 
+    KinoID3D10Multithread *mt = NULL;
+    if (SUCCEEDED(ID3D11Device_QueryInterface(p->device, &KINO_IID_ID3D10Multithread, (void **)&mt)) && mt) {
+        mt->lpVtbl->SetMultithreadProtected(mt, TRUE);
+        mt->lpVtbl->Release(mt);
+    }
+
     HRESULT hr = ID3D11Device_QueryInterface(p->device, &KINO_IID_ID3D11VideoDevice, (void **)&p->video_dev);
     if (FAILED(hr) || !p->video_dev) goto fail;
 
@@ -881,6 +904,24 @@ void kino_gpu_pool_retain(KinoGpuPool *p) {
     kino_mutex_unlock(&p->lock);
 }
 
+void kino_gpu_pool_lock(KinoGpuPool *p) {
+    if (!p || !p->hw_device_ctx) return;
+    AVHWDeviceContext *dev_ctx = (AVHWDeviceContext *)p->hw_device_ctx->data;
+    AVD3D11VADeviceContext *d3d_ctx = (AVD3D11VADeviceContext *)dev_ctx->hwctx;
+    if (d3d_ctx && d3d_ctx->lock) {
+        d3d_ctx->lock(d3d_ctx->lock_ctx);
+    }
+}
+
+void kino_gpu_pool_unlock(KinoGpuPool *p) {
+    if (!p || !p->hw_device_ctx) return;
+    AVHWDeviceContext *dev_ctx = (AVHWDeviceContext *)p->hw_device_ctx->data;
+    AVD3D11VADeviceContext *d3d_ctx = (AVD3D11VADeviceContext *)dev_ctx->hwctx;
+    if (d3d_ctx && d3d_ctx->unlock) {
+        d3d_ctx->unlock(d3d_ctx->lock_ctx);
+    }
+}
+
 void kino_gpu_pool_release(KinoGpuPool *p) {
     if (!p) return;
     kino_mutex_lock(&p->lock);
@@ -889,9 +930,23 @@ void kino_gpu_pool_release(KinoGpuPool *p) {
     kino_mutex_unlock(&p->lock);
     if (!dead) return;
 
+    AVD3D11VADeviceContext *d3d_ctx = NULL;
+    if (p->hw_device_ctx) {
+        AVHWDeviceContext *dev_ctx = (AVHWDeviceContext *)p->hw_device_ctx->data;
+        d3d_ctx = (AVD3D11VADeviceContext *)dev_ctx->hwctx;
+    }
+    if (d3d_ctx && d3d_ctx->lock) {
+        d3d_ctx->lock(d3d_ctx->lock_ctx);
+    }
+    if (p->ctx) {
+        ID3D11DeviceContext_Flush(p->ctx);
+    }
     kino_gpu_pool_release_views(p);
     if (p->video_ctx) ID3D11VideoContext_Release(p->video_ctx);
     if (p->video_dev) ID3D11VideoDevice_Release(p->video_dev);
+    if (d3d_ctx && d3d_ctx->unlock) {
+        d3d_ctx->unlock(d3d_ctx->lock_ctx);
+    }
     if (p->hw_device_ctx) av_buffer_unref(&p->hw_device_ctx);
     kino_mutex_destroy(&p->lock);
     free(p);
@@ -908,6 +963,8 @@ void *kino_gpu_pool_texture(KinoGpuPool *p, int slot) {
 #else
 typedef struct { int dummy; } KinoGpuPool;
 void kino_gpu_pool_retain(KinoGpuPool *p) { (void)p; }
+void kino_gpu_pool_lock(KinoGpuPool *p) { (void)p; }
+void kino_gpu_pool_unlock(KinoGpuPool *p) { (void)p; }
 void kino_gpu_pool_release(KinoGpuPool *p) { (void)p; }
 void *kino_gpu_pool_device(KinoGpuPool *p) { (void)p; return NULL; }
 void *kino_gpu_pool_texture(KinoGpuPool *p, int slot) { (void)p; (void)slot; return NULL; }
@@ -1334,8 +1391,8 @@ void kino_video_close(KinoVideoCtx *v) {
     if (v->pkt) av_packet_free(&v->pkt);
     if (v->frame) av_frame_free(&v->frame);
     if (v->sw_frame) av_frame_free(&v->sw_frame);
-    if (v->gpu_pool) kino_gpu_pool_release(v->gpu_pool);
     if (v->codec) avcodec_free_context(&v->codec);
+    if (v->gpu_pool) kino_gpu_pool_release(v->gpu_pool);
     if (v->hw_device_ctx) av_buffer_unref(&v->hw_device_ctx);
     free(v);
 }

@@ -1,5 +1,7 @@
 #[cfg(target_os = "windows")]
-use crate::ffmpeg_ffi::GpuPool;
+use crate::ffmpeg_ffi::{GpuPool, KINO_GPU_SLOTS};
+#[cfg(target_os = "windows")]
+use std::sync::Arc;
 use crate::video::{VideoFrame, VideoFrameData};
 use eframe::glow::{self, HasContext};
 
@@ -148,12 +150,13 @@ pub fn gpu_interop_supported() -> bool {
 
 #[cfg(target_os = "windows")]
 struct GpuInteropState {
+    pool: Arc<GpuPool>,
     fns: wgl_interop::WglDxFns,
     d3d_dev_ptr: usize,
     h_dev: *mut core::ffi::c_void,
-    gl_textures: [glow::Texture; 2],
-    h_objs: [*mut core::ffi::c_void; 2],
-    d3d_tex_ptrs: [usize; 2],
+    gl_textures: [glow::Texture; KINO_GPU_SLOTS],
+    h_objs: [*mut core::ffi::c_void; KINO_GPU_SLOTS],
+    d3d_tex_ptrs: [usize; KINO_GPU_SLOTS],
 }
 
 #[cfg(target_os = "windows")]
@@ -164,7 +167,8 @@ impl GpuInteropState {
     fn teardown(&mut self, gl: &glow::Context) {
         unsafe {
             if !self.h_dev.is_null() {
-                for i in 0..2 {
+                let _guard = self.pool.lock();
+                for i in 0..KINO_GPU_SLOTS {
                     if !self.h_objs[i].is_null() {
                         self.fns.unregister_object(self.h_dev, self.h_objs[i]);
                         self.h_objs[i] = core::ptr::null_mut();
@@ -426,8 +430,8 @@ impl Nv12GlRenderer {
 }
 
 #[cfg(target_os = "windows")]
-fn paint_gpu_d3d11(gl: &glow::Context, res: &mut GlResources, pool: &GpuPool, slot: usize) {
-    if slot >= 2 {
+fn paint_gpu_d3d11(gl: &glow::Context, res: &mut GlResources, pool: &Arc<GpuPool>, slot: usize) {
+    if slot >= KINO_GPU_SLOTS {
         return;
     }
     let d3d_dev = pool.d3d_device();
@@ -447,25 +451,45 @@ fn paint_gpu_d3d11(gl: &glow::Context, res: &mut GlResources, pool: &GpuPool, sl
             old.teardown(gl);
         }
         let Some(fns) = wgl_interop::WglDxFns::load() else {
+            pool.mark_interop_failed();
             return;
         };
-        let h_dev = unsafe { fns.open_device(d3d_dev) };
+        let h_dev = {
+            let _guard = pool.lock();
+            unsafe { fns.open_device(d3d_dev) }
+        };
         if h_dev.is_null() {
+            pool.mark_interop_failed();
             return;
         }
-        let (Some(t0), Some(t1)) =
-            (unsafe { create_linear_texture(gl) }, unsafe { create_linear_texture(gl) })
-        else {
+        let mut gl_textures_opt: [Option<glow::Texture>; KINO_GPU_SLOTS] = [None; KINO_GPU_SLOTS];
+        let mut created_all = true;
+        for slot_tex in &mut gl_textures_opt {
+            if let Some(tex) = unsafe { create_linear_texture(gl) } {
+                *slot_tex = Some(tex);
+            } else {
+                created_all = false;
+                break;
+            }
+        }
+        if !created_all {
+            for tex in gl_textures_opt.into_iter().flatten() {
+                unsafe { gl.delete_texture(tex) };
+            }
+            let _guard = pool.lock();
             unsafe { fns.close_device(h_dev) };
+            pool.mark_interop_failed();
             return;
-        };
+        }
+        let gl_textures = gl_textures_opt.map(|t| t.unwrap());
         res.gpu_interop = Some(GpuInteropState {
+            pool: Arc::clone(pool),
             fns,
             d3d_dev_ptr: dev_ptr,
             h_dev,
-            gl_textures: [t0, t1],
-            h_objs: [core::ptr::null_mut(); 2],
-            d3d_tex_ptrs: [0; 2],
+            gl_textures,
+            h_objs: [core::ptr::null_mut(); KINO_GPU_SLOTS],
+            d3d_tex_ptrs: [0; KINO_GPU_SLOTS],
         });
     }
 
@@ -474,6 +498,7 @@ fn paint_gpu_d3d11(gl: &glow::Context, res: &mut GlResources, pool: &GpuPool, sl
     };
 
     if st.d3d_tex_ptrs[slot] != tex_ptr || st.h_objs[slot].is_null() {
+        let _guard = st.pool.lock();
         unsafe {
             if !st.h_objs[slot].is_null() {
                 st.fns.unregister_object(st.h_dev, st.h_objs[slot]);
@@ -483,6 +508,7 @@ fn paint_gpu_d3d11(gl: &glow::Context, res: &mut GlResources, pool: &GpuPool, sl
                 .fns
                 .register_texture(st.h_dev, d3d_tex, st.gl_textures[slot]);
             if h_obj.is_null() {
+                st.pool.mark_interop_failed();
                 return;
             }
             st.h_objs[slot] = h_obj;
@@ -492,8 +518,10 @@ fn paint_gpu_d3d11(gl: &glow::Context, res: &mut GlResources, pool: &GpuPool, sl
 
     let h_obj = st.h_objs[slot];
     let gl_tex = st.gl_textures[slot];
+    let _guard = st.pool.lock();
     unsafe {
         if !st.fns.lock_object(st.h_dev, h_obj) {
+            st.pool.mark_interop_failed();
             return;
         }
         gl.use_program(Some(res.rgba_program));
@@ -507,6 +535,7 @@ fn paint_gpu_d3d11(gl: &glow::Context, res: &mut GlResources, pool: &GpuPool, sl
         gl.bind_vertex_array(None);
         gl.bind_texture(glow::TEXTURE_2D, None);
         gl.use_program(None);
+        gl.flush();
         st.fns.unlock_object(st.h_dev, h_obj);
     }
 }
