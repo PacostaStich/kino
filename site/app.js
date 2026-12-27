@@ -128,7 +128,7 @@
       id: 'audio',
       step: '02 / 03',
       title: 'Audio mode with a 3-band EQ',
-      desc: 'Audio files switch to ambient colors that follow playback, a 3-band equalizer (-12 dB to +12 dB), and 0.5× to 4.0× speed without changing pitch.',
+      desc: 'Audio mode reads embedded metadata and cover art, tints the ambient glow to match, connects with system media controls, and gives you a 3-band EQ (-12 dB to +12 dB) with 0.5× to 4.0× speed.',
       ambientOp: 0.62,
       hueA: 224,
       hueB: 16,
@@ -138,7 +138,7 @@
       id: 'settings',
       step: '03 / 03',
       title: 'Settings and updates in one place',
-      desc: 'Adjust skip intervals, loop, autoplay, glass intensity, background blur, and check for new releases under Settings, Updates.',
+      desc: 'Adjust skip intervals, loop, autoplay, hardware decoding, glass intensity, background blur, and check for new releases under Settings, Updates.',
       ambientOp: 0.34,
       hueA: 220,
       hueB: 17,
@@ -496,7 +496,7 @@
         shortPlatform: 'macOS Apple Silicon',
         others: 'Windows & Linux available',
         file: 'Kino-0.1.4-macos-arm64.dmg',
-        size: '18.3 MB',
+        size: '18.4 MB',
         url: 'https://github.com/PacostaStich/kino/releases/download/v0.1.4/Kino-0.1.4-macos-arm64.dmg'
       },
       linux: {
@@ -504,7 +504,7 @@
         shortPlatform: 'Linux x86_64',
         others: 'Windows & macOS available',
         file: 'Kino-0.1.4-linux-x86_64.tar.gz',
-        size: '4.0 MB',
+        size: '4.4 MB',
         url: 'https://github.com/PacostaStich/kino/releases/download/v0.1.4/Kino-0.1.4-linux-x86_64.tar.gz'
       }
     }

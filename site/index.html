@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Kino 0.1.4 | Native Rust and FFmpeg desktop media player</title>
-  <meta name="description" content="Kino is a native desktop video and audio player written in Rust and backed by FFmpeg. Frameless dark window, frosted-glass controls, 3-band EQ, subtitles, and MIT licensed.">
+  <meta name="description" content="Kino is a native desktop video and audio player written in Rust and backed by FFmpeg. Frameless dark window, frosted-glass controls, playlists, 3-band EQ, subtitles, and MIT licensed.">
   <meta name="theme-color" content="#0B0E13">
   <link rel="icon" href="assets/kino-icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="assets/kino-icon.png">
@@ -105,7 +105,7 @@
             </div>
             <div class="spec-ledger__row">
               <dt>Decoding</dt>
-              <dd>Direct FFmpeg integration. Hardware decoding activates on Windows when beneficial, with automatic software fallback.</dd>
+              <dd>Direct FFmpeg integration with hardware decoding on Windows, macOS, and Linux, zero-copy GPU rendering on macOS and Linux when supported, and automatic software fallback.</dd>
             </div>
             <div class="spec-ledger__row">
               <dt>Window chrome</dt>
@@ -180,11 +180,11 @@
                   </li>
                   <li>
                     <strong>Direct FFmpeg pipeline</strong>
-                    <span>Hardware decoding on Windows with automatic software fallback, plus embedded and external subtitles.</span>
+                    <span>Hardware decoding on Windows, macOS, and Linux with automatic software fallback, plus text, teletext, and bitmap subtitles.</span>
                   </li>
                   <li>
                     <strong>Drag and drop</strong>
-                    <span>Drop any video or subtitle file onto the window to open it.</span>
+                    <span>Drop videos, audio, folders, playlists (.m3u, .m3u8, .pls), or subtitles directly onto the window.</span>
                   </li>
                 </ul>
 
@@ -245,7 +245,7 @@
                   </li>
                   <li>
                     <strong>Tunable dark glass</strong>
-                    <span>Adjust glass intensity, background blur, auto-hide delay, codec badges, and skip interval.</span>
+                    <span>Adjust glass intensity, background blur, auto-hide delay, codec badges, skip interval, and hardware decoding.</span>
                   </li>
                   <li>
                     <strong>Built-in updates</strong>
@@ -279,7 +279,7 @@
     <!-- ================================================================
          ACT 5: EVERYDAY CRAFT (Horizontal pan rail)
          ================================================================ -->
-    <section id="chapter-craft" class="chapter chapter--slate craft" data-sc-act="pan" data-sc-span="3.8">
+    <section id="chapter-craft" class="chapter chapter--slate craft" data-sc-act="pan" data-sc-span="4.4">
       <div data-sc-stage class="craft__stage">
         <div class="craft__rail" data-sc-pan="0.06">
           <div class="craft__intro" data-sc-in data-sc-stagger="90">
@@ -287,7 +287,7 @@
               Made for local files
             </h2>
             <p class="sc-body">
-              Open files with drag and drop, the file picker, or the command line. Everything works offline.
+              Open files, folders, or playlists with drag and drop, the file picker, or the command line. Everything works offline.
             </p>
           </div>
 
@@ -311,11 +311,23 @@
           <article class="craft__panel craft__panel--subtitles">
             <h3 class="craft__panel-title">Subtitles</h3>
             <p class="sc-body">
-              Reads embedded text tracks and external <code>.srt</code>, <code>.vtt</code>, and <code>.ass</code>/<code>.ssa</code> files. Drop a subtitle file directly onto the window and adjust text size at any time.
+              Reads embedded text, DVB teletext, and bitmap tracks (Blu-ray PGS, DVD, DVB), plus external <code>.srt</code>, <code>.vtt</code>, <code>.ass</code>/<code>.ssa</code>, <code>.sup</code>, and <code>.idx</code> files. Drop a subtitle file onto the window and adjust text size at any time.
             </p>
             <div class="subtitle-sample" aria-hidden="true">
               <span>Beneath the fading ember light, the valley falls completely still.</span>
             </div>
+          </article>
+
+          <article class="craft__panel craft__panel--playlists">
+            <h3 class="craft__panel-title">Playlists</h3>
+            <p class="sc-body">
+              Open multiple files, entire folders, or <code>.m3u</code>, <code>.m3u8</code>, and <code>.pls</code> playlists. Reorder or remove tracks, switch between shuffle and repeat (off, all, one), and save your queue as <code>.m3u8</code>.
+            </p>
+            <ul class="format-list" aria-label="Supported playlist formats">
+              <li><code>M3U</code></li>
+              <li><code>M3U8</code></li>
+              <li><code>PLS</code></li>
+            </ul>
           </article>
 
           <article class="craft__panel craft__panel--shortcuts">
@@ -329,8 +341,10 @@
               <div><dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd>Volume (5%)</dd></div>
               <div><dt><kbd>M</kbd></dt><dd>Mute</dd></div>
               <div><dt><kbd>C</kbd></dt><dd>Subtitles</dd></div>
+              <div><dt><kbd>P</kbd></dt><dd>Playlist</dd></div>
+              <div><dt><kbd>PgUp</kbd> <kbd>PgDn</kbd></dt><dd>Prev / Next</dd></div>
               <div><dt><kbd>F</kbd></dt><dd>Fullscreen</dd></div>
-              <div><dt><kbd>O</kbd></dt><dd>Open file</dd></div>
+              <div><dt><kbd>O</kbd></dt><dd>Open / Playlist</dd></div>
               <div><dt><kbd>,</kbd></dt><dd>Settings</dd></div>
               <div><dt><kbd>Esc</kbd></dt><dd>Close / Exit</dd></div>
             </dl>
@@ -348,9 +362,10 @@
 
           <div class="craft__outro">
             <p class="craft__outro-line">
-              Open a file from the terminal:
+              Open a file or playlist from the terminal:
             </p>
-            <pre class="craft__cli"><code>kino path/to/video.mkv</code></pre>
+            <pre class="craft__cli"><code>kino path/to/video.mkv
+kino path/to/playlist.m3u8</code></pre>
           </div>
         </div>
       </div>
@@ -421,7 +436,7 @@ cd kino &amp;&amp; cargo build --release</code></pre>
                 <div class="download-card__info">
                   <div class="download-card__title-row">
                     <strong class="download-card__title">macOS Disk Image (Apple Silicon)</strong>
-                    <span class="download-card__badge" data-asset-size="mac">18.3 MB</span>
+                    <span class="download-card__badge" data-asset-size="mac">18.4 MB</span>
                   </div>
                   <p class="download-card__meta">
                     <code data-asset-file="mac">Kino-0.1.4-macos-arm64.dmg</code> · Standalone <code>Kino.app</code> with FFmpeg packaged inside. Drag to Applications.
@@ -463,7 +478,7 @@ bash packaging/macos/package.sh</code></pre>
                 <div class="download-card__info">
                   <div class="download-card__title-row">
                     <strong class="download-card__title">Linux Archive (x86_64)</strong>
-                    <span class="download-card__badge" data-asset-size="linux">4.0 MB</span>
+                    <span class="download-card__badge" data-asset-size="linux">4.4 MB</span>
                   </div>
                   <p class="download-card__meta">
                     <code data-asset-file="linux">Kino-0.1.4-linux-x86_64.tar.gz</code> · Prebuilt binary with desktop entry, icons, and <code>install.sh</code>.
