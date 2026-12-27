@@ -790,8 +790,8 @@ fn render_credits_tab(
         credit_info_row(
             ui,
             "GitHub",
-            "github.com/PacostaStich",
-            Some((ctx, "https://github.com/PacostaStich")),
+            "github.com/PacostaStich/kino",
+            Some((ctx, "https://github.com/PacostaStich/kino")),
         );
         ui.add_space(8.0);
         credit_license_row(ui, "License", "MIT License  •", "2026 PacostaStich");
