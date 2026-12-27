@@ -106,6 +106,8 @@ extern "C" {
 
     fn kino_video_get_gpu_pool(ctx: *mut c_void) -> *mut c_void;
 
+    fn kino_video_hw_backend(ctx: *mut c_void) -> *const c_char;
+
     fn kino_video_read_frame(
         ctx: *mut c_void,
         gpu_slot: c_int,
@@ -489,6 +491,16 @@ impl VideoContext {
             None
         } else {
             Some(Arc::new(GpuPool { ptr: p }))
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn hw_backend(&self) -> Option<String> {
+        let p = unsafe { kino_video_hw_backend(self.ptr) };
+        if p.is_null() {
+            None
+        } else {
+            Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
         }
     }
 

@@ -10,6 +10,8 @@ pub struct AppSettings {
     pub loop_playback: bool,
     /// Avvia subito la riproduzione all'apertura di un file
     pub autoplay_on_open: bool,
+    /// Usa la decodifica video hardware quando disponibile (con fallback automatico a software)
+    pub hardware_acceleration: bool,
     /// Volume iniziale all'avvio (0.0..=1.0)
     pub default_volume: f32,
     /// Intensità dell'effetto Frosted Glass sulle pillole (0.0..=1.0)
@@ -32,6 +34,7 @@ impl Default for AppSettings {
             seek_step_secs: 5.0,
             loop_playback: true,
             autoplay_on_open: true,
+            hardware_acceleration: true,
             default_volume: 0.8,
             glass_intensity: 0.72,
             frosted_blur: true,

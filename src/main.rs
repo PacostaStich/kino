@@ -2,6 +2,7 @@
 
 mod audio;
 mod ffmpeg_ffi;
+mod media_controls;
 mod player;
 mod probe;
 mod settings;
@@ -169,6 +170,21 @@ fn load_window_icon() -> egui::IconData {
         .unwrap_or_default()
 }
 
+#[cfg(target_os = "windows")]
+fn extract_hwnd(cc: &eframe::CreationContext<'_>) -> Option<*mut std::ffi::c_void> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = cc.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(win) => Some(win.hwnd.get() as *mut std::ffi::c_void),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn extract_hwnd(_cc: &eframe::CreationContext<'_>) -> Option<*mut std::ffi::c_void> {
+    None
+}
+
 fn main() -> eframe::Result<()> {
     #[cfg(target_os = "windows")]
     win32::enable_high_dpi();
@@ -213,11 +229,13 @@ fn main() -> eframe::Result<()> {
                 .filter(|&v| v > 0)
                 .map(|v| v as u32);
             let gpu_interop = cc.gl.is_some() && video_renderer::gpu_interop_supported();
+            let hwnd = extract_hwnd(cc);
             Ok(Box::new(ui::MediaPlayerApp::new(
                 &cc.egui_ctx,
                 initial_file,
                 max_texture_side,
                 gpu_interop,
+                hwnd,
             )))
         }),
     )

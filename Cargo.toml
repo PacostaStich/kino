@@ -18,6 +18,7 @@ serde_json = "1"
 rfd = "0.15"
 image = { version = "0.25", default-features = false, features = ["png"] }
 raw-window-handle = "0.6"
+souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.31", default-features = false, features = ["wayland", "x11"] }

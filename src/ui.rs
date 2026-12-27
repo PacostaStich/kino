@@ -1,5 +1,7 @@
 use crate::audio::{EqBands, EQ_MAX_DB, EQ_MIN_DB, MAX_SPEED, MIN_SPEED};
+use crate::media_controls::{file_uri_to_path, SystemMediaControls};
 use crate::player::{format_time, Player, PlayerState};
+use souvlaki::{MediaControlEvent, MediaPosition, SeekDirection};
 use crate::settings::AppSettings;
 use crate::settings_ui::{render_settings_modal, SettingsTab, UpdateAction};
 use crate::subtitles::{is_subtitle_file, SubtitleManager};
@@ -341,6 +343,7 @@ struct CenterFeedback {
 
 pub struct MediaPlayerApp {
     player: Player,
+    media_controls: SystemMediaControls,
     subtitles: SubtitleManager,
     updater: UpdateManager,
     settings: AppSettings,
@@ -379,6 +382,7 @@ impl MediaPlayerApp {
         initial_file: Option<PathBuf>,
         max_texture_side: Option<u32>,
         gpu_interop: bool,
+        hwnd: Option<*mut std::ffi::c_void>,
     ) -> Self {
         let now = Instant::now();
         let settings = AppSettings::load();
@@ -386,9 +390,11 @@ impl MediaPlayerApp {
         if let Some(max_side) = max_texture_side {
             player.set_max_texture_side(max_side);
         }
+        player.set_hardware_acceleration(settings.hardware_acceleration);
         player.set_gpu_interop(gpu_interop);
         player.set_volume(settings.default_volume);
         player.set_loop_playback(settings.loop_playback);
+        let media_controls = SystemMediaControls::new(hwnd, ctx.clone());
 
         let (logo_texture, logo_small_texture) =
             if let Ok(img) = image::load_from_memory(crate::APP_ICON_PNG) {
@@ -416,6 +422,7 @@ impl MediaPlayerApp {
         updater.check_for_updates(true);
         let mut app = Self {
             player,
+            media_controls,
             subtitles: SubtitleManager::new(),
             updater,
             settings,
@@ -488,14 +495,17 @@ impl MediaPlayerApp {
         if let Some(info) = self.player.media().cloned() {
             self.cover_palette = info.cover_art.as_ref().map(|c| c.palette);
             self.subtitles.reset_for_media(&info);
+            self.media_controls.update_media(Some(&info));
         } else {
             self.subtitles.clear();
+            self.media_controls.update_media(None);
         }
         self.play_morph = if self.player.is_playing() { 1.0 } else { 0.0 };
     }
 
     fn return_to_home(&mut self, ctx: &egui::Context) {
         self.player.close();
+        self.media_controls.update_media(None);
         self.subtitles.clear();
         self.video_size = None;
         self.video_renderer.lock().unwrap().clear();
@@ -569,6 +579,67 @@ impl MediaPlayerApp {
         self.fullscreen = !self.fullscreen;
         self.last_activity = Instant::now();
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+    }
+
+    fn handle_media_control_events(&mut self, ctx: &egui::Context) {
+        for event in self.media_controls.poll_events() {
+            match event {
+                MediaControlEvent::Play => {
+                    let was_playing = self.player.is_playing();
+                    self.player.play();
+                    if !was_playing && self.player.is_playing() {
+                        self.trigger_feedback(FeedbackKind::Play);
+                    }
+                }
+                MediaControlEvent::Pause => {
+                    let was_playing = self.player.is_playing();
+                    self.player.pause();
+                    if was_playing && !self.player.is_playing() {
+                        self.trigger_feedback(FeedbackKind::Pause);
+                    }
+                }
+                MediaControlEvent::Toggle => {
+                    self.toggle_play_pause_with_feedback();
+                }
+                MediaControlEvent::Stop => {
+                    self.return_to_home(ctx);
+                }
+                MediaControlEvent::Next | MediaControlEvent::Seek(SeekDirection::Forward) => {
+                    self.seek_relative_with_feedback(self.settings.seek_step_secs);
+                }
+                MediaControlEvent::Previous | MediaControlEvent::Seek(SeekDirection::Backward) => {
+                    self.seek_relative_with_feedback(-self.settings.seek_step_secs);
+                }
+                MediaControlEvent::SeekBy(direction, duration) => {
+                    let delta = duration.as_secs_f64();
+                    let signed = match direction {
+                        SeekDirection::Forward => delta,
+                        SeekDirection::Backward => -delta,
+                    };
+                    self.seek_relative_with_feedback(signed);
+                }
+                MediaControlEvent::SetPosition(MediaPosition(pos)) => {
+                    self.player.seek(pos.as_secs_f64());
+                }
+                MediaControlEvent::SetVolume(vol) => {
+                    self.player.set_volume(vol.clamp(0.0, 1.0) as f32);
+                }
+                MediaControlEvent::OpenUri(uri) => {
+                    if let Some(path) = file_uri_to_path(&uri) {
+                        if path.is_file() {
+                            self.open_file(path);
+                        }
+                    }
+                }
+                MediaControlEvent::Raise => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                MediaControlEvent::Quit => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                _ => {}
+            }
+        }
     }
 
     fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {
@@ -2537,6 +2608,7 @@ impl eframe::App for MediaPlayerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_window_resize(ctx);
         self.handle_drag_and_drop(ctx);
+        self.handle_media_control_events(ctx);
         self.handle_shortcuts(ctx);
 
         let sub_updated = self.subtitles.poll();
@@ -2594,6 +2666,8 @@ impl eframe::App for MediaPlayerApp {
             );
             if outcome.changed {
                 self.player.set_loop_playback(self.settings.loop_playback);
+                self.player
+                    .set_hardware_acceleration(self.settings.hardware_acceleration);
                 if outcome.default_volume_changed {
                     self.player.set_volume(self.settings.default_volume);
                 }
@@ -2612,6 +2686,13 @@ impl eframe::App for MediaPlayerApp {
         if hide_cursor && !self.settings_open && ctx.input(|i| i.pointer.hover_pos().is_some()) {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         }
+
+        self.media_controls.sync_playback(
+            self.player.state(),
+            self.player.position_secs(),
+            self.player.volume(),
+            self.player.is_muted(),
+        );
 
         let needs_repaint = self.player.is_playing()
             || self.is_animating()

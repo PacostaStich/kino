@@ -91,6 +91,7 @@ pub struct Player {
     speed: f64,
     eq: EqBands,
     max_texture_side: Option<u32>,
+    hardware_acceleration: bool,
     gpu_interop: bool,
 }
 
@@ -112,6 +113,7 @@ impl Player {
             speed: 1.0,
             eq: EqBands::default(),
             max_texture_side: None,
+            hardware_acceleration: true,
             gpu_interop: false,
         }
     }
@@ -119,6 +121,21 @@ impl Player {
     pub fn set_max_texture_side(&mut self, max_side: u32) {
         if max_side >= 2048 {
             self.max_texture_side = Some(max_side);
+        }
+    }
+
+    pub fn set_hardware_acceleration(&mut self, enabled: bool) {
+        if self.hardware_acceleration == enabled {
+            return;
+        }
+        self.hardware_acceleration = enabled;
+        let has_video = self.media.as_ref().is_some_and(|m| m.video.is_some());
+        if has_video && !matches!(self.state, PlayerState::Ended) {
+            let pos = self.position_secs();
+            let was_playing = matches!(self.state, PlayerState::Playing);
+            if let Err(err) = self.start_from(pos, was_playing) {
+                self.state = PlayerState::Error(err);
+            }
         }
     }
 
@@ -223,6 +240,26 @@ impl Player {
                 }
             }
             _ => {}
+        }
+    }
+
+    pub fn play(&mut self) {
+        match self.state {
+            PlayerState::Paused => self.set_playing(true),
+            PlayerState::Ended => {
+                if self.media.is_some() {
+                    if let Err(err) = self.start_from(0.0, true) {
+                        self.state = PlayerState::Error(err);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn pause(&mut self) {
+        if self.state == PlayerState::Playing {
+            self.set_playing(false);
         }
     }
 
@@ -417,6 +454,7 @@ impl Player {
                 start_secs,
                 self.speed,
                 self.max_texture_side,
+                self.hardware_acceleration,
                 self.gpu_interop,
             )?);
         }
@@ -638,6 +676,25 @@ mod tests {
         uhd_dec.stop();
         let uhd_frame = uhd_frame.expect("nessun frame 2560x1440 ricevuto da ffmpeg");
         assert_eq!((uhd_frame.width, uhd_frame.height), (2560, 1440));
+
+        // 3b. Verifica apertura con accelerazione hardware richiesta e fallback automatico a CPU NV12
+        {
+            let mut hw_ctx = crate::ffmpeg_ffi::VideoContext::open(
+                &mkv,
+                0.0,
+                vinfo.width,
+                vinfo.height,
+                true,
+                false,
+            )
+            .expect("apertura video con hwaccel richiesta fallita");
+            let mut hw_buf = vec![0u8; (vinfo.width as usize) * (vinfo.height as usize) * 3 / 2];
+            let pts = hw_ctx
+                .read_nv12(&mut hw_buf, 0.0)
+                .expect("lettura frame con hwaccel/fallback fallita");
+            assert!(pts.is_some(), "atteso almeno un frame da hwaccel/fallback");
+            let _backend = hw_ctx.hw_backend();
+        }
 
         // 4. Verifica open_and_probe (singola apertura) + FLAC in pausa senza deadlock su Condvar
         let (_demux_mkv, probed_mkv) =

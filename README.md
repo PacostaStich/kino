@@ -41,7 +41,8 @@ Kino is a native desktop player written in Rust for local video and audio files.
 ## What it does
 
 - Runs directly in a single app window with no separate helper programs launched during playback, keeping startup quick and memory usage low.
-- Plays videos at their native resolution, including 1440p, 4K, and ultrawide files. On Windows, hardware decoding is used when helpful and falls back to software automatically.
+- Plays videos at their native resolution, including 1440p, 4K, and ultrawide files. Hardware video decoding is supported on Windows, macOS, and Linux, falls back to software automatically when unavailable, and can be turned on or off from **Settings → Playback**.
+- Integrates with system media controls on Windows, macOS, and Linux, including media keys, notification or lock-screen controls, track details, and cover art.
 - Opens common video and audio formats through FFmpeg, including MP4, MKV, WebM, AVI, MOV, MP3, FLAC, and WAV.
 - Supports embedded text subtitles and external `.srt`, `.vtt`, and `.ass`/`.ssa` files, with adjustable text size and drag-and-drop loading.
 - Uses a dark, frameless window with translucent controls that blur the video behind them and hide while you watch.
@@ -146,7 +147,7 @@ Kino stores preferences as a JSON file at:
 
 ## Known Limitations
 
-- Hardware-accelerated zero-copy playback is currently enabled only on Windows. macOS and Linux decode in software and use the GPU for color conversion.
+- Direct zero-copy GPU video rendering is currently enabled only on Windows. On macOS and Linux, hardware-decoded frames are transferred through memory before GPU display.
 - Playlists and image-based (bitmap) subtitle tracks are not supported yet.
 
 ## Security

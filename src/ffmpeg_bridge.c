@@ -23,6 +23,7 @@
 #include <libavutil/hwcontext_d3d11va.h>
 #endif
 #include <libavutil/imgutils.h>
+#include <libavutil/pixdesc.h>
 #include <libavutil/pixfmt.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
@@ -912,12 +913,15 @@ void *kino_gpu_pool_device(KinoGpuPool *p) { (void)p; return NULL; }
 void *kino_gpu_pool_texture(KinoGpuPool *p, int slot) { (void)p; (void)slot; return NULL; }
 #endif
 
-/* ==================== VIDEO DECODER (D3D11VA Zero-Copy + NV12 fallback) ==================== */
+/* ==================== VIDEO DECODER (Cross-platform HW + NV12 fallback) ==================== */
 
 typedef struct {
     KinoDemuxer *demux;
     AVCodecContext *codec;
     AVBufferRef *hw_device_ctx;
+    enum AVHWDeviceType hw_device_type;
+    enum AVPixelFormat hw_pix_fmt;
+    const char *hw_backend_name;
     KinoGpuPool *gpu_pool;
     struct SwsContext *sws;
     AVPacket *pkt;
@@ -937,17 +941,42 @@ typedef struct {
     double fallback_frame_dur;
 } KinoVideoCtx;
 
-#ifdef _WIN32
-static enum AVPixelFormat get_d3d11_format(AVCodecContext *ctx, const enum AVPixelFormat *pix_fmts) {
-    (void)ctx;
+static int find_hw_pix_fmt(
+    const AVCodec *dec,
+    enum AVHWDeviceType dev_type,
+    enum AVPixelFormat *out_fmt
+) {
+    for (int i = 0; ; i++) {
+        const AVCodecHWConfig *cfg = avcodec_get_hw_config(dec, i);
+        if (!cfg) {
+            return 0;
+        }
+        if ((cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) &&
+            cfg->device_type == dev_type) {
+            *out_fmt = cfg->pix_fmt;
+            return 1;
+        }
+    }
+}
+
+static enum AVPixelFormat get_hw_format(AVCodecContext *ctx, const enum AVPixelFormat *pix_fmts) {
+    KinoVideoCtx *v = (KinoVideoCtx *)ctx->opaque;
+    if (v && v->hw_pix_fmt != AV_PIX_FMT_NONE) {
+        for (const enum AVPixelFormat *p = pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
+            if (*p == v->hw_pix_fmt) {
+                return *p;
+            }
+        }
+        v->hw_active = 0;
+    }
     for (const enum AVPixelFormat *p = pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
-        if (*p == AV_PIX_FMT_D3D11) {
+        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(*p);
+        if (desc && !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
             return *p;
         }
     }
     return pix_fmts[0];
 }
-#endif
 
 static int open_video_codec(KinoVideoCtx *v, const AVCodec *dec, AVCodecParameters *par, int try_hw) {
     AVCodecContext *c = avcodec_alloc_context3(dec);
@@ -959,7 +988,52 @@ static int open_video_codec(KinoVideoCtx *v, const AVCodec *dec, AVCodecParamete
         return ret;
     }
 
+    v->hw_active = 0;
+    v->hw_device_type = AV_HWDEVICE_TYPE_NONE;
+    v->hw_pix_fmt = AV_PIX_FMT_NONE;
+    v->hw_backend_name = NULL;
+
     if (try_hw) {
+        static const char *const HW_CANDIDATES[] = {
+#if defined(_WIN32)
+            "d3d11va",
+            "dxva2",
+#elif defined(__APPLE__)
+            "videotoolbox",
+#else
+            "vaapi",
+            "cuda",
+            "vdpau",
+            "drm",
+#endif
+        };
+        const size_t n_candidates = sizeof(HW_CANDIDATES) / sizeof(HW_CANDIDATES[0]);
+        for (size_t i = 0; i < n_candidates; i++) {
+            enum AVHWDeviceType dev_type = av_hwdevice_find_type_by_name(HW_CANDIDATES[i]);
+            if (dev_type == AV_HWDEVICE_TYPE_NONE) {
+                continue;
+            }
+            enum AVPixelFormat pix_fmt = AV_PIX_FMT_NONE;
+            if (!find_hw_pix_fmt(dec, dev_type, &pix_fmt)) {
+                continue;
+            }
+            AVBufferRef *hw = NULL;
+            if (av_hwdevice_ctx_create(&hw, dev_type, NULL, NULL, 0) == 0 && hw) {
+                c->opaque = v;
+                c->hw_device_ctx = av_buffer_ref(hw);
+                c->get_format = get_hw_format;
+                c->extra_hw_frames = 2;
+                v->hw_device_ctx = hw;
+                v->hw_device_type = dev_type;
+                v->hw_pix_fmt = pix_fmt;
+                v->hw_backend_name = HW_CANDIDATES[i];
+                v->hw_active = 1;
+                break;
+            }
+        }
+    }
+
+    if (v->hw_active) {
         c->thread_count = 1;
     } else {
         int64_t pixels = (int64_t)v->out_w * (int64_t)v->out_h;
@@ -968,26 +1042,15 @@ static int open_video_codec(KinoVideoCtx *v, const AVCodec *dec, AVCodecParamete
             c->thread_type = FF_THREAD_SLICE;
         }
     }
-    v->hw_active = 0;
-
-#ifdef _WIN32
-    if (try_hw) {
-        AVBufferRef *hw = NULL;
-        if (av_hwdevice_ctx_create(&hw, AV_HWDEVICE_TYPE_D3D11VA, NULL, NULL, 0) == 0 && hw) {
-            c->hw_device_ctx = av_buffer_ref(hw);
-            c->get_format = get_d3d11_format;
-            c->extra_hw_frames = 1;
-            v->hw_device_ctx = hw;
-            v->hw_active = 1;
-        }
-    }
-#endif
 
     ret = avcodec_open2(c, dec, NULL);
     if (ret < 0) {
         avcodec_free_context(&c);
         av_buffer_unref(&v->hw_device_ctx);
         v->hw_active = 0;
+        v->hw_device_type = AV_HWDEVICE_TYPE_NONE;
+        v->hw_pix_fmt = AV_PIX_FMT_NONE;
+        v->hw_backend_name = NULL;
         return ret;
     }
 
@@ -1037,7 +1100,9 @@ KinoVideoCtx *kino_video_open_shared(
     }
 
 #ifdef _WIN32
-    if (enable_gpu_out && v->hw_active && v->hw_device_ctx) {
+    if (enable_gpu_out && v->hw_active && v->hw_device_ctx &&
+        v->hw_device_type == AV_HWDEVICE_TYPE_D3D11VA &&
+        v->hw_pix_fmt == AV_PIX_FMT_D3D11) {
         v->gpu_pool = kino_gpu_pool_create(v->hw_device_ctx, out_w, out_h);
         if (v->gpu_pool) {
             v->gpu_out_enabled = 1;
@@ -1094,6 +1159,10 @@ KinoGpuPool *kino_video_get_gpu_pool(KinoVideoCtx *v) {
     return v->gpu_pool;
 }
 
+const char *kino_video_hw_backend(KinoVideoCtx *v) {
+    return (v && v->hw_active) ? v->hw_backend_name : NULL;
+}
+
 static int copy_or_convert_to_nv12(KinoVideoCtx *v, AVFrame *src, uint8_t *dst_nv12, int dst_len) {
     int y_size = v->out_w * v->out_h;
     int uv_h = v->out_h / 2;
@@ -1144,8 +1213,9 @@ static int copy_or_convert_to_nv12(KinoVideoCtx *v, AVFrame *src, uint8_t *dst_n
 
 static int finish_cpu_frame(KinoVideoCtx *v, uint8_t *dst_nv12, int dst_len, double pts, double *out_pts) {
     AVFrame *src = v->frame;
-#ifdef _WIN32
-    if (v->frame->format == AV_PIX_FMT_D3D11) {
+    int is_hw_frame = (v->frame->hw_frames_ctx != NULL) ||
+        (v->hw_pix_fmt != AV_PIX_FMT_NONE && v->frame->format == v->hw_pix_fmt);
+    if (is_hw_frame) {
         if (!v->sw_frame) {
             v->sw_frame = av_frame_alloc();
             if (!v->sw_frame) {
@@ -1154,13 +1224,16 @@ static int finish_cpu_frame(KinoVideoCtx *v, uint8_t *dst_nv12, int dst_len, dou
             }
         }
         av_frame_unref(v->sw_frame);
+        v->sw_frame->format = AV_PIX_FMT_NV12;
         if (av_hwframe_transfer_data(v->sw_frame, v->frame, 0) < 0) {
-            av_frame_unref(v->frame);
-            return -1;
+            av_frame_unref(v->sw_frame);
+            if (av_hwframe_transfer_data(v->sw_frame, v->frame, 0) < 0) {
+                av_frame_unref(v->frame);
+                return -1;
+            }
         }
         src = v->sw_frame;
     }
-#endif
     int conv = copy_or_convert_to_nv12(v, src, dst_nv12, dst_len);
     av_frame_unref(v->frame);
     if (src == v->sw_frame && v->sw_frame) av_frame_unref(v->sw_frame);

@@ -627,6 +627,19 @@ fn render_playback_tab(
     setting_row(
         ui,
         row_w,
+        52.0,
+        "Hardware acceleration",
+        "Use GPU video decoding when available, with automatic fallback",
+        |ui| {
+            if glass_toggle(ui, "hw_accel_toggle", &mut settings.hardware_acceleration) {
+                outcome.changed = true;
+            }
+        },
+    );
+
+    setting_row(
+        ui,
+        row_w,
         162.0,
         "Default volume",
         "Audio level applied when Kino starts",

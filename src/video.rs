@@ -58,6 +58,26 @@ pub fn compute_decode_dimensions(
     )
 }
 
+/// Decide se attivare la decodifica hardware per la risoluzione e piattaforma corrente.
+pub fn should_use_hw_decode(
+    hardware_acceleration: bool,
+    out_w: u32,
+    out_h: u32,
+    is_windows: bool,
+) -> bool {
+    if !hardware_acceleration {
+        return false;
+    }
+    if is_windows {
+        // Il bridge D3D11VA + WGL_NV_DX_interop2 ha un costo fisso lato driver (~40-60 MB):
+        // lo attiviamo solo oltre il 1440p; sotto quella soglia la decodifica CPU evita
+        // di caricare un secondo stack grafico (D3D11) accanto a OpenGL.
+        (out_w as u64) * (out_h as u64) > 2560 * 1440
+    } else {
+        true
+    }
+}
+
 pub enum VideoFrameData {
     /// Frame NV12 in RAM (piano Y: `width * height`, piano UV: `width * height / 2`).
     Nv12 {
@@ -135,16 +155,20 @@ impl VideoDecoder {
         start_secs: f64,
         speed: f64,
         max_texture_side: Option<u32>,
+        hardware_acceleration: bool,
         enable_gpu_out: bool,
     ) -> Result<Self, String> {
         let (out_w, out_h, _) =
             compute_decode_dimensions(info.width, info.height, max_texture_side);
-        // Il bridge D3D11VA + WGL_NV_DX_interop2 ha un costo fisso lato driver (~40-60 MB):
-        // lo attiviamo solo oltre il 1440p; sotto quella soglia la decodifica CPU evita
-        // di caricare un secondo stack grafico (D3D11) accanto a OpenGL.
-        let use_gpu_out = enable_gpu_out && (out_w as u64 * out_h as u64 > 2560 * 1440);
+        let use_hw = should_use_hw_decode(
+            hardware_acceleration,
+            out_w,
+            out_h,
+            cfg!(target_os = "windows"),
+        );
+        let use_gpu_out = cfg!(target_os = "windows") && use_hw && enable_gpu_out;
         let ctx =
-            VideoContext::open_shared(demux, start_secs, out_w, out_h, use_gpu_out, use_gpu_out)?;
+            VideoContext::open_shared(demux, start_secs, out_w, out_h, use_hw, use_gpu_out)?;
         Self::spawn_worker(ctx, info, out_w, out_h, start_secs, speed)
     }
 
@@ -311,5 +335,22 @@ mod tests {
         assert_eq!(compute_decode_dimensions(7680, 4320, Some(4096)), (4096, 2304, true));
         assert_eq!(compute_decode_dimensions(2160, 3840, Some(2048)), (1152, 2048, true));
         assert_eq!(compute_decode_dimensions(853, 480, None), (854, 480, true));
+    }
+
+    #[test]
+    fn chooses_hw_decode_by_setting_platform_and_resolution() {
+        // Toggle off disables HW everywhere.
+        assert!(!should_use_hw_decode(false, 3840, 2160, true));
+        assert!(!should_use_hw_decode(false, 1920, 1080, false));
+
+        // Windows keeps the 1440p threshold to avoid D3D11 overhead on smaller videos.
+        assert!(!should_use_hw_decode(true, 1920, 1080, true));
+        assert!(!should_use_hw_decode(true, 2560, 1440, true));
+        assert!(should_use_hw_decode(true, 3840, 2160, true));
+
+        // macOS and Linux enable HW at any resolution when toggled on.
+        assert!(should_use_hw_decode(true, 1280, 720, false));
+        assert!(should_use_hw_decode(true, 1920, 1080, false));
+        assert!(should_use_hw_decode(true, 3840, 2160, false));
     }
 }
