@@ -1,0 +1,102 @@
+name: Bug report
+description: Report a bug, crash, or playback problem in Kino
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please fill out the details below so we can reproduce and fix it quickly.
+        If this is a **security vulnerability**, do not open a public issue — see [SECURITY.md](https://github.com/PacostaStich/kino/blob/main/SECURITY.md) instead.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug.
+      placeholder: Kino crashes / freezes / shows a black screen when...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: How can we reproduce the issue?
+      placeholder: |
+        1. Open Kino
+        2. Load file `...`
+        3. Click / press `...`
+        4. See error
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: false
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - macOS
+        - Linux (Wayland)
+        - Linux (X11)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Kino version
+      description: Found in Settings → Updates, or note if built from source (include commit hash if known).
+      placeholder: e.g. 0.1.3 or source build
+    validations:
+      required: true
+
+  - type: input
+    id: media-info
+    attributes:
+      label: Media / file details (if applicable)
+      description: Container format, codec, resolution, subtitle type, or playlist format.
+      placeholder: e.g. MKV, H.265 4K, embedded PGS subtitles
+    validations:
+      required: false
+
+  - type: dropdown
+    id: hw-decode
+    attributes:
+      label: Hardware decoding
+      description: Setting under Settings → Playback.
+      options:
+        - Not sure / Not applicable
+        - Enabled
+        - Disabled
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Paste any relevant terminal output, error messages, or drag and drop screenshots here.
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission checklist
+      options:
+        - label: I searched existing issues and didn't find a duplicate.
+          required: true
+        - label: I am using the latest version of Kino (or noted my version above).
+          required: false
