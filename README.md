@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/PacostaStich/kino/releases/tag/v0.1.5"><img alt="Release" src="https://img.shields.io/badge/release-v0.1.5-f2622a?style=flat-square" /></a>
+  <a href="https://github.com/PacostaStich/kino/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/PacostaStich/kino/ci.yml?branch=main&style=flat-square&label=CI" /></a>
   <a href="https://www.rust-lang.org/"><img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square&logo=rust&logoColor=white" /></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" /></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-informational?style=flat-square" />
