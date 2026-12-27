@@ -813,77 +813,91 @@ mod tests {
     }
 
     #[test]
-    fn integration_decodes_4k_hw_and_cycles_gpu_slots() {
-        let dir = std::env::temp_dir().join("kino_4k_hw_test");
+    fn integration_decodes_4k_hw_nv12_and_p010_with_reopen() {
+        let dir = std::env::temp_dir().join("kino_4k_hw_nv12_test");
         let _ = std::fs::create_dir_all(&dir);
-        let uhd_4k = dir.join("test_4k.mkv");
+        let h264_4k = dir.join("test_4k_h264.mkv");
+        let hevc10_4k = dir.join("test_4k_hevc10.mkv");
 
-        let status = hidden_command("ffmpeg")
+        let status_h264 = hidden_command("ffmpeg")
             .args([
                 "-y",
-                "-f", "lavfi", "-i", "color=c=blue:s=3840x2160:r=24:d=0.5",
+                "-f", "lavfi", "-i", "color=c=blue:s=3840x2160:r=24:d=0.6",
                 "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
             ])
-            .arg(&uhd_4k)
+            .arg(&h264_4k)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .expect("ffmpeg richiesto per test 4K");
-        assert!(status.success(), "generazione video 4K fallita");
+            .expect("ffmpeg richiesto per test 4K H.264");
+        assert!(status_h264.success(), "generazione video 4K H.264 fallita");
 
-        let mut ctx = crate::ffmpeg_ffi::VideoContext::open(
-            &uhd_4k,
+        let mut buf = vec![0u8; 3840 * 2160 * 3 / 2];
+
+        // Cicli ripetuti open / seek / close con D3D11VA copy-back su NV12 (enable_gpu_out = false)
+        for &start_secs in &[0.0, 0.2, 0.0] {
+            let mut ctx = crate::ffmpeg_ffi::VideoContext::open(
+                &h264_4k,
+                start_secs,
+                3840,
+                2160,
+                true,
+                false,
+            )
+            .expect("apertura video 4K H.264 con hwaccel fallita");
+            assert!(ctx.gpu_pool().is_none(), "enable_gpu_out=false non deve allocare GpuPool");
+
+            let mut decoded = 0usize;
+            for _ in 0..4 {
+                match ctx.read_nv12(&mut buf, start_secs).expect("lettura NV12 4K fallita") {
+                    Some(_pts) => decoded += 1,
+                    None => break,
+                }
+            }
+            assert!(
+                decoded >= 2,
+                "attesi almeno 2 frame 4K H.264 da start={start_secs}, ottenuti {decoded}"
+            );
+            drop(ctx);
+        }
+
+        let status_hevc = hidden_command("ffmpeg")
+            .args([
+                "-y",
+                "-f", "lavfi", "-i", "color=c=green:s=3840x2160:r=24:d=0.5",
+                "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le",
+            ])
+            .arg(&hevc10_4k)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("ffmpeg richiesto per test 4K HEVC 10-bit");
+        assert!(status_hevc.success(), "generazione video 4K HEVC 10-bit fallita");
+
+        let mut ctx_hevc = crate::ffmpeg_ffi::VideoContext::open(
+            &hevc10_4k,
             0.0,
             3840,
             2160,
             true,
-            cfg!(target_os = "windows"),
+            false,
         )
-        .expect("apertura video 4K con hwaccel fallita");
+        .expect("apertura video 4K HEVC 10-bit con hwaccel fallita");
+        assert!(ctx_hevc.gpu_pool().is_none());
 
-        let pool = ctx.gpu_pool();
-        let target_frames = crate::ffmpeg_ffi::KINO_GPU_SLOTS + 2;
-        let mut decoded = 0usize;
-        let mut cpu_buf: Option<Vec<u8>> = None;
-
-        for i in 0..target_frames {
-            if let Some(p) = &pool {
-                let slot = i % crate::ffmpeg_ffi::KINO_GPU_SLOTS;
-                match ctx.read_gpu(slot, 0.0).expect("lettura frame GPU 4K fallita") {
-                    crate::ffmpeg_ffi::VideoReadOutcome::GpuFrame(_pts) => {
-                        let _guard = p.lock();
-                        assert!(!p.d3d_device().is_null());
-                        assert!(!p.d3d_texture(slot).is_null());
-                        decoded += 1;
-                    }
-                    crate::ffmpeg_ffi::VideoReadOutcome::NeedCpuBuffer => {
-                        let buf = cpu_buf.get_or_insert_with(|| vec![0u8; 3840 * 2160 * 3 / 2]);
-                        if ctx.read_nv12(buf, 0.0).expect("fallback NV12 4K fallito").is_some() {
-                            decoded += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    crate::ffmpeg_ffi::VideoReadOutcome::Eof => break,
-                }
-            } else {
-                let buf = cpu_buf.get_or_insert_with(|| vec![0u8; 3840 * 2160 * 3 / 2]);
-                if ctx.read_nv12(buf, 0.0).expect("lettura NV12 4K fallita").is_some() {
-                    decoded += 1;
-                } else {
-                    break;
-                }
+        let mut hevc_decoded = 0usize;
+        for _ in 0..4 {
+            match ctx_hevc.read_nv12(&mut buf, 0.0).expect("lettura P010LE->NV12 4K fallita") {
+                Some(_pts) => hevc_decoded += 1,
+                None => break,
             }
         }
-
         assert!(
-            decoded >= crate::ffmpeg_ffi::KINO_GPU_SLOTS + 2,
-            "attesi almeno {} frame 4K decodificati, ottenuti {decoded}",
-            crate::ffmpeg_ffi::KINO_GPU_SLOTS + 2
+            hevc_decoded >= 2,
+            "attesi almeno 2 frame 4K HEVC 10-bit, ottenuti {hevc_decoded}"
         );
+        drop(ctx_hevc);
 
-        drop(ctx);
-        drop(pool);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

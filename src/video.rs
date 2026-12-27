@@ -69,9 +69,9 @@ pub fn should_use_hw_decode(
         return false;
     }
     if is_windows {
-        // Il bridge D3D11VA + WGL_NV_DX_interop2 ha un costo fisso lato driver (~40-60 MB):
-        // lo attiviamo solo oltre il 1440p; sotto quella soglia la decodifica CPU evita
-        // di caricare un secondo stack grafico (D3D11) accanto a OpenGL.
+        // Su Windows attiviamo D3D11VA (copy-back su NV12) solo oltre il 1440p;
+        // sotto quella soglia la decodifica CPU evita di caricare un secondo stack
+        // grafico (D3D11) accanto a OpenGL, mantenendo basso il consumo di RAM.
         (out_w as u64) * (out_h as u64) > 2560 * 1440
     } else {
         true

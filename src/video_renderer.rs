@@ -132,20 +132,16 @@ mod wgl_interop {
         }
     }
 
-    pub fn is_supported() -> bool {
-        WglDxFns::load().is_some()
-    }
 }
 
 #[cfg(not(target_os = "windows"))]
-mod wgl_interop {
-    pub fn is_supported() -> bool {
-        false
-    }
-}
+mod wgl_interop {}
 
 pub fn gpu_interop_supported() -> bool {
-    wgl_interop::is_supported()
+    // Disabilitato: WGL_NV_DX_interop2 + D3D11VA VideoProcessorBlt provoca access
+    // violation (0xc0000005) in nvwgf2umx.dll e freeze 4K sui driver NVIDIA.
+    // Su Windows usiamo D3D11VA copy-back su NV12 (zero texture RGBA 4K extra in VRAM).
+    false
 }
 
 #[cfg(target_os = "windows")]

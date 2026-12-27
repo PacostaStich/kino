@@ -1239,6 +1239,24 @@ static int copy_or_convert_to_nv12(KinoVideoCtx *v, AVFrame *src, uint8_t *dst_n
         return 0;
     }
 
+    if (src->format == AV_PIX_FMT_P010LE && src->width == v->out_w && src->height == v->out_h) {
+        for (int row = 0; row < v->out_h; row++) {
+            const uint8_t *src_row = src->data[0] + row * src->linesize[0];
+            uint8_t *d = dst_y + row * v->out_w;
+            for (int x = 0; x < v->out_w; x++) {
+                d[x] = src_row[x * 2 + 1];
+            }
+        }
+        for (int row = 0; row < uv_h; row++) {
+            const uint8_t *src_uv = src->data[1] + row * src->linesize[1];
+            uint8_t *d = dst_uv + row * v->out_w;
+            for (int x = 0; x < v->out_w; x++) {
+                d[x] = src_uv[x * 2 + 1];
+            }
+        }
+        return 0;
+    }
+
     v->sws = sws_getCachedContext(
         v->sws,
         src->width,
