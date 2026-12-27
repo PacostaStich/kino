@@ -667,7 +667,12 @@ mod tests {
         let mut sc = ShortcutBindings::default();
         assert_eq!(format_shortcut_display(&sc.seek_back), "←");
         assert_eq!(format_shortcut_display(&sc.settings), ",");
-        assert_eq!(format_shortcut_display("Ctrl+O"), "Ctrl + O");
+        let expected_ctrl_o = if cfg!(target_os = "macos") {
+            "⌘ + O"
+        } else {
+            "Ctrl + O"
+        };
+        assert_eq!(format_shortcut_display("Ctrl+O"), expected_ctrl_o);
 
         // Reassigning a key clears the previous owner so no silent duplicate remains
         sc.assign(ShortcutAction::Mute, "Space".to_owned());
