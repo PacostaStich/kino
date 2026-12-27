@@ -44,12 +44,13 @@ Kino is a native desktop player written in Rust for local video and audio files.
 - Plays videos at their native resolution, including 1440p, 4K, and ultrawide files. Hardware video decoding is supported on Windows, macOS, and Linux, falls back to software automatically when unavailable, and can be turned on or off from **Settings → Playback**.
 - Integrates with system media controls on Windows, macOS, and Linux, including media keys, notification or lock-screen controls, track details, and cover art.
 - Opens common video and audio formats through FFmpeg, including MP4, MKV, WebM, AVI, MOV, MP3, FLAC, and WAV.
-- Supports embedded text subtitles and external `.srt`, `.vtt`, and `.ass`/`.ssa` files, with adjustable text size and drag-and-drop loading.
+- Supports embedded text and image-based (bitmap) subtitles (such as Blu-ray PGS, DVD, and DVB tracks), plus external `.srt`, `.vtt`, `.ass`/`.ssa`, `.sup`, and `.idx` files, with adjustable text size and drag-and-drop loading.
+- Includes built-in playlists: open multiple files, entire folders, or `.m3u`, `.m3u8`, and `.pls` playlists, reorder or remove tracks, switch between shuffle and repeat modes (off, repeat all, repeat one), and save your queue as `.m3u8`.
 - Uses a dark, frameless window with translucent controls that blur the video behind them and hide while you watch.
 - Includes a dedicated audio view with animated background colors that respond to playback.
 - Changes playback speed from `0.5×` to `4.0×` while keeping pitch natural.
 - Has a 3-band equalizer for Bass, Mid, and Treble (`-12 dB` to `+12 dB`) with built-in presets.
-- Lets you open files via drag and drop, the file picker, or a command-line path.
+- Lets you open files, folders, or playlists via drag and drop, the file picker, or command-line paths.
 - Saves preferences automatically, including skip interval (`5s`, `10s`, `15s`, `30s`), loop, autoplay, default volume, glass intensity, background blur, auto-hide delay, codec badges, and center feedback icons.
 - Checks for new versions from **Settings → Updates**. On Windows and macOS it downloads and starts the installer; on Linux it opens the release page.
 - Ships with rounded frameless windows, high-DPI scaling, an app icon, and packaging scripts for Windows, macOS, and Linux.
@@ -100,10 +101,12 @@ Run Kino:
 cargo run --release
 ```
 
-Or pass a file path on launch:
+Or pass one or more files, folders, or a playlist on launch:
 
 ```bash
 kino path/to/video.mkv
+kino path/to/track1.flac path/to/track2.flac
+kino path/to/playlist.m3u8
 ```
 
 ### Desktop Installation (macOS & Linux)
@@ -129,13 +132,15 @@ sh packaging/linux/install.sh
 | `↑` / `↓` | Volume up / down (`5%` step) |
 | `M` | Mute / Unmute |
 | `C` | Toggle subtitles on / off |
+| `P` | Toggle playlist |
+| `PageUp` / `PageDown` | Previous / next track in playlist |
 | `F` | Toggle fullscreen |
-| `O` | Open a media file |
+| `O` | Open a media file or playlist |
 | `,` | Open / close Settings |
 | `Esc` | Close Settings / popup, or exit fullscreen |
 | Click on video | Play / Pause |
 | Double-click on video | Toggle fullscreen |
-| Drag & drop | Open dropped media file |
+| Drag & drop | Open dropped media files, folders, playlists, or subtitles |
 
 ## Settings Storage
 
@@ -148,7 +153,7 @@ Kino stores preferences as a JSON file at:
 ## Known Limitations
 
 - Direct zero-copy GPU video rendering is currently enabled only on Windows. On macOS and Linux, hardware-decoded frames are transferred through memory before GPU display.
-- Playlists and image-based (bitmap) subtitle tracks are not supported yet.
+- Broadcast teletext subtitle streams are not supported yet.
 
 ## Security
 
