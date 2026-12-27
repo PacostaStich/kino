@@ -414,11 +414,6 @@ fn is_bitmap_subtitle_codec(codec: &str) -> bool {
 }
 
 #[cfg(test)]
-fn is_unsupported_subtitle_codec(codec: &str) -> bool {
-    codec == "dvb_teletext"
-}
-
-#[cfg(test)]
 pub fn parse_ffprobe_json(path: &Path, json: &str) -> Result<MediaInfo, String> {
     let parsed: FfprobeOutput =
         serde_json::from_str(json).map_err(|e| format!("Invalid ffprobe output: {e}"))?;
@@ -470,16 +465,14 @@ pub fn parse_ffprobe_json(path: &Path, json: &str) -> Result<MediaInfo, String> 
                 let sub_idx = subtitle_stream_counter;
                 subtitle_stream_counter += 1;
                 let codec = s.codec_name.unwrap_or_else(|| "unknown".into());
-                if !is_unsupported_subtitle_codec(&codec) {
-                    subtitles.push(SubtitleStreamInfo {
-                        subtitle_index: sub_idx,
-                        is_bitmap: is_bitmap_subtitle_codec(&codec),
-                        codec_name: codec,
-                        language: s.tags.as_ref().and_then(|t| t.language.clone()),
-                        title: s.tags.as_ref().and_then(|t| t.title.clone()),
-                        is_default: s.disposition.as_ref().is_some_and(|d| d.default == 1),
-                    });
-                }
+                subtitles.push(SubtitleStreamInfo {
+                    subtitle_index: sub_idx,
+                    is_bitmap: is_bitmap_subtitle_codec(&codec),
+                    codec_name: codec,
+                    language: s.tags.as_ref().and_then(|t| t.language.clone()),
+                    title: s.tags.as_ref().and_then(|t| t.title.clone()),
+                    is_default: s.disposition.as_ref().is_some_and(|d| d.default == 1),
+                });
             }
             _ => {}
         }
@@ -610,12 +603,13 @@ mod tests {
             "streams": [
                 {"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "avg_frame_rate": "24/1"},
                 {"codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle", "tags": {"language": "eng"}},
-                {"codec_type": "subtitle", "codec_name": "subrip", "disposition": {"default": 1}, "tags": {"language": "ita", "title": "Italian"}}
+                {"codec_type": "subtitle", "codec_name": "subrip", "disposition": {"default": 1}, "tags": {"language": "ita", "title": "Italian"}},
+                {"codec_type": "subtitle", "codec_name": "dvb_teletext", "tags": {"language": "fra"}}
             ],
             "format": {"format_name": "matroska", "duration": "100.0"}
         }"#;
         let info = parse_ffprobe_json(Path::new("movie.mkv"), json).unwrap();
-        assert_eq!(info.subtitles.len(), 2);
+        assert_eq!(info.subtitles.len(), 3);
         assert_eq!(info.subtitles[0].subtitle_index, 0);
         assert_eq!(info.subtitles[0].codec_name, "hdmv_pgs_subtitle");
         assert!(info.subtitles[0].is_bitmap);
@@ -625,6 +619,10 @@ mod tests {
         assert_eq!(info.subtitles[1].language.as_deref(), Some("ita"));
         assert_eq!(info.subtitles[1].title.as_deref(), Some("Italian"));
         assert!(info.subtitles[1].is_default);
+        assert_eq!(info.subtitles[2].subtitle_index, 2);
+        assert_eq!(info.subtitles[2].codec_name, "dvb_teletext");
+        assert!(!info.subtitles[2].is_bitmap);
+        assert_eq!(info.subtitles[2].language.as_deref(), Some("fra"));
     }
 
     #[test]

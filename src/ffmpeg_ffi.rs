@@ -8,6 +8,37 @@ const KINO_MAX_SUBS: usize = 32;
 pub const KINO_GPU_SLOTS: usize = 4;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KinoMacSurfaceDesc {
+    pub iosurface: *mut c_void,
+    pub width: c_int,
+    pub height: c_int,
+    pub uv_width: c_int,
+    pub uv_height: c_int,
+    pub is_10bit: c_int,
+    pub is_full_range: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KinoLinuxDmabufDesc {
+    pub width: c_int,
+    pub height: c_int,
+    pub is_10bit: c_int,
+    pub is_full_range: c_int,
+    pub y_fd: c_int,
+    pub y_fourcc: u32,
+    pub y_offset: u32,
+    pub y_pitch: u32,
+    pub y_modifier: u64,
+    pub uv_fd: c_int,
+    pub uv_fourcc: u32,
+    pub uv_offset: u32,
+    pub uv_pitch: u32,
+    pub uv_modifier: u64,
+}
+
+#[repr(C)]
 struct KinoProbeSub {
     subtitle_index: c_int,
     is_default: c_int,
@@ -126,6 +157,16 @@ extern "C" {
     fn kino_gpu_pool_release(p: *mut c_void);
     fn kino_gpu_pool_device(p: *mut c_void) -> *mut c_void;
     fn kino_gpu_pool_texture(p: *mut c_void, slot: c_int) -> *mut c_void;
+    fn kino_gpu_pool_get_macos_surface(
+        p: *mut c_void,
+        slot: c_int,
+        out: *mut KinoMacSurfaceDesc,
+    ) -> c_int;
+    fn kino_gpu_pool_get_linux_dmabuf(
+        p: *mut c_void,
+        slot: c_int,
+        out: *mut KinoLinuxDmabufDesc,
+    ) -> c_int;
 
     fn kino_audio_open(
         path: *const c_char,
@@ -443,12 +484,36 @@ impl GpuPool {
         self.interop_failed.load(Ordering::Acquire)
     }
 
+    #[allow(dead_code)]
     pub fn d3d_device(&self) -> *mut c_void {
         unsafe { kino_gpu_pool_device(self.ptr) }
     }
 
+    #[allow(dead_code)]
     pub fn d3d_texture(&self, slot: usize) -> *mut c_void {
         unsafe { kino_gpu_pool_texture(self.ptr, slot as c_int) }
+    }
+
+    #[allow(dead_code)]
+    pub fn macos_surface(&self, slot: usize) -> Option<KinoMacSurfaceDesc> {
+        let mut out: KinoMacSurfaceDesc = unsafe { std::mem::zeroed() };
+        let rc = unsafe { kino_gpu_pool_get_macos_surface(self.ptr, slot as c_int, &mut out) };
+        if rc == 0 && !out.iosurface.is_null() {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn linux_dmabuf(&self, slot: usize) -> Option<KinoLinuxDmabufDesc> {
+        let mut out: KinoLinuxDmabufDesc = unsafe { std::mem::zeroed() };
+        let rc = unsafe { kino_gpu_pool_get_linux_dmabuf(self.ptr, slot as c_int, &mut out) };
+        if rc == 0 && out.y_fd >= 0 && out.uv_fd >= 0 {
+            Some(out)
+        } else {
+            None
+        }
     }
 }
 

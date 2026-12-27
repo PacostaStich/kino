@@ -229,7 +229,10 @@ fn main() -> eframe::Result<()> {
                 })
                 .filter(|&v| v > 0)
                 .map(|v| v as u32);
-            let gpu_interop = cc.gl.is_some() && video_renderer::gpu_interop_supported();
+            let gpu_interop = cc
+                .gl
+                .as_ref()
+                .is_some_and(|gl| video_renderer::gpu_interop_supported(gl.as_ref()));
             let hwnd = extract_hwnd(cc);
             Ok(Box::new(ui::MediaPlayerApp::new(
                 &cc.egui_ctx,

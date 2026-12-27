@@ -84,8 +84,8 @@ pub enum VideoFrameData {
         buf: Vec<u8>,
         recycle: Option<SyncSender<Vec<u8>>>,
     },
-    /// Frame RGBA zero-copy già in VRAM D3D11 (condiviso con OpenGL via WGL_NV_DX_interop2).
-    GpuD3d11 {
+    /// Frame zero-copy già in VRAM (D3D11 su Windows, IOSurface su macOS, DMA-BUF su Linux).
+    Gpu {
         pool: Arc<GpuPool>,
         slot: usize,
         recycle: Option<SyncSender<usize>>,
@@ -103,7 +103,7 @@ impl VideoFrame {
     pub fn nv12_slice(&self) -> Option<&[u8]> {
         match &self.data {
             VideoFrameData::Nv12 { buf, .. } => Some(buf.as_slice()),
-            VideoFrameData::GpuD3d11 { .. } => None,
+            VideoFrameData::Gpu { .. } => None,
         }
     }
 }
@@ -119,7 +119,7 @@ impl Drop for VideoFrame {
                     }
                 }
             }
-            VideoFrameData::GpuD3d11 { slot, recycle, .. } => {
+            VideoFrameData::Gpu { slot, recycle, .. } => {
                 if let Some(tx) = recycle.take() {
                     let _ = tx.try_send(*slot);
                 }
@@ -167,7 +167,11 @@ impl VideoDecoder {
             out_h,
             cfg!(target_os = "windows"),
         );
-        let use_gpu_out = cfg!(target_os = "windows") && use_hw && enable_gpu_out;
+        let exceeds_gpu_limit = max_texture_side
+            .filter(|&l| l >= 2)
+            .is_some_and(|l| info.width.max(info.height) > l);
+        let can_zero_copy = cfg!(target_os = "windows") || !exceeds_gpu_limit;
+        let use_gpu_out = can_zero_copy && use_hw && enable_gpu_out;
         let ctx =
             VideoContext::open_shared(demux, start_secs, out_w, out_h, use_hw, use_gpu_out)?;
         Self::spawn_worker(ctx, info, out_w, out_h, start_secs, speed)
@@ -248,7 +252,7 @@ impl VideoDecoder {
                             let frame = VideoFrame {
                                 width,
                                 height,
-                                data: VideoFrameData::GpuD3d11 {
+                                data: VideoFrameData::Gpu {
                                     pool: Arc::clone(pool),
                                     slot,
                                     recycle: Some(slot_tx.clone()),

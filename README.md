@@ -41,10 +41,10 @@ Kino is a native desktop player written in Rust for local video and audio files.
 ## What it does
 
 - Runs directly in a single app window with no separate helper programs launched during playback, keeping startup quick and memory usage low.
-- Plays videos at their native resolution, including 1440p, 4K, and ultrawide files. Hardware video decoding is supported on Windows, macOS, and Linux, falls back to software automatically when unavailable, and can be turned on or off from **Settings → Playback**.
+- Plays videos at their native resolution, including 1440p, 4K, and ultrawide files. Hardware video decoding is supported on Windows, macOS, and Linux (with direct zero-copy GPU rendering on macOS and Linux when supported by the graphics driver), falls back automatically when unavailable, and can be turned on or off from **Settings → Playback**.
 - Integrates with system media controls on Windows, macOS, and Linux, including media keys, notification or lock-screen controls, track details, and cover art.
 - Opens common video and audio formats through FFmpeg, including MP4, MKV, WebM, AVI, MOV, MP3, FLAC, and WAV.
-- Supports embedded text and image-based (bitmap) subtitles (such as Blu-ray PGS, DVD, and DVB tracks), plus external `.srt`, `.vtt`, `.ass`/`.ssa`, `.sup`, and `.idx` files, with adjustable text size and drag-and-drop loading.
+- Supports embedded text, broadcast teletext, and image-based (bitmap) subtitles (such as Blu-ray PGS, DVD, and DVB tracks), plus external `.srt`, `.vtt`, `.ass`/`.ssa`, `.sup`, and `.idx` files, with adjustable text size and drag-and-drop loading.
 - Includes built-in playlists: open multiple files, entire folders, or `.m3u`, `.m3u8`, and `.pls` playlists, reorder or remove tracks, switch between shuffle and repeat modes (off, repeat all, repeat one), and save your queue as `.m3u8`.
 - Uses a dark, frameless window with translucent controls that blur the video behind them and hide while you watch.
 - Includes a dedicated audio view with animated background colors that respond to playback.
@@ -152,8 +152,7 @@ Kino stores preferences as a JSON file at:
 
 ## Known Limitations
 
-- Direct zero-copy GPU video rendering is currently enabled only on Windows. On macOS and Linux, hardware-decoded frames are transferred through memory before GPU display.
-- Broadcast teletext subtitle streams are not supported yet.
+- Direct zero-copy GPU video rendering is currently enabled on macOS and Linux (automatically falling back to memory transfer if the graphics driver does not support it). On Windows, hardware-decoded frames are transferred through memory before display for driver stability.
 
 ## Security
 

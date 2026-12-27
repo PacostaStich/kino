@@ -7,6 +7,11 @@
 #include <pthread.h>
 #endif
 
+#ifdef __APPLE__
+#include <CoreVideo/CoreVideo.h>
+#include <IOSurface/IOSurface.h>
+#endif
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +26,8 @@
 #include <libavutil/hwcontext.h>
 #ifdef _WIN32
 #include <libavutil/hwcontext_d3d11va.h>
+#elif !defined(__APPLE__)
+#include <libavutil/hwcontext_drm.h>
 #endif
 #include <libavutil/imgutils.h>
 #include <libavutil/pixdesc.h>
@@ -144,10 +151,6 @@ static int is_bitmap_subtitle_codec_id(enum AVCodecID id) {
            id == AV_CODEC_ID_XSUB;
 }
 
-static int is_unsupported_subtitle_codec_id(enum AVCodecID id) {
-    return id == AV_CODEC_ID_DVB_TELETEXT;
-}
-
 static double pick_fps(AVRational r) {
     if (r.num > 0 && r.den > 0) {
         double v = (double)r.num / (double)r.den;
@@ -231,7 +234,7 @@ static int fill_probe_result(AVFormatContext *fmt, KinoProbeResult *out, char *e
             copy_str(out->audio_codec, sizeof(out->audio_codec), avcodec_get_name(par->codec_id));
         } else if (par->codec_type == AVMEDIA_TYPE_SUBTITLE) {
             int idx = sub_stream_counter++;
-            if (!is_unsupported_subtitle_codec_id(par->codec_id) && out->subtitle_count < KINO_MAX_SUBS) {
+            if (out->subtitle_count < KINO_MAX_SUBS) {
                 KinoProbeSub *sub = &out->subtitles[out->subtitle_count++];
                 sub->subtitle_index = idx;
                 sub->is_default = (st->disposition & AV_DISPOSITION_DEFAULT) ? 1 : 0;
@@ -957,6 +960,33 @@ void kino_gpu_pool_release(KinoGpuPool *p) {
     free(p);
 }
 
+typedef struct {
+    void *iosurface;
+    int width;
+    int height;
+    int uv_width;
+    int uv_height;
+    int is_10bit;
+    int is_full_range;
+} KinoMacSurfaceDesc;
+
+typedef struct {
+    int width;
+    int height;
+    int is_10bit;
+    int is_full_range;
+    int y_fd;
+    uint32_t y_fourcc;
+    uint32_t y_offset;
+    uint32_t y_pitch;
+    uint64_t y_modifier;
+    int uv_fd;
+    uint32_t uv_fourcc;
+    uint32_t uv_offset;
+    uint32_t uv_pitch;
+    uint64_t uv_modifier;
+} KinoLinuxDmabufDesc;
+
 void *kino_gpu_pool_device(KinoGpuPool *p) {
     return p ? (void *)p->device : NULL;
 }
@@ -965,14 +995,414 @@ void *kino_gpu_pool_texture(KinoGpuPool *p, int slot) {
     if (!p || slot < 0 || slot >= KINO_GPU_SLOTS) return NULL;
     return (void *)p->rgba_tex[slot];
 }
-#else
-typedef struct { int dummy; } KinoGpuPool;
-void kino_gpu_pool_retain(KinoGpuPool *p) { (void)p; }
-void kino_gpu_pool_lock(KinoGpuPool *p) { (void)p; }
-void kino_gpu_pool_unlock(KinoGpuPool *p) { (void)p; }
-void kino_gpu_pool_release(KinoGpuPool *p) { (void)p; }
+
+int kino_gpu_pool_get_macos_surface(KinoGpuPool *p, int slot, KinoMacSurfaceDesc *out) {
+    (void)p; (void)slot; (void)out;
+    return -1;
+}
+
+int kino_gpu_pool_get_linux_dmabuf(KinoGpuPool *p, int slot, KinoLinuxDmabufDesc *out) {
+    (void)p; (void)slot; (void)out;
+    return -1;
+}
+#elif defined(__APPLE__)
+typedef struct {
+    void *iosurface;
+    int width;
+    int height;
+    int uv_width;
+    int uv_height;
+    int is_10bit;
+    int is_full_range;
+} KinoMacSurfaceDesc;
+
+typedef struct {
+    int width;
+    int height;
+    int is_10bit;
+    int is_full_range;
+    int y_fd;
+    uint32_t y_fourcc;
+    uint32_t y_offset;
+    uint32_t y_pitch;
+    uint64_t y_modifier;
+    int uv_fd;
+    uint32_t uv_fourcc;
+    uint32_t uv_offset;
+    uint32_t uv_pitch;
+    uint64_t uv_modifier;
+} KinoLinuxDmabufDesc;
+
+typedef struct {
+    AVFrame *slot_frames[KINO_GPU_SLOTS];
+    KinoMacSurfaceDesc slot_desc[KINO_GPU_SLOTS];
+    int refcount;
+    KinoMutex lock;
+} KinoGpuPool;
+
+static KinoGpuPool *kino_gpu_pool_create_macos(void) {
+    KinoGpuPool *p = (KinoGpuPool *)calloc(1, sizeof(KinoGpuPool));
+    if (!p) return NULL;
+    for (int i = 0; i < KINO_GPU_SLOTS; i++) {
+        p->slot_frames[i] = av_frame_alloc();
+        if (!p->slot_frames[i]) {
+            for (int j = 0; j < i; j++) av_frame_free(&p->slot_frames[j]);
+            free(p);
+            return NULL;
+        }
+    }
+    p->refcount = 1;
+    kino_mutex_init(&p->lock);
+    return p;
+}
+
+static int kino_gpu_pool_store_macos(KinoGpuPool *p, AVFrame *frame, int slot) {
+    if (!p || !frame || slot < 0 || slot >= KINO_GPU_SLOTS) return -1;
+    CVPixelBufferRef pixbuf = (CVPixelBufferRef)frame->data[3];
+    if (!pixbuf) return -1;
+
+    IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixbuf);
+    if (!surface || IOSurfaceGetPlaneCount(surface) < 2) return -1;
+
+    OSType pix_fmt = CVPixelBufferGetPixelFormatType(pixbuf);
+    int is_10bit = 0;
+    int is_full_range = 0;
+    if (pix_fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+        is_10bit = 0;
+        is_full_range = 0;
+    } else if (pix_fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+        is_10bit = 0;
+        is_full_range = 1;
+    } else if (pix_fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) {
+        is_10bit = 1;
+        is_full_range = 0;
+    } else if (pix_fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) {
+        is_10bit = 1;
+        is_full_range = 1;
+    } else {
+        return -1;
+    }
+
+    int y_w = (int)IOSurfaceGetWidthOfPlane(surface, 0);
+    int y_h = (int)IOSurfaceGetHeightOfPlane(surface, 0);
+    int uv_w = (int)IOSurfaceGetWidthOfPlane(surface, 1);
+    int uv_h = (int)IOSurfaceGetHeightOfPlane(surface, 1);
+    if (y_w < 2 || y_h < 2 || uv_w < 1 || uv_h < 1) return -1;
+
+    kino_mutex_lock(&p->lock);
+    av_frame_unref(p->slot_frames[slot]);
+    av_frame_move_ref(p->slot_frames[slot], frame);
+    p->slot_desc[slot].iosurface = (void *)surface;
+    p->slot_desc[slot].width = y_w;
+    p->slot_desc[slot].height = y_h;
+    p->slot_desc[slot].uv_width = uv_w;
+    p->slot_desc[slot].uv_height = uv_h;
+    p->slot_desc[slot].is_10bit = is_10bit;
+    p->slot_desc[slot].is_full_range = is_full_range;
+    kino_mutex_unlock(&p->lock);
+    return 0;
+}
+
+void kino_gpu_pool_retain(KinoGpuPool *p) {
+    if (!p) return;
+    kino_mutex_lock(&p->lock);
+    p->refcount++;
+    kino_mutex_unlock(&p->lock);
+}
+
+void kino_gpu_pool_lock(KinoGpuPool *p) {
+    if (!p) return;
+    kino_mutex_lock(&p->lock);
+}
+
+void kino_gpu_pool_unlock(KinoGpuPool *p) {
+    if (!p) return;
+    kino_mutex_unlock(&p->lock);
+}
+
+void kino_gpu_pool_release(KinoGpuPool *p) {
+    if (!p) return;
+    kino_mutex_lock(&p->lock);
+    p->refcount--;
+    int dead = (p->refcount <= 0);
+    kino_mutex_unlock(&p->lock);
+    if (!dead) return;
+
+    for (int i = 0; i < KINO_GPU_SLOTS; i++) {
+        if (p->slot_frames[i]) av_frame_free(&p->slot_frames[i]);
+    }
+    kino_mutex_destroy(&p->lock);
+    free(p);
+}
+
 void *kino_gpu_pool_device(KinoGpuPool *p) { (void)p; return NULL; }
 void *kino_gpu_pool_texture(KinoGpuPool *p, int slot) { (void)p; (void)slot; return NULL; }
+
+int kino_gpu_pool_get_macos_surface(KinoGpuPool *p, int slot, KinoMacSurfaceDesc *out) {
+    if (!p || !out || slot < 0 || slot >= KINO_GPU_SLOTS) return -1;
+    if (!p->slot_desc[slot].iosurface) return -1;
+    *out = p->slot_desc[slot];
+    return 0;
+}
+
+int kino_gpu_pool_get_linux_dmabuf(KinoGpuPool *p, int slot, KinoLinuxDmabufDesc *out) {
+    (void)p; (void)slot; (void)out;
+    return -1;
+}
+#else
+#define KINO_FOURCC(a, b, c, d) \
+    ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
+#define KINO_DRM_FORMAT_R8     KINO_FOURCC('R', '8', ' ', ' ')
+#define KINO_DRM_FORMAT_GR88   KINO_FOURCC('G', 'R', '8', '8')
+#define KINO_DRM_FORMAT_R16    KINO_FOURCC('R', '1', '6', ' ')
+#define KINO_DRM_FORMAT_GR1616 KINO_FOURCC('G', 'R', '3', '2')
+#define KINO_DRM_FORMAT_NV12   KINO_FOURCC('N', 'V', '1', '2')
+#define KINO_DRM_FORMAT_P010   KINO_FOURCC('P', '0', '1', '0')
+
+typedef struct {
+    void *iosurface;
+    int width;
+    int height;
+    int uv_width;
+    int uv_height;
+    int is_10bit;
+    int is_full_range;
+} KinoMacSurfaceDesc;
+
+typedef struct {
+    int width;
+    int height;
+    int is_10bit;
+    int is_full_range;
+    int y_fd;
+    uint32_t y_fourcc;
+    uint32_t y_offset;
+    uint32_t y_pitch;
+    uint64_t y_modifier;
+    int uv_fd;
+    uint32_t uv_fourcc;
+    uint32_t uv_offset;
+    uint32_t uv_pitch;
+    uint64_t uv_modifier;
+} KinoLinuxDmabufDesc;
+
+typedef struct {
+    AVFrame *slot_frames[KINO_GPU_SLOTS];
+    KinoLinuxDmabufDesc slot_desc[KINO_GPU_SLOTS];
+    int refcount;
+    KinoMutex lock;
+} KinoGpuPool;
+
+static KinoGpuPool *kino_gpu_pool_create_linux(void) {
+    KinoGpuPool *p = (KinoGpuPool *)calloc(1, sizeof(KinoGpuPool));
+    if (!p) return NULL;
+    for (int i = 0; i < KINO_GPU_SLOTS; i++) {
+        p->slot_frames[i] = av_frame_alloc();
+        if (!p->slot_frames[i]) {
+            for (int j = 0; j < i; j++) av_frame_free(&p->slot_frames[j]);
+            free(p);
+            return NULL;
+        }
+        p->slot_desc[i].y_fd = -1;
+        p->slot_desc[i].uv_fd = -1;
+    }
+    p->refcount = 1;
+    kino_mutex_init(&p->lock);
+    return p;
+}
+
+static int extract_drm_dmabuf_desc(
+    const AVDRMFrameDescriptor *desc,
+    int width,
+    int height,
+    int is_full_range,
+    KinoLinuxDmabufDesc *out
+) {
+    if (!desc || !out || width < 2 || height < 2) return -1;
+    if (desc->nb_objects < 1 || desc->nb_layers < 1) return -1;
+
+    memset(out, 0, sizeof(*out));
+    out->width = width;
+    out->height = height;
+    out->is_full_range = is_full_range ? 1 : 0;
+    out->y_fd = -1;
+    out->uv_fd = -1;
+
+    if (desc->nb_layers >= 2 &&
+        desc->layers[0].nb_planes >= 1 &&
+        desc->layers[1].nb_planes >= 1) {
+        uint32_t f0 = desc->layers[0].format;
+        uint32_t f1 = desc->layers[1].format;
+        if (f0 == KINO_DRM_FORMAT_R8 && f1 == KINO_DRM_FORMAT_GR88) {
+            out->is_10bit = 0;
+        } else if (f0 == KINO_DRM_FORMAT_R16 && f1 == KINO_DRM_FORMAT_GR1616) {
+            out->is_10bit = 1;
+        } else {
+            return -1;
+        }
+        const AVDRMPlaneDescriptor *py = &desc->layers[0].planes[0];
+        const AVDRMPlaneDescriptor *puv = &desc->layers[1].planes[0];
+        if (py->object_index < 0 || py->object_index >= desc->nb_objects ||
+            puv->object_index < 0 || puv->object_index >= desc->nb_objects) {
+            return -1;
+        }
+        const AVDRMObjectDescriptor *oy = &desc->objects[py->object_index];
+        const AVDRMObjectDescriptor *ouv = &desc->objects[puv->object_index];
+        if (oy->fd < 0 || ouv->fd < 0) return -1;
+
+        out->y_fd = oy->fd;
+        out->y_fourcc = f0;
+        out->y_offset = (uint32_t)py->offset;
+        out->y_pitch = (uint32_t)py->pitch;
+        out->y_modifier = oy->format_modifier;
+
+        out->uv_fd = ouv->fd;
+        out->uv_fourcc = f1;
+        out->uv_offset = (uint32_t)puv->offset;
+        out->uv_pitch = (uint32_t)puv->pitch;
+        out->uv_modifier = ouv->format_modifier;
+        return 0;
+    }
+
+    if (desc->nb_layers == 1 && desc->layers[0].nb_planes >= 2) {
+        uint32_t fmt = desc->layers[0].format;
+        uint32_t y_fourcc = 0;
+        uint32_t uv_fourcc = 0;
+        if (fmt == KINO_DRM_FORMAT_NV12) {
+            out->is_10bit = 0;
+            y_fourcc = KINO_DRM_FORMAT_R8;
+            uv_fourcc = KINO_DRM_FORMAT_GR88;
+        } else if (fmt == KINO_DRM_FORMAT_P010) {
+            out->is_10bit = 1;
+            y_fourcc = KINO_DRM_FORMAT_R16;
+            uv_fourcc = KINO_DRM_FORMAT_GR1616;
+        } else {
+            return -1;
+        }
+        const AVDRMPlaneDescriptor *py = &desc->layers[0].planes[0];
+        const AVDRMPlaneDescriptor *puv = &desc->layers[0].planes[1];
+        if (py->object_index < 0 || py->object_index >= desc->nb_objects ||
+            puv->object_index < 0 || puv->object_index >= desc->nb_objects) {
+            return -1;
+        }
+        const AVDRMObjectDescriptor *oy = &desc->objects[py->object_index];
+        const AVDRMObjectDescriptor *ouv = &desc->objects[puv->object_index];
+        if (oy->fd < 0 || ouv->fd < 0) return -1;
+
+        out->y_fd = oy->fd;
+        out->y_fourcc = y_fourcc;
+        out->y_offset = (uint32_t)py->offset;
+        out->y_pitch = (uint32_t)py->pitch;
+        out->y_modifier = oy->format_modifier;
+
+        out->uv_fd = ouv->fd;
+        out->uv_fourcc = uv_fourcc;
+        out->uv_offset = (uint32_t)puv->offset;
+        out->uv_pitch = (uint32_t)puv->pitch;
+        out->uv_modifier = ouv->format_modifier;
+        return 0;
+    }
+
+    return -1;
+}
+
+static int kino_gpu_pool_store_linux(KinoGpuPool *p, AVFrame *frame, int slot) {
+    if (!p || !frame || slot < 0 || slot >= KINO_GPU_SLOTS) return -1;
+
+    int is_full_range = (frame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
+    AVFrame *drm_frame = av_frame_alloc();
+    if (!drm_frame) return -1;
+
+    int moved_src = 0;
+    if (frame->format == AV_PIX_FMT_DRM_PRIME) {
+        av_frame_move_ref(drm_frame, frame);
+        moved_src = 1;
+    } else if (frame->format == AV_PIX_FMT_VAAPI) {
+        drm_frame->format = AV_PIX_FMT_DRM_PRIME;
+        int map_rc = av_hwframe_map(drm_frame, frame, AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT);
+        if (map_rc < 0) {
+            av_frame_unref(drm_frame);
+            drm_frame->format = AV_PIX_FMT_DRM_PRIME;
+            map_rc = av_hwframe_map(drm_frame, frame, AV_HWFRAME_MAP_READ);
+        }
+        if (map_rc < 0) {
+            av_frame_free(&drm_frame);
+            return -1;
+        }
+        drm_frame->width = frame->width;
+        drm_frame->height = frame->height;
+    } else {
+        av_frame_free(&drm_frame);
+        return -1;
+    }
+
+    const AVDRMFrameDescriptor *desc = (const AVDRMFrameDescriptor *)drm_frame->data[0];
+    KinoLinuxDmabufDesc parsed;
+    if (extract_drm_dmabuf_desc(desc, drm_frame->width, drm_frame->height, is_full_range, &parsed) < 0) {
+        if (moved_src) {
+            av_frame_move_ref(frame, drm_frame);
+        }
+        av_frame_free(&drm_frame);
+        return -1;
+    }
+
+    kino_mutex_lock(&p->lock);
+    av_frame_unref(p->slot_frames[slot]);
+    av_frame_move_ref(p->slot_frames[slot], drm_frame);
+    p->slot_desc[slot] = parsed;
+    kino_mutex_unlock(&p->lock);
+
+    av_frame_free(&drm_frame);
+    av_frame_unref(frame);
+    return 0;
+}
+
+void kino_gpu_pool_retain(KinoGpuPool *p) {
+    if (!p) return;
+    kino_mutex_lock(&p->lock);
+    p->refcount++;
+    kino_mutex_unlock(&p->lock);
+}
+
+void kino_gpu_pool_lock(KinoGpuPool *p) {
+    if (!p) return;
+    kino_mutex_lock(&p->lock);
+}
+
+void kino_gpu_pool_unlock(KinoGpuPool *p) {
+    if (!p) return;
+    kino_mutex_unlock(&p->lock);
+}
+
+void kino_gpu_pool_release(KinoGpuPool *p) {
+    if (!p) return;
+    kino_mutex_lock(&p->lock);
+    p->refcount--;
+    int dead = (p->refcount <= 0);
+    kino_mutex_unlock(&p->lock);
+    if (!dead) return;
+
+    for (int i = 0; i < KINO_GPU_SLOTS; i++) {
+        if (p->slot_frames[i]) av_frame_free(&p->slot_frames[i]);
+    }
+    kino_mutex_destroy(&p->lock);
+    free(p);
+}
+
+void *kino_gpu_pool_device(KinoGpuPool *p) { (void)p; return NULL; }
+void *kino_gpu_pool_texture(KinoGpuPool *p, int slot) { (void)p; (void)slot; return NULL; }
+
+int kino_gpu_pool_get_macos_surface(KinoGpuPool *p, int slot, KinoMacSurfaceDesc *out) {
+    (void)p; (void)slot; (void)out;
+    return -1;
+}
+
+int kino_gpu_pool_get_linux_dmabuf(KinoGpuPool *p, int slot, KinoLinuxDmabufDesc *out) {
+    if (!p || !out || slot < 0 || slot >= KINO_GPU_SLOTS) return -1;
+    if (p->slot_desc[slot].y_fd < 0 || p->slot_desc[slot].uv_fd < 0) return -1;
+    *out = p->slot_desc[slot];
+    return 0;
+}
 #endif
 
 /* ==================== VIDEO DECODER (Cross-platform HW + NV12 fallback) ==================== */
@@ -1084,7 +1514,7 @@ static int open_video_codec(KinoVideoCtx *v, const AVCodec *dec, AVCodecParamete
                 c->opaque = v;
                 c->hw_device_ctx = av_buffer_ref(hw);
                 c->get_format = get_hw_format;
-                c->extra_hw_frames = 2;
+                c->extra_hw_frames = KINO_GPU_SLOTS + 2;
                 v->hw_device_ctx = hw;
                 v->hw_device_type = dev_type;
                 v->hw_pix_fmt = pix_fmt;
@@ -1170,8 +1600,23 @@ KinoVideoCtx *kino_video_open_shared(
             v->gpu_out_enabled = 1;
         }
     }
+#elif defined(__APPLE__)
+    if (enable_gpu_out && v->hw_active && v->hw_device_ctx &&
+        v->hw_device_type == AV_HWDEVICE_TYPE_VIDEOTOOLBOX &&
+        v->hw_pix_fmt == AV_PIX_FMT_VIDEOTOOLBOX) {
+        v->gpu_pool = kino_gpu_pool_create_macos();
+        if (v->gpu_pool) {
+            v->gpu_out_enabled = 1;
+        }
+    }
 #else
-    (void)enable_gpu_out;
+    if (enable_gpu_out && v->hw_active && v->hw_device_ctx &&
+        (v->hw_pix_fmt == AV_PIX_FMT_VAAPI || v->hw_pix_fmt == AV_PIX_FMT_DRM_PRIME)) {
+        v->gpu_pool = kino_gpu_pool_create_linux();
+        if (v->gpu_pool) {
+            v->gpu_out_enabled = 1;
+        }
+    }
 #endif
 
     v->time_base = av_q2d(st->time_base);
@@ -1369,8 +1814,37 @@ int kino_video_read_frame(
                     return KINO_NEED_CPU_BUF;
                 }
             }
+#elif defined(__APPLE__)
+            if (gpu_slot >= 0 && v->gpu_out_enabled && v->gpu_pool) {
+                if (v->frame->format == AV_PIX_FMT_VIDEOTOOLBOX &&
+                    kino_gpu_pool_store_macos(v->gpu_pool, v->frame, gpu_slot) == 0) {
+                    if (out_pts) *out_pts = pts;
+                    return 2;
+                }
+                /* Fallback automatico a CPU NV12 senza perdere il frame corrente */
+                v->gpu_out_enabled = 0;
+                if (!dst_nv12) {
+                    v->has_pending_sw = 1;
+                    v->pending_sw_pts = pts;
+                    return KINO_NEED_CPU_BUF;
+                }
+            }
 #else
-            (void)gpu_slot;
+            if (gpu_slot >= 0 && v->gpu_out_enabled && v->gpu_pool) {
+                if ((v->frame->format == AV_PIX_FMT_VAAPI ||
+                     v->frame->format == AV_PIX_FMT_DRM_PRIME) &&
+                    kino_gpu_pool_store_linux(v->gpu_pool, v->frame, gpu_slot) == 0) {
+                    if (out_pts) *out_pts = pts;
+                    return 2;
+                }
+                /* Fallback automatico a CPU NV12 senza perdere il frame corrente */
+                v->gpu_out_enabled = 0;
+                if (!dst_nv12) {
+                    v->has_pending_sw = 1;
+                    v->pending_sw_pts = pts;
+                    return KINO_NEED_CPU_BUF;
+                }
+            }
 #endif
 
             if (!dst_nv12) {
@@ -1689,6 +2163,206 @@ static const char *extract_ass_rect_text(const char *ass) {
     return (commas == 8) ? p : ass;
 }
 
+static uint8_t ttx_bit_reverse(uint8_t b) {
+    b = (uint8_t)(((b & 0xF0u) >> 4) | ((b & 0x0Fu) << 4));
+    b = (uint8_t)(((b & 0xCCu) >> 2) | ((b & 0x33u) << 2));
+    b = (uint8_t)(((b & 0xAAu) >> 1) | ((b & 0x55u) << 1));
+    return b;
+}
+
+static int ttx_popcount8(uint8_t x) {
+    int c = 0;
+    while (x) {
+        c += (x & 1u);
+        x >>= 1;
+    }
+    return c;
+}
+
+static int ttx_hamming_8_4(uint8_t wire_byte) {
+    /* ETS 300 706 Table 12 (LSB-first transmission order) */
+    static const uint8_t K_HAMMING[16] = {
+        0x15, 0x02, 0x49, 0x5E, 0x64, 0x73, 0x38, 0x2F,
+        0xD0, 0xC7, 0x8C, 0x9B, 0xA1, 0xB6, 0xFD, 0xEA
+    };
+    for (int i = 0; i < 16; i++) {
+        if (ttx_popcount8((uint8_t)(wire_byte ^ K_HAMMING[i])) <= 1) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+#define KINO_TTX_ROWS 24
+#define KINO_TTX_COLS 40
+
+typedef struct {
+    int active;
+    int is_subtitle;
+    int page_num;
+    double start_pts;
+    char rows[KINO_TTX_ROWS][KINO_TTX_COLS + 1];
+    int row_has_text[KINO_TTX_ROWS];
+} KinoTtxMag;
+
+static void ttx_mag_reset(KinoTtxMag *m) {
+    memset(m, 0, sizeof(*m));
+}
+
+static void ttx_mag_flush(
+    KinoTtxMag *m,
+    double end_pts,
+    KinoSubCallback cb,
+    void *user_data
+) {
+    if (!m->active || !m->is_subtitle) {
+        m->active = 0;
+        return;
+    }
+    char out[2048];
+    size_t len = 0;
+    for (int r = 1; r < KINO_TTX_ROWS; r++) {
+        if (!m->row_has_text[r]) continue;
+        const char *line = m->rows[r];
+        size_t l = strlen(line);
+        while (l > 0 && line[l - 1] == ' ') l--;
+        size_t s = 0;
+        while (s < l && line[s] == ' ') s++;
+        if (s >= l) continue;
+        if (len > 0 && len + 1 < sizeof(out)) {
+            out[len++] = '\n';
+        }
+        size_t take = l - s;
+        if (len + take >= sizeof(out)) take = sizeof(out) - 1 - len;
+        if (take > 0) {
+            memcpy(out + len, line + s, take);
+            len += take;
+        }
+    }
+    out[len] = '\0';
+    if (len > 0) {
+        double start = m->start_pts < 0.0 ? 0.0 : m->start_pts;
+        double end = end_pts > start + 0.05 ? end_pts : start + 3.0;
+        cb(start, end, out, user_data);
+    }
+    m->active = 0;
+}
+
+static void ttx_decode_row(const uint8_t *payload, char out_row[KINO_TTX_COLS + 1]) {
+    int last_space = 1;
+    int pos = 0;
+    for (int i = 0; i < KINO_TTX_COLS; i++) {
+        uint8_t ch = (uint8_t)(ttx_bit_reverse(payload[i]) & 0x7Fu);
+        if (ch < 0x20u || ch == 0x7Fu) {
+            if (!last_space && pos < KINO_TTX_COLS) {
+                out_row[pos++] = ' ';
+                last_space = 1;
+            }
+        } else {
+            if (pos < KINO_TTX_COLS) {
+                out_row[pos++] = (char)ch;
+                last_space = (ch == ' ');
+            }
+        }
+    }
+    while (pos > 0 && out_row[pos - 1] == ' ') pos--;
+    out_row[pos] = '\0';
+}
+
+static int kino_extract_teletext_fallback(
+    AVFormatContext *fmt,
+    AVStream *st,
+    int stream_idx,
+    KinoSubCallback cb,
+    void *user_data
+) {
+    AVPacket *pkt = av_packet_alloc();
+    if (!pkt) return -1;
+
+    KinoTtxMag mags[8];
+    for (int i = 0; i < 8; i++) ttx_mag_reset(&mags[i]);
+
+    double time_base = av_q2d(st->time_base);
+    double last_pts = 0.0;
+
+    while (av_read_frame(fmt, pkt) >= 0) {
+        if (pkt->stream_index != stream_idx || !pkt->data || pkt->size < 1) {
+            av_packet_unref(pkt);
+            continue;
+        }
+        double pts = (pkt->pts != AV_NOPTS_VALUE)
+            ? (double)pkt->pts * time_base
+            : ((pkt->dts != AV_NOPTS_VALUE) ? (double)pkt->dts * time_base : last_pts);
+        if (pts < 0.0) pts = 0.0;
+        last_pts = pts;
+
+        const uint8_t *buf = pkt->data;
+        int sz = pkt->size;
+        uint8_t data_id = buf[0];
+        if (data_id < 0x10u || data_id > 0x1Fu) {
+            av_packet_unref(pkt);
+            continue;
+        }
+
+        int off = 1;
+        while (off + 2 <= sz) {
+            uint8_t unit_id = buf[off];
+            uint8_t unit_len = buf[off + 1];
+            off += 2;
+            if (off + unit_len > sz) break;
+            if ((unit_id == 0x02u || unit_id == 0x03u) && unit_len == 0x2Cu) {
+                const uint8_t *unit = buf + off;
+                uint8_t framing = unit[1];
+                if (framing == 0xE4u) {
+                    int mrag0 = ttx_hamming_8_4(unit[2]);
+                    int mrag1 = ttx_hamming_8_4(unit[3]);
+                    if (mrag0 >= 0 && mrag1 >= 0) {
+                        int mag = mrag0 & 0x07;
+                        int pkt_num = ((mrag0 >> 3) & 0x01) | (mrag1 << 1);
+                        KinoTtxMag *m = &mags[mag];
+
+                        if (pkt_num == 0) {
+                            int pu = ttx_hamming_8_4(unit[4]);
+                            int pt = ttx_hamming_8_4(unit[5]);
+                            int c_sub = ttx_hamming_8_4(unit[7]);
+                            int c_mid = ttx_hamming_8_4(unit[9]);
+                            if (pu >= 0 && pt >= 0) {
+                                ttx_mag_flush(m, pts, cb, user_data);
+                                int page_units = pu;
+                                int page_tens = pt;
+                                int page_num = page_tens * 16 + page_units;
+                                int erase = (c_sub >= 0) ? ((c_sub >> 3) & 1) : 0;
+                                int is_sub = (c_mid >= 0) ? ((c_mid >> 1) & 1) : 0;
+                                if (unit_id == 0x03u) is_sub = 1;
+                                (void)erase;
+                                if (page_num != 0xFF) {
+                                    ttx_mag_reset(m);
+                                    m->active = 1;
+                                    m->is_subtitle = is_sub;
+                                    m->page_num = page_num;
+                                    m->start_pts = pts;
+                                }
+                            }
+                        } else if (pkt_num >= 1 && pkt_num < KINO_TTX_ROWS && m->active && m->is_subtitle) {
+                            ttx_decode_row(unit + 4, m->rows[pkt_num]);
+                            m->row_has_text[pkt_num] = (m->rows[pkt_num][0] != '\0');
+                        }
+                    }
+                }
+            }
+            off += unit_len;
+        }
+        av_packet_unref(pkt);
+    }
+
+    for (int i = 0; i < 8; i++) {
+        ttx_mag_flush(&mags[i], last_pts + 3.0, cb, user_data);
+    }
+
+    av_packet_free(&pkt);
+    return 0;
+}
+
 int kino_extract_subtitles(
     const char *path,
     int subtitle_index,
@@ -1742,18 +2416,37 @@ int kino_extract_subtitles(
     }
 
     AVStream *st = fmt->streams[stream_idx];
+    int is_teletext = (st->codecpar->codec_id == AV_CODEC_ID_DVB_TELETEXT);
     const AVCodec *dec = avcodec_find_decoder(st->codecpar->codec_id);
     if (!dec) {
+        if (is_teletext) {
+            int rc = kino_extract_teletext_fallback(fmt, st, stream_idx, cb, user_data);
+            avformat_close_input(&fmt);
+            return rc;
+        }
         copy_str(err_buf, (size_t)err_len, "Unsupported subtitle codec");
         avformat_close_input(&fmt);
         return -1;
     }
 
+    AVDictionary *opts = NULL;
+    if (is_teletext) {
+        av_dict_set(&opts, "txt_format", "text", 0);
+        av_dict_set(&opts, "txt_page", "subtitle", 0);
+    }
+
     AVCodecContext *codec = avcodec_alloc_context3(dec);
-    if (!codec || avcodec_parameters_to_context(codec, st->codecpar) < 0 ||
-        avcodec_open2(codec, dec, NULL) < 0) {
-        copy_str(err_buf, (size_t)err_len, "Failed to open subtitle decoder");
+    int opened = (codec && avcodec_parameters_to_context(codec, st->codecpar) >= 0 &&
+                  avcodec_open2(codec, dec, opts ? &opts : NULL) >= 0);
+    av_dict_free(&opts);
+    if (!opened) {
         if (codec) avcodec_free_context(&codec);
+        if (is_teletext) {
+            int rc = kino_extract_teletext_fallback(fmt, st, stream_idx, cb, user_data);
+            avformat_close_input(&fmt);
+            return rc;
+        }
+        copy_str(err_buf, (size_t)err_len, "Failed to open subtitle decoder");
         avformat_close_input(&fmt);
         return -1;
     }

@@ -1,9 +1,7 @@
-#[cfg(target_os = "windows")]
 use crate::ffmpeg_ffi::{GpuPool, KINO_GPU_SLOTS};
-#[cfg(target_os = "windows")]
-use std::sync::Arc;
 use crate::video::{VideoFrame, VideoFrameData};
 use eframe::glow::{self, HasContext};
+use std::sync::Arc;
 
 const VERT_SRC: &str = r#"#version 330 core
 out vec2 v_uv;
@@ -20,9 +18,39 @@ in vec2 v_uv;
 out vec4 frag_color;
 uniform sampler2D u_tex_y;
 uniform sampler2D u_tex_uv;
+uniform int u_full_range;
 void main() {
-    float y = (texture(u_tex_y, v_uv).r - 16.0 / 255.0) * (255.0 / 219.0);
-    vec2 uv = (texture(u_tex_uv, v_uv).rg - vec2(128.0 / 255.0)) * (255.0 / 224.0);
+    float raw_y = texture(u_tex_y, v_uv).r;
+    vec2 raw_uv = texture(u_tex_uv, v_uv).rg;
+    float y = (u_full_range != 0) ? raw_y : (raw_y - 16.0 / 255.0) * (255.0 / 219.0);
+    vec2 uv = (u_full_range != 0)
+        ? (raw_uv - vec2(128.0 / 255.0))
+        : (raw_uv - vec2(128.0 / 255.0)) * (255.0 / 224.0);
+    vec3 rgb = vec3(
+        y + 1.5748 * uv.y,
+        y - 0.1873 * uv.x - 0.4681 * uv.y,
+        y + 1.8556 * uv.x
+    );
+    frag_color = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+}
+"#;
+
+#[cfg(target_os = "macos")]
+const FRAG_NV12_RECT_SRC: &str = r#"#version 330 core
+in vec2 v_uv;
+out vec4 frag_color;
+uniform sampler2DRect u_tex_y;
+uniform sampler2DRect u_tex_uv;
+uniform vec2 u_size_y;
+uniform vec2 u_size_uv;
+uniform int u_full_range;
+void main() {
+    float raw_y = texture(u_tex_y, v_uv * u_size_y).r;
+    vec2 raw_uv = texture(u_tex_uv, v_uv * u_size_uv).rg;
+    float y = (u_full_range != 0) ? raw_y : (raw_y - 16.0 / 255.0) * (255.0 / 219.0);
+    vec2 uv = (u_full_range != 0)
+        ? (raw_uv - vec2(128.0 / 255.0))
+        : (raw_uv - vec2(128.0 / 255.0)) * (255.0 / 224.0);
     vec3 rgb = vec3(
         y + 1.5748 * uv.y,
         y - 0.1873 * uv.x - 0.4681 * uv.y,
@@ -137,11 +165,276 @@ mod wgl_interop {
 #[cfg(not(target_os = "windows"))]
 mod wgl_interop {}
 
-pub fn gpu_interop_supported() -> bool {
-    // Disabilitato: WGL_NV_DX_interop2 + D3D11VA VideoProcessorBlt provoca access
-    // violation (0xc0000005) in nvwgf2umx.dll e freeze 4K sui driver NVIDIA.
-    // Su Windows usiamo D3D11VA copy-back su NV12 (zero texture RGBA 4K extra in VRAM).
-    false
+#[cfg(target_os = "macos")]
+mod cgl_interop {
+    use core::ffi::c_void;
+
+    pub const GL_TEXTURE_RECTANGLE: u32 = 0x84F5;
+    pub const GL_R8: u32 = 0x8229;
+    pub const GL_RG8: u32 = 0x822B;
+    pub const GL_R16: u32 = 0x822A;
+    pub const GL_RG16: u32 = 0x822C;
+    pub const GL_RED: u32 = 0x1903;
+    pub const GL_RG: u32 = 0x8227;
+    pub const GL_UNSIGNED_BYTE: u32 = 0x1401;
+    pub const GL_UNSIGNED_SHORT: u32 = 0x1403;
+
+    #[link(name = "OpenGL", kind = "framework")]
+    extern "C" {
+        fn CGLGetCurrentContext() -> *mut c_void;
+        fn CGLTexImageIOSurface2D(
+            ctx: *mut c_void,
+            target: u32,
+            internal_format: u32,
+            width: i32,
+            height: i32,
+            format: u32,
+            ty: u32,
+            io_surface: *mut c_void,
+            plane: u32,
+        ) -> i32;
+    }
+
+    pub fn is_supported() -> bool {
+        unsafe { !CGLGetCurrentContext().is_null() }
+    }
+
+    pub unsafe fn bind_iosurface_plane(
+        io_surface: *mut c_void,
+        plane: u32,
+        internal_format: u32,
+        width: i32,
+        height: i32,
+        format: u32,
+        ty: u32,
+    ) -> bool {
+        let ctx = CGLGetCurrentContext();
+        if ctx.is_null() || io_surface.is_null() {
+            return false;
+        }
+        CGLTexImageIOSurface2D(
+            ctx,
+            GL_TEXTURE_RECTANGLE,
+            internal_format,
+            width,
+            height,
+            format,
+            ty,
+            io_surface,
+            plane,
+        ) == 0
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod egl_interop {
+    use core::ffi::{c_char, c_int, c_void, CStr};
+    use eframe::glow::{self, HasContext};
+    use std::sync::OnceLock;
+
+    const RTLD_LAZY: c_int = 1;
+    const RTLD_LOCAL: c_int = 0;
+
+    const EGL_NONE: i32 = 0x3038;
+    const EGL_EXTENSIONS: i32 = 0x3055;
+    const EGL_HEIGHT: i32 = 0x3056;
+    const EGL_WIDTH: i32 = 0x3057;
+    const EGL_LINUX_DMA_BUF_EXT: u32 = 0x3270;
+    const EGL_LINUX_DRM_FOURCC_EXT: i32 = 0x3271;
+    const EGL_DMA_BUF_PLANE0_FD_EXT: i32 = 0x3272;
+    const EGL_DMA_BUF_PLANE0_OFFSET_EXT: i32 = 0x3273;
+    const EGL_DMA_BUF_PLANE0_PITCH_EXT: i32 = 0x3274;
+    const EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT: i32 = 0x3443;
+    const EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT: i32 = 0x3444;
+    const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
+    type FnEglGetCurrentDisplay = unsafe extern "C" fn() -> *mut c_void;
+    type FnEglQueryString = unsafe extern "C" fn(*mut c_void, i32) -> *const c_char;
+    type FnEglGetProcAddress = unsafe extern "C" fn(*const c_char) -> *const c_void;
+    type FnEglCreateImageKHR = unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        *mut c_void,
+        *const i32,
+    ) -> *mut c_void;
+    type FnEglDestroyImageKHR = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32;
+    type FnGlEglImageTargetTexture2DOES = unsafe extern "C" fn(u32, *mut c_void);
+
+    #[link(name = "dl")]
+    extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    fn egl_lib_handle() -> *mut c_void {
+        static HANDLE: OnceLock<usize> = OnceLock::new();
+        *HANDLE.get_or_init(|| unsafe {
+            let mut h = dlopen(b"libEGL.so.1\0".as_ptr().cast(), RTLD_LAZY | RTLD_LOCAL);
+            if h.is_null() {
+                h = dlopen(b"libEGL.so\0".as_ptr().cast(), RTLD_LAZY | RTLD_LOCAL);
+            }
+            h as usize
+        }) as *mut c_void
+    }
+
+    fn has_extension(exts: &str, name: &str) -> bool {
+        exts.split_whitespace().any(|e| e == name)
+    }
+
+    pub struct EglFns {
+        get_current_display: FnEglGetCurrentDisplay,
+        create_image_khr: FnEglCreateImageKHR,
+        destroy_image_khr: FnEglDestroyImageKHR,
+        egl_image_target_texture_2d_oes: FnGlEglImageTargetTexture2DOES,
+        has_modifiers: bool,
+    }
+
+    unsafe impl Send for EglFns {}
+
+    impl EglFns {
+        pub fn load(gl: &glow::Context) -> Option<Self> {
+            if !gl.supported_extensions().contains("GL_OES_EGL_image") {
+                return None;
+            }
+            let lib = egl_lib_handle();
+            if lib.is_null() {
+                return None;
+            }
+            unsafe {
+                let p_get_dpy = dlsym(lib, b"eglGetCurrentDisplay\0".as_ptr().cast());
+                let p_query = dlsym(lib, b"eglQueryString\0".as_ptr().cast());
+                let p_gpa = dlsym(lib, b"eglGetProcAddress\0".as_ptr().cast());
+                if p_get_dpy.is_null() || p_query.is_null() || p_gpa.is_null() {
+                    return None;
+                }
+                let get_current_display: FnEglGetCurrentDisplay = std::mem::transmute(p_get_dpy);
+                let query_string: FnEglQueryString = std::mem::transmute(p_query);
+                let get_proc_address: FnEglGetProcAddress = std::mem::transmute(p_gpa);
+
+                let dpy = get_current_display();
+                if dpy.is_null() {
+                    return None;
+                }
+                let exts_ptr = query_string(dpy, EGL_EXTENSIONS);
+                if exts_ptr.is_null() {
+                    return None;
+                }
+                let exts = CStr::from_ptr(exts_ptr).to_string_lossy();
+                if !has_extension(&exts, "EGL_EXT_image_dma_buf_import") {
+                    return None;
+                }
+                let has_modifiers =
+                    has_extension(&exts, "EGL_EXT_image_dma_buf_import_modifiers");
+
+                let p_create = get_proc_address(b"eglCreateImageKHR\0".as_ptr().cast());
+                let p_destroy = get_proc_address(b"eglDestroyImageKHR\0".as_ptr().cast());
+                let p_target =
+                    get_proc_address(b"glEGLImageTargetTexture2DOES\0".as_ptr().cast());
+                if p_create.is_null() || p_destroy.is_null() || p_target.is_null() {
+                    return None;
+                }
+
+                Some(Self {
+                    get_current_display,
+                    create_image_khr: std::mem::transmute(p_create),
+                    destroy_image_khr: std::mem::transmute(p_destroy),
+                    egl_image_target_texture_2d_oes: std::mem::transmute(p_target),
+                    has_modifiers,
+                })
+            }
+        }
+
+        pub unsafe fn current_display(&self) -> *mut c_void {
+            (self.get_current_display)()
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe fn create_dmabuf_image(
+            &self,
+            dpy: *mut c_void,
+            width: i32,
+            height: i32,
+            fourcc: u32,
+            fd: i32,
+            offset: u32,
+            pitch: u32,
+            modifier: u64,
+        ) -> *mut c_void {
+            let mut attribs = [0i32; 20];
+            let mut n = 0usize;
+            attribs[n] = EGL_WIDTH;
+            attribs[n + 1] = width;
+            n += 2;
+            attribs[n] = EGL_HEIGHT;
+            attribs[n + 1] = height;
+            n += 2;
+            attribs[n] = EGL_LINUX_DRM_FOURCC_EXT;
+            attribs[n + 1] = fourcc as i32;
+            n += 2;
+            attribs[n] = EGL_DMA_BUF_PLANE0_FD_EXT;
+            attribs[n + 1] = fd;
+            n += 2;
+            attribs[n] = EGL_DMA_BUF_PLANE0_OFFSET_EXT;
+            attribs[n + 1] = offset as i32;
+            n += 2;
+            attribs[n] = EGL_DMA_BUF_PLANE0_PITCH_EXT;
+            attribs[n + 1] = pitch as i32;
+            n += 2;
+            if self.has_modifiers && modifier != DRM_FORMAT_MOD_INVALID {
+                attribs[n] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT;
+                attribs[n + 1] = (modifier & 0xffff_ffff) as i32;
+                n += 2;
+                attribs[n] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT;
+                attribs[n + 1] = (modifier >> 32) as i32;
+                n += 2;
+            }
+            attribs[n] = EGL_NONE;
+
+            (self.create_image_khr)(
+                dpy,
+                core::ptr::null_mut(),
+                EGL_LINUX_DMA_BUF_EXT,
+                core::ptr::null_mut(),
+                attribs.as_ptr(),
+            )
+        }
+
+        pub unsafe fn destroy_image(&self, dpy: *mut c_void, img: *mut c_void) {
+            if !dpy.is_null() && !img.is_null() {
+                let _ = (self.destroy_image_khr)(dpy, img);
+            }
+        }
+
+        pub unsafe fn bind_image_to_texture_2d(&self, img: *mut c_void) {
+            (self.egl_image_target_texture_2d_oes)(glow::TEXTURE_2D, img);
+        }
+    }
+}
+
+pub fn gpu_interop_supported(gl: &glow::Context) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = gl;
+        // Disabilitato: WGL_NV_DX_interop2 + D3D11VA VideoProcessorBlt provoca access
+        // violation (0xc0000005) in nvwgf2umx.dll e freeze 4K sui driver NVIDIA.
+        // Su Windows usiamo D3D11VA copy-back su NV12 (zero texture RGBA 4K extra in VRAM).
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = gl;
+        cgl_interop::is_supported()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        egl_interop::EglFns::load(gl).is_some()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = gl;
+        false
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -190,17 +483,40 @@ struct GlResources {
     tex_uv: glow::Texture,
     loc_y: Option<glow::UniformLocation>,
     loc_uv: Option<glow::UniformLocation>,
+    loc_full_range: Option<glow::UniformLocation>,
+    #[allow(dead_code)]
     loc_rgba: Option<glow::UniformLocation>,
     tex_width: usize,
     tex_height: usize,
     #[cfg(target_os = "windows")]
     gpu_interop: Option<GpuInteropState>,
+    #[cfg(target_os = "macos")]
+    nv12_rect_program: Option<glow::Program>,
+    #[cfg(target_os = "macos")]
+    loc_rect_y: Option<glow::UniformLocation>,
+    #[cfg(target_os = "macos")]
+    loc_rect_uv: Option<glow::UniformLocation>,
+    #[cfg(target_os = "macos")]
+    loc_rect_size_y: Option<glow::UniformLocation>,
+    #[cfg(target_os = "macos")]
+    loc_rect_size_uv: Option<glow::UniformLocation>,
+    #[cfg(target_os = "macos")]
+    loc_rect_full_range: Option<glow::UniformLocation>,
+    #[cfg(target_os = "macos")]
+    macos_tex_y: Option<glow::Texture>,
+    #[cfg(target_os = "macos")]
+    macos_tex_uv: Option<glow::Texture>,
+    #[cfg(target_os = "linux")]
+    egl_fns: Option<egl_interop::EglFns>,
+    #[cfg(target_os = "linux")]
+    linux_tex_y: Option<glow::Texture>,
+    #[cfg(target_os = "linux")]
+    linux_tex_uv: Option<glow::Texture>,
 }
 
 enum ActiveMode {
     None,
     Nv12,
-    #[cfg(target_os = "windows")]
     Gpu(VideoFrame),
 }
 
@@ -364,11 +680,8 @@ impl Nv12GlRenderer {
                         self.active = ActiveMode::Nv12;
                     }
                 }
-                VideoFrameData::GpuD3d11 { .. } => {
-                    #[cfg(target_os = "windows")]
-                    {
-                        self.active = ActiveMode::Gpu(frame);
-                    }
+                VideoFrameData::Gpu { .. } => {
+                    self.active = ActiveMode::Gpu(frame);
                 }
             }
         }
@@ -387,6 +700,9 @@ impl Nv12GlRenderer {
                 if let Some(loc) = &res.loc_uv {
                     gl.uniform_1_i32(Some(loc), 1);
                 }
+                if let Some(loc) = &res.loc_full_range {
+                    gl.uniform_1_i32(Some(loc), 0);
+                }
                 gl.bind_vertex_array(Some(res.vao));
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 gl.bind_vertex_array(None);
@@ -395,10 +711,23 @@ impl Nv12GlRenderer {
                 gl.bind_texture(glow::TEXTURE_2D, None);
                 gl.use_program(None);
             },
-            #[cfg(target_os = "windows")]
             ActiveMode::Gpu(frame) => {
-                if let VideoFrameData::GpuD3d11 { pool, slot, .. } = &frame.data {
+                if let VideoFrameData::Gpu { pool, slot, .. } = &frame.data {
+                    #[cfg(target_os = "windows")]
                     paint_gpu_d3d11(gl, res, pool, *slot);
+                    #[cfg(target_os = "macos")]
+                    paint_gpu_macos(gl, res, pool, *slot);
+                    #[cfg(target_os = "linux")]
+                    paint_gpu_linux(gl, res, pool, *slot);
+                    #[cfg(not(any(
+                        target_os = "windows",
+                        target_os = "macos",
+                        target_os = "linux"
+                    )))]
+                    {
+                        let _ = (res, slot);
+                        pool.mark_interop_failed();
+                    }
                 }
             }
         }
@@ -413,6 +742,28 @@ impl Nv12GlRenderer {
             }
             self.active = ActiveMode::None;
             unsafe {
+                #[cfg(target_os = "macos")]
+                {
+                    if let Some(tex) = res.macos_tex_y.take() {
+                        gl.delete_texture(tex);
+                    }
+                    if let Some(tex) = res.macos_tex_uv.take() {
+                        gl.delete_texture(tex);
+                    }
+                    if let Some(prog) = res.nv12_rect_program.take() {
+                        gl.delete_program(prog);
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    if let Some(tex) = res.linux_tex_y.take() {
+                        gl.delete_texture(tex);
+                    }
+                    if let Some(tex) = res.linux_tex_uv.take() {
+                        gl.delete_texture(tex);
+                    }
+                    res.egl_fns = None;
+                }
                 gl.delete_texture(res.tex_y);
                 gl.delete_texture(res.tex_uv);
                 gl.delete_vertex_array(res.vao);
@@ -536,6 +887,186 @@ fn paint_gpu_d3d11(gl: &glow::Context, res: &mut GlResources, pool: &Arc<GpuPool
     }
 }
 
+#[cfg(target_os = "macos")]
+fn paint_gpu_macos(gl: &glow::Context, res: &mut GlResources, pool: &Arc<GpuPool>, slot: usize) {
+    if slot >= KINO_GPU_SLOTS {
+        return;
+    }
+    let (Some(prog), Some(tex_y), Some(tex_uv)) =
+        (res.nv12_rect_program, res.macos_tex_y, res.macos_tex_uv)
+    else {
+        pool.mark_interop_failed();
+        return;
+    };
+
+    let _guard = pool.lock();
+    let Some(desc) = pool.macos_surface(slot) else {
+        return;
+    };
+
+    let (internal_y, internal_uv, pixel_ty) = if desc.is_10bit != 0 {
+        (
+            cgl_interop::GL_R16,
+            cgl_interop::GL_RG16,
+            cgl_interop::GL_UNSIGNED_SHORT,
+        )
+    } else {
+        (
+            cgl_interop::GL_R8,
+            cgl_interop::GL_RG8,
+            cgl_interop::GL_UNSIGNED_BYTE,
+        )
+    };
+
+    unsafe {
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(cgl_interop::GL_TEXTURE_RECTANGLE, Some(tex_y));
+        if !cgl_interop::bind_iosurface_plane(
+            desc.iosurface,
+            0,
+            internal_y,
+            desc.width,
+            desc.height,
+            cgl_interop::GL_RED,
+            pixel_ty,
+        ) {
+            gl.bind_texture(cgl_interop::GL_TEXTURE_RECTANGLE, None);
+            pool.mark_interop_failed();
+            return;
+        }
+
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(cgl_interop::GL_TEXTURE_RECTANGLE, Some(tex_uv));
+        if !cgl_interop::bind_iosurface_plane(
+            desc.iosurface,
+            1,
+            internal_uv,
+            desc.uv_width,
+            desc.uv_height,
+            cgl_interop::GL_RG,
+            pixel_ty,
+        ) {
+            gl.bind_texture(cgl_interop::GL_TEXTURE_RECTANGLE, None);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(cgl_interop::GL_TEXTURE_RECTANGLE, None);
+            pool.mark_interop_failed();
+            return;
+        }
+
+        gl.use_program(Some(prog));
+        if let Some(loc) = &res.loc_rect_y {
+            gl.uniform_1_i32(Some(loc), 0);
+        }
+        if let Some(loc) = &res.loc_rect_uv {
+            gl.uniform_1_i32(Some(loc), 1);
+        }
+        if let Some(loc) = &res.loc_rect_size_y {
+            gl.uniform_2_f32(Some(loc), desc.width as f32, desc.height as f32);
+        }
+        if let Some(loc) = &res.loc_rect_size_uv {
+            gl.uniform_2_f32(Some(loc), desc.uv_width as f32, desc.uv_height as f32);
+        }
+        if let Some(loc) = &res.loc_rect_full_range {
+            gl.uniform_1_i32(Some(loc), desc.is_full_range);
+        }
+        gl.bind_vertex_array(Some(res.vao));
+        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+        gl.bind_vertex_array(None);
+        gl.bind_texture(cgl_interop::GL_TEXTURE_RECTANGLE, None);
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(cgl_interop::GL_TEXTURE_RECTANGLE, None);
+        gl.use_program(None);
+        gl.flush();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn paint_gpu_linux(gl: &glow::Context, res: &mut GlResources, pool: &Arc<GpuPool>, slot: usize) {
+    if slot >= KINO_GPU_SLOTS {
+        return;
+    }
+    let (Some(fns), Some(tex_y), Some(tex_uv)) =
+        (res.egl_fns.as_ref(), res.linux_tex_y, res.linux_tex_uv)
+    else {
+        pool.mark_interop_failed();
+        return;
+    };
+
+    let _guard = pool.lock();
+    let Some(desc) = pool.linux_dmabuf(slot) else {
+        return;
+    };
+
+    unsafe {
+        let dpy = fns.current_display();
+        if dpy.is_null() {
+            pool.mark_interop_failed();
+            return;
+        }
+
+        let img_y = fns.create_dmabuf_image(
+            dpy,
+            desc.width,
+            desc.height,
+            desc.y_fourcc,
+            desc.y_fd,
+            desc.y_offset,
+            desc.y_pitch,
+            desc.y_modifier,
+        );
+        if img_y.is_null() {
+            pool.mark_interop_failed();
+            return;
+        }
+
+        let img_uv = fns.create_dmabuf_image(
+            dpy,
+            (desc.width / 2).max(1),
+            (desc.height / 2).max(1),
+            desc.uv_fourcc,
+            desc.uv_fd,
+            desc.uv_offset,
+            desc.uv_pitch,
+            desc.uv_modifier,
+        );
+        if img_uv.is_null() {
+            fns.destroy_image(dpy, img_y);
+            pool.mark_interop_failed();
+            return;
+        }
+
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex_y));
+        fns.bind_image_to_texture_2d(img_y);
+
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex_uv));
+        fns.bind_image_to_texture_2d(img_uv);
+
+        gl.use_program(Some(res.nv12_program));
+        if let Some(loc) = &res.loc_y {
+            gl.uniform_1_i32(Some(loc), 0);
+        }
+        if let Some(loc) = &res.loc_uv {
+            gl.uniform_1_i32(Some(loc), 1);
+        }
+        if let Some(loc) = &res.loc_full_range {
+            gl.uniform_1_i32(Some(loc), desc.is_full_range);
+        }
+        gl.bind_vertex_array(Some(res.vao));
+        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+        gl.bind_vertex_array(None);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.use_program(None);
+        gl.flush();
+
+        fns.destroy_image(dpy, img_uv);
+        fns.destroy_image(dpy, img_y);
+    }
+}
+
 fn init_gl_resources(gl: &glow::Context) -> Option<GlResources> {
     unsafe {
         let nv12_program = link_program(gl, VERT_SRC, FRAG_NV12_SRC)?;
@@ -549,7 +1080,40 @@ fn init_gl_resources(gl: &glow::Context) -> Option<GlResources> {
         let tex_uv = create_linear_texture(gl)?;
         let loc_y = gl.get_uniform_location(nv12_program, "u_tex_y");
         let loc_uv = gl.get_uniform_location(nv12_program, "u_tex_uv");
+        let loc_full_range = gl.get_uniform_location(nv12_program, "u_full_range");
         let loc_rgba = gl.get_uniform_location(rgba_program, "u_tex_rgba");
+
+        #[cfg(target_os = "macos")]
+        let (
+            nv12_rect_program,
+            loc_rect_y,
+            loc_rect_uv,
+            loc_rect_size_y,
+            loc_rect_size_uv,
+            loc_rect_full_range,
+            macos_tex_y,
+            macos_tex_uv,
+        ) = {
+            let prog = link_program(gl, VERT_SRC, FRAG_NV12_RECT_SRC);
+            let loc_ry = prog.and_then(|p| gl.get_uniform_location(p, "u_tex_y"));
+            let loc_ruv = prog.and_then(|p| gl.get_uniform_location(p, "u_tex_uv"));
+            let loc_sy = prog.and_then(|p| gl.get_uniform_location(p, "u_size_y"));
+            let loc_suv = prog.and_then(|p| gl.get_uniform_location(p, "u_size_uv"));
+            let loc_fr = prog.and_then(|p| gl.get_uniform_location(p, "u_full_range"));
+            let ty = create_rect_linear_texture(gl);
+            let tuv = create_rect_linear_texture(gl);
+            (prog, loc_ry, loc_ruv, loc_sy, loc_suv, loc_fr, ty, tuv)
+        };
+
+        #[cfg(target_os = "linux")]
+        let (egl_fns, linux_tex_y, linux_tex_uv) = {
+            let fns = egl_interop::EglFns::load(gl);
+            if fns.is_some() {
+                (fns, create_linear_texture(gl), create_linear_texture(gl))
+            } else {
+                (None, None, None)
+            }
+        };
 
         Some(GlResources {
             nv12_program,
@@ -559,11 +1123,34 @@ fn init_gl_resources(gl: &glow::Context) -> Option<GlResources> {
             tex_uv,
             loc_y,
             loc_uv,
+            loc_full_range,
             loc_rgba,
             tex_width: 0,
             tex_height: 0,
             #[cfg(target_os = "windows")]
             gpu_interop: None,
+            #[cfg(target_os = "macos")]
+            nv12_rect_program,
+            #[cfg(target_os = "macos")]
+            loc_rect_y,
+            #[cfg(target_os = "macos")]
+            loc_rect_uv,
+            #[cfg(target_os = "macos")]
+            loc_rect_size_y,
+            #[cfg(target_os = "macos")]
+            loc_rect_size_uv,
+            #[cfg(target_os = "macos")]
+            loc_rect_full_range,
+            #[cfg(target_os = "macos")]
+            macos_tex_y,
+            #[cfg(target_os = "macos")]
+            macos_tex_uv,
+            #[cfg(target_os = "linux")]
+            egl_fns,
+            #[cfg(target_os = "linux")]
+            linux_tex_y,
+            #[cfg(target_os = "linux")]
+            linux_tex_uv,
         })
     }
 }
@@ -619,5 +1206,33 @@ unsafe fn create_linear_texture(gl: &glow::Context) -> Option<glow::Texture> {
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
     gl.bind_texture(glow::TEXTURE_2D, None);
+    Some(tex)
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn create_rect_linear_texture(gl: &glow::Context) -> Option<glow::Texture> {
+    let tex = gl.create_texture().ok()?;
+    gl.bind_texture(cgl_interop::GL_TEXTURE_RECTANGLE, Some(tex));
+    gl.tex_parameter_i32(
+        cgl_interop::GL_TEXTURE_RECTANGLE,
+        glow::TEXTURE_MIN_FILTER,
+        glow::LINEAR as i32,
+    );
+    gl.tex_parameter_i32(
+        cgl_interop::GL_TEXTURE_RECTANGLE,
+        glow::TEXTURE_MAG_FILTER,
+        glow::LINEAR as i32,
+    );
+    gl.tex_parameter_i32(
+        cgl_interop::GL_TEXTURE_RECTANGLE,
+        glow::TEXTURE_WRAP_S,
+        glow::CLAMP_TO_EDGE as i32,
+    );
+    gl.tex_parameter_i32(
+        cgl_interop::GL_TEXTURE_RECTANGLE,
+        glow::TEXTURE_WRAP_T,
+        glow::CLAMP_TO_EDGE as i32,
+    );
+    gl.bind_texture(cgl_interop::GL_TEXTURE_RECTANGLE, None);
     Some(tex)
 }

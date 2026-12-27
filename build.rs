@@ -322,8 +322,13 @@ fn main() {
     for lib in &ffmpeg.libs {
         println!("cargo:rustc-link-lib=dylib={lib}");
     }
-    if target_os == "linux" {
+    if target_os == "macos" {
+        println!("cargo:rustc-link-lib=framework=CoreVideo");
+        println!("cargo:rustc-link-lib=framework=IOSurface");
+        println!("cargo:rustc-link-lib=framework=OpenGL");
+    } else if target_os == "linux" {
         println!("cargo:rustc-link-lib=pthread");
+        println!("cargo:rustc-link-lib=dl");
     }
 
     if target_os != "windows" {
