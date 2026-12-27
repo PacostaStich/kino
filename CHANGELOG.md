@@ -4,6 +4,22 @@ Notable changes to Kino are listed here.
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-27
+
+### Added
+- Audio mode now reads embedded track metadata (title, artist, album, year, genre, and track number) and embedded cover art, tinting the background glow to match the cover.
+- System media controls on Windows, macOS, and Linux. Media keys, lock-screen controls, and notification widgets now show track info and cover art and can play, pause, seek, and adjust volume.
+- Hardware video decoding on Windows, macOS, and Linux, with automatic fallback to software decoding when needed and a toggle in **Settings → Playback**.
+
+### Fixed
+- Fixed 4K playback stuttering, freezing, or looping back to the start on Windows.
+- Fixed crashes when closing Kino, skipping ahead or back in a video, or switching directly to another file, without giving up the low memory usage from v0.1.2.
+- 4K 10-bit videos convert to displayable frames faster and use less memory.
+- Decode errors now show an error card instead of silently restarting the video when loop is turned on.
+
+### Changed
+- Updated credits so the GitHub link opens the Kino repository.
+
 ## [0.1.2] - 2026-12-26
 
 ### Added

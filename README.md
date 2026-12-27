@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/PacostaStich/kino/releases/tag/v0.1.2"><img alt="Release" src="https://img.shields.io/badge/release-v0.1.2-f2622a?style=flat-square" /></a>
+  <a href="https://github.com/PacostaStich/kino/releases/tag/v0.1.3"><img alt="Release" src="https://img.shields.io/badge/release-v0.1.3-f2622a?style=flat-square" /></a>
   <a href="https://www.rust-lang.org/"><img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square&logo=rust&logoColor=white" /></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" /></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-informational?style=flat-square" />
@@ -80,9 +80,9 @@ sudo apt install pkg-config libavformat-dev libavcodec-dev libavutil-dev libswre
 
 ### Windows Installer (Recommended)
 
-Download `Kino-0.1.2-setup.exe` (~40 MB) from the [latest release](https://github.com/PacostaStich/kino/releases/latest) and run it. It bundles everything required for playback, does not ask for administrator rights, and leaves your system `PATH` untouched.
+Download `Kino-0.1.3-setup.exe` (~40 MB) from the [latest release](https://github.com/PacostaStich/kino/releases/latest) and run it. It bundles everything required for playback, does not ask for administrator rights, and leaves your system `PATH` untouched.
 
-> Starting with v0.1.2, Kino includes an in-app updater under **Settings → Updates**. If you are on v0.1.1 or earlier, install this release manually once; later updates can be installed from inside the app.
+> Starting with v0.1.2, Kino includes an in-app updater under **Settings → Updates**. If you are on v0.1.1 or earlier, install `Kino-0.1.3-setup.exe` manually once; later updates can be installed from inside the app.
 
 ### Build from Source
 
