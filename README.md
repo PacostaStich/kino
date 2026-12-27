@@ -129,6 +129,8 @@ chmod +x Kino-0.1.5-linux-x86_64.AppImage
 ./Kino-0.1.5-linux-x86_64.AppImage
 ```
 
+To add Kino to your app menu and set it as your default media player (so you can open video and audio files directly instead of launching Kino first and picking them inside the app), integrate the AppImage with [AppImageLauncher](https://github.com/TheAssassin/AppImageLauncher).
+
 You can also grab the `.tar.gz` archive from the same release, extract it, and install the binary, desktop entry, and icon into `~/.local`:
 ```bash
 tar -xzf Kino-0.1.5-linux-x86_64.tar.gz
