@@ -230,7 +230,11 @@ static int fill_probe_result(AVFormatContext *fmt, KinoProbeResult *out, char *e
             first_audio_st = st;
             out->has_audio = 1;
             out->audio_sample_rate = par->sample_rate > 0 ? par->sample_rate : 48000;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 24, 100)
             out->audio_channels = par->ch_layout.nb_channels > 0 ? par->ch_layout.nb_channels : 2;
+#else
+            out->audio_channels = par->channels > 0 ? par->channels : 2;
+#endif
             copy_str(out->audio_codec, sizeof(out->audio_codec), avcodec_get_name(par->codec_id));
         } else if (par->codec_type == AVMEDIA_TYPE_SUBTITLE) {
             int idx = sub_stream_counter++;
@@ -2204,6 +2208,7 @@ KinoAudioCtx *kino_audio_open_shared(
         return NULL;
     }
 
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 24, 100) && LIBSWRESAMPLE_VERSION_INT >= AV_VERSION_INT(4, 5, 100)
     AVChannelLayout out_layout;
     av_channel_layout_default(&out_layout, a->out_channels);
     AVChannelLayout in_layout;
@@ -2226,6 +2231,25 @@ KinoAudioCtx *kino_audio_open_shared(
     );
     av_channel_layout_uninit(&out_layout);
     av_channel_layout_uninit(&in_layout);
+#else
+    int64_t out_layout = av_get_default_channel_layout(a->out_channels);
+    int64_t in_layout = a->codec->channel_layout != 0
+        ? (int64_t)a->codec->channel_layout
+        : av_get_default_channel_layout(a->codec->channels > 0 ? a->codec->channels : 2);
+
+    a->swr = swr_alloc_set_opts(
+        NULL,
+        out_layout,
+        AV_SAMPLE_FMT_FLT,
+        a->out_sample_rate,
+        in_layout,
+        a->codec->sample_fmt,
+        a->codec->sample_rate > 0 ? a->codec->sample_rate : 48000,
+        0,
+        NULL
+    );
+    ret = a->swr ? 0 : AVERROR(ENOMEM);
+#endif
 
     if (ret < 0 || !a->swr || swr_init(a->swr) < 0) {
         copy_str(err_buf, (size_t)err_len, "Failed to initialize audio resampler");
