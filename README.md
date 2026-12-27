@@ -40,20 +40,24 @@ Kino is a native desktop player written in Rust for local video and audio files.
 
 ## What it does
 
-- Runs directly in a single app window with no separate helper programs launched during playback, keeping startup quick and memory usage low.
-- Plays videos at their native resolution, including 1440p, 4K, and ultrawide files. Hardware video decoding is supported on Windows, macOS, and Linux (with direct zero-copy GPU rendering on macOS and Linux when supported by the graphics driver), falls back automatically when unavailable, and can be turned on or off from **Settings → Playback**.
-- Integrates with system media controls on Windows, macOS, and Linux, including media keys, notification or lock-screen controls, track details, and cover art.
-- Opens common video and audio formats through FFmpeg, including MP4, MKV, WebM, AVI, MOV, MP3, FLAC, and WAV.
-- Supports embedded text, broadcast teletext, and image-based (bitmap) subtitles (such as Blu-ray PGS, DVD, and DVB tracks), plus external `.srt`, `.vtt`, `.ass`/`.ssa`, `.sup`, and `.idx` files, with adjustable text size and drag-and-drop loading.
-- Includes built-in playlists: open multiple files, entire folders, or `.m3u`, `.m3u8`, and `.pls` playlists, reorder or remove tracks, switch between shuffle and repeat modes (off, repeat all, repeat one), and save your queue as `.m3u8`.
-- Uses a dark, frameless window with translucent controls that blur the video behind them and hide while you watch.
-- Includes a dedicated audio view with animated background colors that respond to playback.
-- Changes playback speed from `0.5×` to `4.0×` while keeping pitch natural.
-- Has a 3-band equalizer for Bass, Mid, and Treble (`-12 dB` to `+12 dB`) with built-in presets.
-- Lets you open files, folders, or playlists via drag and drop, the file picker, or command-line paths.
-- Saves preferences automatically, including skip interval (`5s`, `10s`, `15s`, `30s`), loop, autoplay, default volume, glass intensity, background blur, auto-hide delay, codec badges, and center feedback icons.
-- Checks for new versions from **Settings → Updates**. On Windows and macOS it downloads and starts the installer; on Linux it opens the release page.
-- Ships with rounded frameless windows, high-DPI scaling, an app icon, and packaging scripts for Windows, macOS, and Linux.
+- Plays local video and audio files in a single dark, frameless window with no extra helper programs launched in the background, keeping startup quick and memory usage low.
+- Handles common formats through FFmpeg, including MP4, MKV, WebM, AVI, MOV, MP3, FLAC, and WAV, at native resolution (1440p, 4K, and ultrawide).
+- Uses hardware video decoding on Windows, macOS, and Linux (rendering directly on the graphics card on macOS and Linux when the driver supports it), falls back automatically when needed, and lets you turn it on or off under **Settings → Playback**.
+- Hover over the progress bar to preview a frame from that timestamp without interrupting playback.
+- Reads embedded chapters and shows them in the **Chapters** menu, with **Prev** / **Next** buttons and `[` / `]` shortcuts to jump between sections.
+- Lets you adjust **Brightness** (`-50%` to `+50%`), **Contrast** (`50%` to `150%`), and **Aspect ratio** (`Auto`, `16:9`, `4:3`, `21:9`, `1:1`, or `Stretch`) from the picture menu, and respects the display aspect ratio stored in the file.
+- Loads embedded text, broadcast teletext, and image-based subtitles (Blu-ray PGS, DVD, and DVB tracks), plus external `.srt`, `.vtt`, `.ass`/`.ssa`, `.sup`, and `.idx` files. You can drop subtitle files onto the window and pick **Small**, **Normal**, or **Large** text under **Settings → Appearance**.
+- Manages playlists natively: open multiple files, whole folders, or `.m3u`, `.m3u8`, and `.pls` playlists, reorder or remove tracks, toggle shuffle and repeat (off, repeat all, repeat one), and save the queue as `.m3u8`.
+- Audio mode reads embedded title, artist, album, year, genre, track number, and cover art, then tints the animated background colors to match the cover.
+- Works with system media controls on Windows, macOS, and Linux, showing track info and cover art on media keys, lock screens, and notification widgets.
+- Controls playback speed from `0.5×` to `4.0×` while keeping pitch natural, and includes a 3-band equalizer for Bass, Mid, and Treble (`-12 dB` to `+12 dB`) with `Flat`, `Bass`, `Vocal`, and `Cinema` presets.
+- Lets you rebind all 16 keyboard shortcuts under **Settings → Shortcuts**, including `Ctrl`, `Alt`, and `Shift` combinations (`Cmd` and `Option` on macOS). Assigning a key that is already in use clears the previous binding automatically. Right-click a shortcut to reset it, or click **Reset shortcuts** to restore defaults.
+- Opens files, folders, playlists, and subtitles via drag and drop, the file picker, or command-line paths.
+- Keeps the interface out of your way with translucent controls that blur the video behind them and hide after a delay you choose (`1.5s`, `2s`, `3.5s`, or `Off`). You can also scroll over the mute button to adjust volume; the icon shows the percentage while scrolling and fades back afterward.
+- Saves preferences automatically: skip interval (`5s`, `10s`, `15s`, `30s`), loop, autoplay, default volume, frosted glass intensity, background blur, codec badges, center feedback icons, subtitle size, and shortcuts.
+- Shows an error card if decoding fails instead of silently restarting the video when loop is turned on.
+- Checks for new versions under **Settings → Credits**. On Windows and macOS it downloads and starts the installer; on Linux it opens the release page.
+- Ships with high-DPI scaling, an app icon, and packaging scripts for Windows, macOS, and Linux.
 
 ## Requirements
 
@@ -83,7 +87,7 @@ sudo apt install pkg-config libavformat-dev libavcodec-dev libavutil-dev libswre
 
 Download `Kino-0.1.5-setup.exe` (~40 MB) from the [latest release](https://github.com/PacostaStich/kino/releases/latest) and run it. It bundles everything required for playback, does not ask for administrator rights, and leaves your system `PATH` untouched.
 
-> Starting with v0.1.2, Kino includes an in-app updater under **Settings → Updates**. If you are on v0.1.1 or earlier, install `Kino-0.1.5-setup.exe` manually once; later updates can be installed from inside the app.
+> Starting with v0.1.2, Kino can check for updates under **Settings → Credits**. If you are on v0.1.1 or earlier, install `Kino-0.1.5-setup.exe` manually once; later updates can be installed from inside the app.
 
 ### Build from Source
 
@@ -157,7 +161,7 @@ Kino stores preferences as a JSON file at:
 
 ## Known Limitations
 
-- Direct zero-copy GPU video rendering is currently enabled on macOS and Linux (automatically falling back to memory transfer if the graphics driver does not support it). On Windows, hardware-decoded frames are transferred through memory before display for driver stability.
+- Direct GPU video rendering is enabled on macOS and Linux (falling back to memory transfer if the graphics driver does not support it or the video exceeds the GPU limit). On Windows, hardware-decoded frames pass through memory before display for driver stability.
 
 ## Security
 
