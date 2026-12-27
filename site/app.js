@@ -506,6 +506,15 @@
         file: 'Kino-0.1.5-linux-x86_64.tar.gz',
         size: '4.4 MB',
         url: 'https://github.com/PacostaStich/kino/releases/download/v0.1.5/Kino-0.1.5-linux-x86_64.tar.gz'
+      },
+      linuxAppImage: {
+        available: false,
+        label: 'Download AppImage',
+        shortPlatform: 'Linux x86_64 AppImage',
+        others: 'Windows & macOS available',
+        file: 'Kino-0.1.5-linux-x86_64.AppImage',
+        size: 'Next release',
+        url: 'https://github.com/PacostaStich/kino/releases'
       }
     }
   };
@@ -528,7 +537,9 @@
   var detectedOS = detectOS();
 
   function renderDownloads() {
-    var primary = releaseData.assets[detectedOS] || releaseData.assets.win;
+    var primary = (detectedOS === 'linux' && releaseData.assets.linuxAppImage.available)
+      ? releaseData.assets.linuxAppImage
+      : (releaseData.assets[detectedOS] || releaseData.assets.win);
 
     Array.prototype.slice.call(document.querySelectorAll('[data-download-primary]')).forEach(function (link) {
       link.setAttribute('href', primary.url);
@@ -562,6 +573,37 @@
       var sizeEl = document.querySelector('[data-asset-size="' + key + '"]');
       if (sizeEl && asset.size) sizeEl.textContent = asset.size;
     });
+
+    var appImage = releaseData.assets.linuxAppImage;
+    var appImageLink = document.querySelector('[data-asset-link="linux-appimage"]');
+    if (appImageLink) {
+      appImageLink.setAttribute('href', appImage.url);
+      if (appImage.available) {
+        appImageLink.setAttribute('download', appImage.file);
+      } else {
+        appImageLink.removeAttribute('download');
+      }
+    }
+    var appImageFileEl = document.querySelector('[data-asset-file="linux-appimage"]');
+    if (appImageFileEl) appImageFileEl.textContent = appImage.file;
+    var appImageSizeEl = document.querySelector('[data-asset-size="linux-appimage"]');
+    if (appImageSizeEl && appImage.size) appImageSizeEl.textContent = appImage.size;
+    var appImageCtaEl = document.querySelector('[data-asset-cta="linux-appimage"]');
+    if (appImageCtaEl) appImageCtaEl.textContent = appImage.available ? 'Download .AppImage' : 'View releases';
+    var appImageNoteEl = document.querySelector('[data-asset-note="linux-appimage"]');
+    if (appImageNoteEl) {
+      appImageNoteEl.textContent = appImage.available
+        ? 'Single portable file you can make executable and run directly.'
+        : 'Single portable file you can make executable and run directly. Available starting with the next release.';
+    }
+
+    var appImageCmd =
+      'chmod +x ' + appImage.file + '\n' +
+      './' + appImage.file;
+    var appImageCmdEl = document.querySelector('[data-linux-appimage-cmd]');
+    if (appImageCmdEl) appImageCmdEl.textContent = appImageCmd;
+    var appImageCopyBtn = document.querySelector('[data-linux-appimage-copy]');
+    if (appImageCopyBtn) appImageCopyBtn.setAttribute('data-copy', appImageCmd);
 
     var linuxCmd =
       'tar -xzf ' + releaseData.assets.linux.file + '\n' +
@@ -599,8 +641,8 @@
 
   Array.prototype.slice.call(document.querySelectorAll('[data-download-primary], [data-asset-link]')).forEach(function (link) {
     link.addEventListener('click', function () {
-      var file = link.getAttribute('download') || 'Kino';
-      showDownloadToast(file);
+      var file = link.getAttribute('download');
+      if (file) showDownloadToast(file);
     });
   });
 
@@ -626,6 +668,12 @@
             releaseData.assets.mac.file = name;
             releaseData.assets.mac.url = url;
             releaseData.assets.mac.size = formatBytes(a.size) || releaseData.assets.mac.size;
+            updated = true;
+          } else if (/\.AppImage$/i.test(name)) {
+            releaseData.assets.linuxAppImage.available = true;
+            releaseData.assets.linuxAppImage.file = name;
+            releaseData.assets.linuxAppImage.url = url;
+            releaseData.assets.linuxAppImage.size = formatBytes(a.size) || releaseData.assets.linuxAppImage.size;
             updated = true;
           } else if (/\.tar\.gz$/i.test(name)) {
             releaseData.assets.linux.file = name;

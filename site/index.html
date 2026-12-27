@@ -383,7 +383,7 @@ kino path/to/playlist.m3u8</code></pre>
             Download Kino 0.1.5
           </h2>
           <p class="sc-body install__lead">
-            Prebuilt packages for Windows, macOS, and Linux download directly from this page. Windows and macOS bundles include FFmpeg with no extra setup.
+            Prebuilt packages for Windows, macOS, and Linux download directly from this page. Windows and macOS bundles include FFmpeg with no extra setup, and a Linux AppImage is on the way starting with the next release.
           </p>
 
           <div class="os-tabs" role="tablist" aria-label="Operating system downloads">
@@ -479,6 +479,37 @@ bash packaging/macos/package.sh</code></pre>
               <div class="download-card">
                 <div class="download-card__info">
                   <div class="download-card__title-row">
+                    <strong class="download-card__title">Linux AppImage (x86_64)</strong>
+                    <span class="download-card__badge" data-asset-size="linux-appimage">Next release</span>
+                  </div>
+                  <p class="download-card__meta">
+                    <code data-asset-file="linux-appimage">Kino-0.1.5-linux-x86_64.AppImage</code> · <span data-asset-note="linux-appimage">Single portable file you can make executable and run directly. Available starting with the next release.</span>
+                  </p>
+                </div>
+                <a
+                  class="btn-primary download-card__btn"
+                  href="https://github.com/PacostaStich/kino/releases"
+                  data-asset-link="linux-appimage"
+                >
+                  <svg class="btn-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M8 2.25v7.5m0 0L4.75 6.5M8 9.75l3.25-3.25M2.75 12.75h10.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                  <span data-asset-cta="linux-appimage">View releases</span>
+                </a>
+              </div>
+
+              <p class="install__subnote">
+                Make the AppImage executable and run it:
+              </p>
+              <div class="code-box">
+                <pre><code data-linux-appimage-cmd>chmod +x Kino-0.1.5-linux-x86_64.AppImage
+./Kino-0.1.5-linux-x86_64.AppImage</code></pre>
+                <button type="button" class="copy-btn" data-linux-appimage-copy data-copy="chmod +x Kino-0.1.5-linux-x86_64.AppImage&#10;./Kino-0.1.5-linux-x86_64.AppImage">Copy</button>
+              </div>
+
+              <div class="download-card download-card--spaced">
+                <div class="download-card__info">
+                  <div class="download-card__title-row">
                     <strong class="download-card__title">Linux Archive (x86_64)</strong>
                     <span class="download-card__badge" data-asset-size="linux">4.4 MB</span>
                   </div>
@@ -513,15 +544,17 @@ sh packaging/linux/install.sh ./kino</code></pre>
                 <summary>Build from source on Linux</summary>
                 <div class="source-fold__body">
                   <p class="install__subnote">
-                    Install FFmpeg and desktop development libraries (Ubuntu/Debian example), then build and install:
+                    Install FFmpeg and desktop development libraries (Ubuntu/Debian example), then build and install (or package an AppImage):
                   </p>
                   <div class="code-box">
                     <pre><code>sudo apt install pkg-config libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libswscale-dev libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libgl1-mesa-dev
 git clone https://github.com/PacostaStich/kino.git
 cd kino
 cargo build --release
-sh packaging/linux/install.sh</code></pre>
-                    <button type="button" class="copy-btn" data-copy="sudo apt install pkg-config libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libswscale-dev libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libgl1-mesa-dev&#10;git clone https://github.com/PacostaStich/kino.git&#10;cd kino&#10;cargo build --release&#10;sh packaging/linux/install.sh">Copy</button>
+sh packaging/linux/install.sh
+# or build an AppImage:
+bash packaging/linux/appimage.sh</code></pre>
+                    <button type="button" class="copy-btn" data-copy="sudo apt install pkg-config libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libswscale-dev libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libgl1-mesa-dev&#10;git clone https://github.com/PacostaStich/kino.git&#10;cd kino&#10;cargo build --release&#10;sh packaging/linux/install.sh&#10;# or build an AppImage:&#10;bash packaging/linux/appimage.sh">Copy</button>
                   </div>
                 </div>
               </details>

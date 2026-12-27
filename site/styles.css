@@ -1106,6 +1106,9 @@ kbd {
 .download-card__btn {
   flex-shrink: 0;
 }
+.download-card--spaced {
+  margin-top: var(--sc-5);
+}
 
 /* Collapsible build-from-source details */
 .source-fold {
