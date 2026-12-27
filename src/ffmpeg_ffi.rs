@@ -11,6 +11,7 @@ pub const KINO_GPU_SLOTS: usize = 4;
 struct KinoProbeSub {
     subtitle_index: c_int,
     is_default: c_int,
+    is_bitmap: c_int,
     codec_name: [c_char; 64],
     language: [c_char; 32],
     title: [c_char; 128],
@@ -156,6 +157,29 @@ extern "C" {
         err_buf: *mut c_char,
         err_len: c_int,
     ) -> c_int;
+
+    fn kino_extract_bitmap_subtitles(
+        path: *const c_char,
+        subtitle_index: c_int,
+        cb: extern "C" fn(
+            c_double,
+            c_double,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            *const u8,
+            c_int,
+            *const u32,
+            c_int,
+            *mut c_void,
+        ),
+        user_data: *mut c_void,
+        err_buf: *mut c_char,
+        err_len: c_int,
+    ) -> c_int;
 }
 
 fn path_to_cstring(path: &Path) -> Result<CString, String> {
@@ -225,6 +249,7 @@ fn probe_result_to_media_info(
             language: cbuf_to_opt_string(&sub.language),
             title: cbuf_to_opt_string(&sub.title),
             is_default: sub.is_default != 0,
+            is_bitmap: sub.is_bitmap != 0,
         });
     }
 
@@ -717,4 +742,148 @@ pub fn extract_subtitles(
         });
     }
     Ok(cues)
+}
+
+#[derive(Debug, Clone)]
+pub struct RawBitmapSubtitleRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub palette: Vec<[u8; 4]>,
+    pub rle_indices: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawBitmapSubtitleEvent {
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub canvas_w: u32,
+    pub canvas_h: u32,
+    pub is_new_packet: bool,
+    pub rect: Option<RawBitmapSubtitleRect>,
+}
+
+pub fn extract_bitmap_subtitles(
+    path: &Path,
+    subtitle_index: usize,
+) -> Result<Vec<RawBitmapSubtitleEvent>, String> {
+    extern "C" fn on_rect(
+        start_secs: c_double,
+        end_secs: c_double,
+        canvas_w: c_int,
+        canvas_h: c_int,
+        x: c_int,
+        y: c_int,
+        w: c_int,
+        h: c_int,
+        indices: *const u8,
+        stride: c_int,
+        palette: *const u32,
+        is_new_packet: c_int,
+        user_data: *mut c_void,
+    ) {
+        if user_data.is_null() {
+            return;
+        }
+        let events = unsafe { &mut *(user_data as *mut Vec<RawBitmapSubtitleEvent>) };
+        let cw = canvas_w.max(0) as u32;
+        let ch = canvas_h.max(0) as u32;
+
+        if w <= 0 || h <= 0 || indices.is_null() || palette.is_null() || stride < w {
+            events.push(RawBitmapSubtitleEvent {
+                start_secs,
+                end_secs,
+                canvas_w: cw,
+                canvas_h: ch,
+                is_new_packet: true,
+                rect: None,
+            });
+            return;
+        }
+
+        let pal_slice = unsafe { std::slice::from_raw_parts(palette, 256) };
+        let mut rgba_pal = Vec::with_capacity(256);
+        for &p in pal_slice {
+            rgba_pal.push([
+                ((p >> 16) & 0xFF) as u8,
+                ((p >> 8) & 0xFF) as u8,
+                (p & 0xFF) as u8,
+                ((p >> 24) & 0xFF) as u8,
+            ]);
+        }
+
+        let w_us = w as usize;
+        let h_us = h as usize;
+        let stride_us = stride as usize;
+        let mut rle = Vec::with_capacity((w_us * h_us) / 4);
+        let mut cur_val: Option<u8> = None;
+        let mut cur_run: u8 = 0;
+
+        for row in 0..h_us {
+            let row_slice = unsafe {
+                std::slice::from_raw_parts(indices.add(row * stride_us), w_us)
+            };
+            for &px in row_slice {
+                match cur_val {
+                    Some(v) if v == px && cur_run < u8::MAX => {
+                        cur_run += 1;
+                    }
+                    Some(v) => {
+                        rle.push(cur_run);
+                        rle.push(v);
+                        cur_val = Some(px);
+                        cur_run = 1;
+                    }
+                    None => {
+                        cur_val = Some(px);
+                        cur_run = 1;
+                    }
+                }
+            }
+        }
+        if let Some(v) = cur_val {
+            rle.push(cur_run);
+            rle.push(v);
+        }
+
+        events.push(RawBitmapSubtitleEvent {
+            start_secs,
+            end_secs,
+            canvas_w: cw,
+            canvas_h: ch,
+            is_new_packet: is_new_packet != 0,
+            rect: Some(RawBitmapSubtitleRect {
+                x,
+                y,
+                width: w as u32,
+                height: h as u32,
+                palette: rgba_pal,
+                rle_indices: rle,
+            }),
+        });
+    }
+
+    let c_path = path_to_cstring(path)?;
+    let mut events: Vec<RawBitmapSubtitleEvent> = Vec::new();
+    let mut err_buf = [0 as c_char; 256];
+    let rc = unsafe {
+        kino_extract_bitmap_subtitles(
+            c_path.as_ptr(),
+            subtitle_index as c_int,
+            on_rect,
+            (&mut events as *mut Vec<RawBitmapSubtitleEvent>).cast(),
+            err_buf.as_mut_ptr(),
+            err_buf.len() as c_int,
+        )
+    };
+    if rc < 0 {
+        let msg = cbuf_to_string(&err_buf);
+        return Err(if msg.is_empty() {
+            "Could not extract bitmap subtitle track.".to_string()
+        } else {
+            msg
+        });
+    }
+    Ok(events)
 }

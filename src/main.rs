@@ -4,6 +4,7 @@ mod audio;
 mod ffmpeg_ffi;
 mod media_controls;
 mod player;
+mod playlist;
 mod probe;
 mod settings;
 mod settings_ui;
@@ -189,7 +190,7 @@ fn main() -> eframe::Result<()> {
     #[cfg(target_os = "windows")]
     win32::enable_high_dpi();
 
-    let initial_file = std::env::args().nth(1).map(PathBuf::from);
+    let initial_files: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
 
     let viewport = egui::ViewportBuilder::default()
         .with_app_id("kino")
@@ -232,7 +233,7 @@ fn main() -> eframe::Result<()> {
             let hwnd = extract_hwnd(cc);
             Ok(Box::new(ui::MediaPlayerApp::new(
                 &cc.egui_ctx,
-                initial_file,
+                initial_files,
                 max_texture_side,
                 gpu_interop,
                 hwnd,

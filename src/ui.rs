@@ -1,6 +1,7 @@
 use crate::audio::{EqBands, EQ_MAX_DB, EQ_MIN_DB, MAX_SPEED, MIN_SPEED};
 use crate::media_controls::{file_uri_to_path, SystemMediaControls};
 use crate::player::{format_time, Player, PlayerState};
+use crate::playlist::{expand_paths, save_m3u8, Playlist, RemoveOutcome, RepeatMode};
 use souvlaki::{MediaControlEvent, MediaPosition, SeekDirection};
 use crate::settings::AppSettings;
 use crate::settings_ui::{render_settings_modal, SettingsTab, UpdateAction};
@@ -334,6 +335,24 @@ enum HudPopover {
     Speed,
     Equalizer,
     Subtitles,
+    Playlist,
+}
+
+#[derive(Default)]
+struct BitmapSubtitleCache {
+    key: Option<(u64, usize)>,
+    canvas_w: u32,
+    canvas_h: u32,
+    rects: Vec<(egui::TextureHandle, i32, i32, u32, u32)>,
+}
+
+impl BitmapSubtitleCache {
+    fn clear(&mut self) {
+        self.key = None;
+        self.canvas_w = 0;
+        self.canvas_h = 0;
+        self.rects.clear();
+    }
 }
 
 struct CenterFeedback {
@@ -345,6 +364,9 @@ pub struct MediaPlayerApp {
     player: Player,
     media_controls: SystemMediaControls,
     subtitles: SubtitleManager,
+    bitmap_sub_cache: BitmapSubtitleCache,
+    playlist: Playlist,
+    track_end_handled: bool,
     updater: UpdateManager,
     settings: AppSettings,
     settings_open: bool,
@@ -379,7 +401,7 @@ pub struct MediaPlayerApp {
 impl MediaPlayerApp {
     pub fn new(
         ctx: &egui::Context,
-        initial_file: Option<PathBuf>,
+        initial_files: Vec<PathBuf>,
         max_texture_side: Option<u32>,
         gpu_interop: bool,
         hwnd: Option<*mut std::ffi::c_void>,
@@ -420,10 +442,18 @@ impl MediaPlayerApp {
             };
         let mut updater = UpdateManager::new();
         updater.check_for_updates(true);
+        let initial_repeat = if settings.loop_playback {
+            RepeatMode::All
+        } else {
+            RepeatMode::Off
+        };
         let mut app = Self {
             player,
             media_controls,
             subtitles: SubtitleManager::new(),
+            bitmap_sub_cache: BitmapSubtitleCache::default(),
+            playlist: Playlist::new(initial_repeat),
+            track_end_handled: false,
             updater,
             settings,
             settings_open: false,
@@ -454,8 +484,8 @@ impl MediaPlayerApp {
             home_enter_at: None,
             started_at: now,
         };
-        if let Some(path) = initial_file {
-            app.open_file(path);
+        if !initial_files.is_empty() {
+            app.open_paths(initial_files, false);
         }
         app
     }
@@ -480,7 +510,28 @@ impl MediaPlayerApp {
         self.last_activity = Instant::now();
     }
 
-    fn open_file(&mut self, path: PathBuf) {
+    fn sync_loop_playback(&mut self) {
+        self.player
+            .set_loop_playback(self.playlist.should_loop_current_track());
+    }
+
+    fn open_paths(&mut self, paths: Vec<PathBuf>, append: bool) {
+        let items = expand_paths(&paths);
+        if items.is_empty() {
+            return;
+        }
+        if append && !self.playlist.is_empty() {
+            self.playlist.append_items(items);
+            self.sync_loop_playback();
+            self.last_activity = Instant::now();
+            return;
+        }
+        let first_path = items[0].path.clone();
+        self.playlist.set_items(items, 0);
+        self.open_media_file(first_path);
+    }
+
+    fn open_media_file(&mut self, path: PathBuf) {
         self.home_enter_at = None;
         self.video_size = None;
         self.video_renderer.lock().unwrap().clear();
@@ -488,25 +539,55 @@ impl MediaPlayerApp {
         self.ambient_texture = None;
         self.cover_texture = None;
         self.cover_palette = None;
+        self.bitmap_sub_cache.clear();
         self.last_video_rect = None;
         self.scrub_value = None;
+        self.track_end_handled = false;
         self.last_activity = Instant::now();
         self.player.open(path, self.settings.autoplay_on_open);
         if let Some(info) = self.player.media().cloned() {
             self.cover_palette = info.cover_art.as_ref().map(|c| c.palette);
             self.subtitles.reset_for_media(&info);
             self.media_controls.update_media(Some(&info));
+            self.playlist
+                .update_current_metadata(info.header_label(), info.duration_secs);
         } else {
             self.subtitles.clear();
             self.media_controls.update_media(None);
         }
+        self.sync_loop_playback();
         self.play_morph = if self.player.is_playing() { 1.0 } else { 0.0 };
+    }
+
+    fn open_file(&mut self, path: PathBuf) {
+        self.open_paths(vec![path], false);
+    }
+
+    fn play_playlist_index(&mut self, idx: usize) {
+        if let Some(path) = self.playlist.select(idx) {
+            self.open_media_file(path);
+        }
+    }
+
+    fn play_next_track(&mut self) {
+        if let Some(path) = self.playlist.next_manual() {
+            self.open_media_file(path);
+        }
+    }
+
+    fn play_prev_track(&mut self) {
+        if let Some(path) = self.playlist.prev_manual() {
+            self.open_media_file(path);
+        }
     }
 
     fn return_to_home(&mut self, ctx: &egui::Context) {
         self.player.close();
         self.media_controls.update_media(None);
         self.subtitles.clear();
+        self.bitmap_sub_cache.clear();
+        self.playlist.clear();
+        self.track_end_handled = false;
         self.video_size = None;
         self.video_renderer.lock().unwrap().clear();
         self.video_blur_texture = None;
@@ -530,22 +611,54 @@ impl MediaPlayerApp {
     }
 
     fn pick_and_open_file(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title("Kino — Open media file")
-            .pick_file()
+        if let Some(paths) = rfd::FileDialog::new()
+            .set_title("Kino — Open media or playlist")
+            .pick_files()
         {
-            self.open_file(path);
+            if !paths.is_empty() {
+                self.open_paths(paths, false);
+            }
+        }
+    }
+
+    fn pick_and_add_to_playlist(&mut self) {
+        if let Some(paths) = rfd::FileDialog::new()
+            .set_title("Kino — Add to playlist")
+            .pick_files()
+        {
+            if !paths.is_empty() {
+                self.open_paths(paths, true);
+            }
+        }
+    }
+
+    fn pick_and_save_playlist(&mut self) {
+        if self.playlist.is_empty() {
+            return;
+        }
+        if let Some(mut path) = rfd::FileDialog::new()
+            .set_title("Kino — Save playlist")
+            .add_filter("M3U8 Playlist", &["m3u8"])
+            .set_file_name("playlist.m3u8")
+            .save_file()
+        {
+            if path.extension().is_none() {
+                path.set_extension("m3u8");
+            }
+            let _ = save_m3u8(&path, self.playlist.items());
+            self.last_activity = Instant::now();
         }
     }
 
     fn pick_and_load_subtitle(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .set_title("Kino — Load subtitle file")
-            .add_filter("Subtitles", &["srt", "vtt", "ass", "ssa"])
+            .add_filter("Subtitles", &["srt", "vtt", "ass", "ssa", "sup", "idx"])
             .pick_file()
         {
             let media_path = self.player.media().map(|m| m.path.as_path());
             let _ = self.subtitles.load_external_file(path, media_path);
+            self.bitmap_sub_cache.clear();
             self.last_activity = Instant::now();
         }
     }
@@ -604,10 +717,28 @@ impl MediaPlayerApp {
                 MediaControlEvent::Stop => {
                     self.return_to_home(ctx);
                 }
-                MediaControlEvent::Next | MediaControlEvent::Seek(SeekDirection::Forward) => {
+                MediaControlEvent::Next => {
+                    if self.playlist.len() > 1 {
+                        self.play_next_track();
+                    } else {
+                        self.seek_relative_with_feedback(self.settings.seek_step_secs);
+                    }
+                }
+                MediaControlEvent::Previous => {
+                    if self.playlist.len() > 1 {
+                        if self.player.position_secs() > 3.0 {
+                            self.player.seek(0.0);
+                        } else {
+                            self.play_prev_track();
+                        }
+                    } else {
+                        self.seek_relative_with_feedback(-self.settings.seek_step_secs);
+                    }
+                }
+                MediaControlEvent::Seek(SeekDirection::Forward) => {
                     self.seek_relative_with_feedback(self.settings.seek_step_secs);
                 }
-                MediaControlEvent::Previous | MediaControlEvent::Seek(SeekDirection::Backward) => {
+                MediaControlEvent::Seek(SeekDirection::Backward) => {
                     self.seek_relative_with_feedback(-self.settings.seek_step_secs);
                 }
                 MediaControlEvent::SeekBy(direction, duration) => {
@@ -643,15 +774,26 @@ impl MediaPlayerApp {
     }
 
     fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {
-        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        if let Some(path) = dropped.into_iter().find_map(|f| f.path) {
-            if self.player.media().is_some() && is_subtitle_file(&path) {
-                let media_path = self.player.media().map(|m| m.path.as_path());
-                let _ = self.subtitles.load_external_file(path, media_path);
-                self.last_activity = Instant::now();
-            } else {
-                self.open_file(path);
-            }
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if dropped.is_empty() {
+            return;
+        }
+        if dropped.len() == 1 && self.player.media().is_some() && is_subtitle_file(&dropped[0]) {
+            let media_path = self.player.media().map(|m| m.path.as_path());
+            let _ = self
+                .subtitles
+                .load_external_file(dropped[0].clone(), media_path);
+            self.bitmap_sub_cache.clear();
+            self.last_activity = Instant::now();
+        } else {
+            let append = ctx.input(|i| i.modifiers.shift);
+            self.open_paths(dropped, append);
         }
     }
 
@@ -664,6 +806,9 @@ impl MediaPlayerApp {
         let mut vol_delta: Option<f32> = None;
         let mut toggle_mute = false;
         let mut toggle_subtitles = false;
+        let mut toggle_playlist = false;
+        let mut prev_track = false;
+        let mut next_track = false;
         let mut toggle_fs = false;
         let mut open_dialog = false;
         let mut toggle_settings = false;
@@ -715,6 +860,15 @@ impl MediaPlayerApp {
             if i.key_pressed(egui::Key::C) {
                 toggle_subtitles = true;
             }
+            if i.key_pressed(egui::Key::P) {
+                toggle_playlist = true;
+            }
+            if i.key_pressed(egui::Key::PageDown) {
+                next_track = true;
+            }
+            if i.key_pressed(egui::Key::PageUp) {
+                prev_track = true;
+            }
             if i.key_pressed(egui::Key::F) {
                 toggle_fs = true;
             }
@@ -761,7 +915,22 @@ impl MediaPlayerApp {
         }
         if toggle_subtitles && self.player.media().is_some() {
             self.subtitles.toggle();
+            self.bitmap_sub_cache.clear();
             self.last_activity = Instant::now();
+        }
+        if toggle_playlist && self.player.media().is_some() {
+            self.hud_popover = if self.hud_popover == HudPopover::Playlist {
+                HudPopover::None
+            } else {
+                HudPopover::Playlist
+            };
+            self.last_activity = Instant::now();
+        }
+        if next_track {
+            self.play_next_track();
+        }
+        if prev_track {
+            self.play_prev_track();
         }
         if toggle_fs {
             self.toggle_fullscreen(ctx);
@@ -931,7 +1100,11 @@ impl MediaPlayerApp {
 
                 // Overlay sottotitoli sopra il video (spostato in alto quando l'HUD è visibile)
                 if self.video_size.is_some() {
-                    self.render_subtitles_overlay(ui, self.last_video_rect.unwrap_or(full_rect));
+                    self.render_subtitles_overlay(
+                        ctx,
+                        ui,
+                        self.last_video_rect.unwrap_or(full_rect),
+                    );
                 }
 
                 // Title bar trasparente sopra ai gradienti dell'app
@@ -1015,16 +1188,16 @@ impl MediaPlayerApp {
                                     .size(13.5)
                                     .color(TEXT_MUTED),
                             );
-                            ui.add_space(24.0);
+                            ui.add_space(20.0);
 
                             if pill_primary_button(ui, "Open a file").clicked() {
                                 open_clicked = true;
                             }
 
-                            ui.add_space(16.0);
+                            ui.add_space(18.0);
                             ui.label(
                                 egui::RichText::new(
-                                    "or drag and drop a file directly into this window",
+                                    "or drag and drop files, folders, or a playlist into this window",
                                 )
                                 .size(12.0)
                                 .color(Color32::from_rgb(122, 130, 150)),
@@ -1450,6 +1623,9 @@ impl MediaPlayerApp {
         let show_badges = self.settings.show_codec_badges;
         let mut go_home = false;
         let mut open_file = false;
+        let mut toggle_playlist = false;
+        let pl_len = self.playlist.len();
+        let pl_pos = self.playlist.current_index().map(|i| i + 1).unwrap_or(1);
 
         // --- Pillola Superiore (Frosted Glass, stessa distanza dai bordi della pillola inferiore) ---
         let edge_margin = 22.0;
@@ -1497,6 +1673,7 @@ impl MediaPlayerApp {
                             open_file = true;
                         }
 
+                        let pl_reserve = if pl_len > 1 { 52.0 } else { 0.0 };
                         let badge_reserve = if show_badges {
                             let v_w = if info.video.is_some() { 108.0 } else { 0.0 };
                             let a_w = if info.audio.is_some() { 54.0 } else { 0.0 };
@@ -1504,7 +1681,7 @@ impl MediaPlayerApp {
                         } else {
                             0.0
                         };
-                        let name_max_w = (max_w - 24.0 - 76.0 - badge_reserve).max(90.0);
+                        let name_max_w = (max_w - 24.0 - 76.0 - badge_reserve - pl_reserve).max(90.0);
                         ui.scope(|ui| {
                             ui.set_max_width(name_max_w);
                             ui.add(
@@ -1518,6 +1695,66 @@ impl MediaPlayerApp {
                             )
                             .on_hover_text(info.metadata_tooltip());
                         });
+
+                        if pl_len > 1 {
+                            let label = format!("{pl_pos}/{pl_len}");
+                            let active = self.hud_popover == HudPopover::Playlist;
+                            let font = font_medium(11.0);
+                            let galley = ui.painter().layout_no_wrap(
+                                label.clone(),
+                                font.clone(),
+                                with_alpha(TEXT_PRIMARY, alpha),
+                            );
+                            let w = (galley.size().x + 16.0).ceil().max(36.0);
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
+                            let hover_t = ui.ctx().animate_bool_with_time(
+                                Id::new("top_pl_count_h"),
+                                resp.hovered(),
+                                0.14,
+                            );
+                            let active_t = ui.ctx().animate_bool_with_time(
+                                Id::new("top_pl_count_a"),
+                                active,
+                                0.16,
+                            );
+                            let idle_fill = Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                (18.0 + hover_t * 20.0) as u8,
+                            );
+                            let act_fill = Color32::from_rgba_unmultiplied(
+                                ACCENT_ORANGE.r(),
+                                ACCENT_ORANGE.g(),
+                                ACCENT_ORANGE.b(),
+                                (56.0 + hover_t * 24.0) as u8,
+                            );
+                            ui.painter().rect_filled(
+                                rect,
+                                CornerRadius::same(11),
+                                with_alpha(lerp_color_rgba(idle_fill, act_fill, active_t), alpha),
+                            );
+                            let text_col = with_alpha(
+                                lerp_color_rgb(
+                                    lerp_color_rgb(TEXT_MUTED, TEXT_PRIMARY, hover_t),
+                                    ACCENT_ICE,
+                                    active_t,
+                                ),
+                                alpha,
+                            );
+                            paint_ink_centered_text(
+                                ui.painter(),
+                                rect.translate(Vec2::new(0.0, -1.0)),
+                                egui::Align2::CENTER_CENTER,
+                                label,
+                                font,
+                                text_col,
+                            );
+                            if resp.on_hover_text("Toggle playlist (P)").clicked() {
+                                toggle_playlist = true;
+                            }
+                        }
 
                         if show_badges {
                             if let Some(v) = &info.video {
@@ -1547,6 +1784,14 @@ impl MediaPlayerApp {
         if open_file {
             self.pick_and_open_file();
         }
+        if toggle_playlist {
+            self.hud_popover = if self.hud_popover == HudPopover::Playlist {
+                HudPopover::None
+            } else {
+                HudPopover::Playlist
+            };
+            self.last_activity = Instant::now();
+        }
 
         if top_resp.response.contains_pointer() {
             hovered = true;
@@ -1557,7 +1802,7 @@ impl MediaPlayerApp {
             .order(egui::Order::Middle)
             .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -edge_margin + slide))
             .show(ctx, |ui| {
-                let pill_w = (screen.width() - 40.0).clamp(420.0, 660.0);
+                let pill_w = (screen.width() - 40.0).clamp(420.0, 700.0);
                 let backdrop = self.current_glass_backdrop();
                 let bg_idx = ui.painter().add(egui::Shape::Noop);
                 let inner = egui::Frame::NONE
@@ -1605,6 +1850,11 @@ impl MediaPlayerApp {
             self.hud_popover == HudPopover::Subtitles,
             0.15,
         );
+        let pl_pop_t = ctx.animate_bool_with_time(
+            Id::new("kino_pop_pl_open"),
+            self.hud_popover == HudPopover::Playlist,
+            0.15,
+        );
 
         let visible_popover = if self.hud_popover != HudPopover::None {
             self.hud_popover
@@ -1615,6 +1865,7 @@ impl MediaPlayerApp {
             HudPopover::Speed => speed_pop_t,
             HudPopover::Equalizer => eq_pop_t,
             HudPopover::Subtitles => sub_pop_t,
+            HudPopover::Playlist => pl_pop_t,
             HudPopover::None => 0.0,
         };
 
@@ -1680,6 +1931,7 @@ impl MediaPlayerApp {
                         HudPopover::Speed => self.render_speed_popover(ui, pop_alpha),
                         HudPopover::Equalizer => self.render_eq_popover(ui, pop_alpha),
                         HudPopover::Subtitles => self.render_subtitles_popover(ui, pop_alpha),
+                        HudPopover::Playlist => self.render_playlist_popover(ui, pop_alpha),
                         HudPopover::None => {}
                     });
                 let mut shapes = build_frosted_glass_shapes(
@@ -1923,8 +2175,47 @@ impl MediaPlayerApp {
         }
     }
 
-    fn render_subtitles_overlay(&self, ui: &mut egui::Ui, stage_rect: Rect) {
+    fn render_subtitles_overlay(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, stage_rect: Rect) {
         let pos = self.scrub_value.unwrap_or_else(|| self.player.position_secs());
+
+        if let Some((key, cue)) = self.subtitles.active_bitmap(pos) {
+            if self.bitmap_sub_cache.key != Some(key) {
+                self.bitmap_sub_cache.key = Some(key);
+                self.bitmap_sub_cache.canvas_w = cue.canvas_w.max(1);
+                self.bitmap_sub_cache.canvas_h = cue.canvas_h.max(1);
+                self.bitmap_sub_cache.rects.clear();
+                for (i, r) in cue.rects.iter().enumerate() {
+                    let rgba = r.decode_rgba();
+                    let img = egui::ColorImage::from_rgba_unmultiplied(
+                        [r.width as usize, r.height as usize],
+                        &rgba,
+                    );
+                    let tex = ctx.load_texture(
+                        format!("kino_bsub_{i}"),
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.bitmap_sub_cache
+                        .rects
+                        .push((tex, r.x, r.y, r.width, r.height));
+                }
+            }
+
+            let cw = self.bitmap_sub_cache.canvas_w.max(1) as f32;
+            let ch = self.bitmap_sub_cache.canvas_h.max(1) as f32;
+            let sx = stage_rect.width() / cw;
+            let sy = stage_rect.height() / ch;
+            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            for (tex, x, y, w, h) in &self.bitmap_sub_cache.rects {
+                let dst = Rect::from_min_size(
+                    Pos2::new(stage_rect.left() + (*x as f32) * sx, stage_rect.top() + (*y as f32) * sy),
+                    Vec2::new((*w as f32) * sx, (*h as f32) * sy),
+                );
+                ui.painter().image(tex.id(), dst, uv, Color32::WHITE);
+            }
+            return;
+        }
+
         let Some(text) = self.subtitles.active_text(pos) else {
             return;
         };
@@ -2057,9 +2348,11 @@ impl MediaPlayerApp {
         if track_labels.is_empty() {
             ui.add_space(6.0);
             ui.label(
-                egui::RichText::new("No subtitle tracks detected.\nLoad or drop .srt, .vtt or .ass")
-                    .size(11.5)
-                    .color(with_alpha(TEXT_MUTED, alpha)),
+                egui::RichText::new(
+                    "No subtitle tracks detected.\nLoad or drop .srt, .vtt, .ass, .sup or .idx",
+                )
+                .size(11.5)
+                .color(with_alpha(TEXT_MUTED, alpha)),
             );
         }
 
@@ -2074,10 +2367,371 @@ impl MediaPlayerApp {
 
         if let Some(choice) = selected {
             self.subtitles.select_track(choice);
+            self.bitmap_sub_cache.clear();
             self.last_activity = Instant::now();
         }
         if load_clicked {
             self.pick_and_load_subtitle();
+        }
+    }
+
+    fn render_playlist_popover(&mut self, ui: &mut egui::Ui, alpha: f32) {
+        let card_w = 304.0;
+        ui.set_width(card_w);
+        let mut add_clicked = false;
+        let mut save_clicked = false;
+        let mut clear_clicked = false;
+        let mut toggle_shuffle = false;
+        let mut cycle_repeat = false;
+        let mut play_idx: Option<usize> = None;
+        let mut remove_idx: Option<usize> = None;
+        let mut move_op: Option<(usize, usize)> = None;
+
+        let shuffle_on = self.playlist.shuffle();
+        let repeat_mode = self.playlist.repeat();
+        let pl_len = self.playlist.len();
+        let cur_idx = self.playlist.current_index();
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(card_w, 24.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (title_rect, _) = ui.allocate_exact_size(Vec2::new(82.0, 24.0), Sense::hover());
+                paint_ink_centered_text(
+                    ui.painter(),
+                    title_rect,
+                    egui::Align2::LEFT_CENTER,
+                    format!("Playlist ({pl_len})"),
+                    font_semibold(13.0),
+                    with_alpha(TEXT_PRIMARY, alpha),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if compact_chip(ui, Id::new("pl_add_btn"), "+ Add", false, alpha, 48.0)
+                        .on_hover_text("Add files or playlists")
+                        .clicked()
+                    {
+                        add_clicked = true;
+                    }
+                    if pl_len > 0
+                        && compact_chip(ui, Id::new("pl_save_btn"), "Save", false, alpha, 42.0)
+                            .on_hover_text("Save playlist as .m3u8")
+                            .clicked()
+                    {
+                        save_clicked = true;
+                    }
+                    if pl_len > 1
+                        && compact_chip(ui, Id::new("pl_clear_btn"), "Clear", false, alpha, 44.0)
+                            .on_hover_text("Keep only current track")
+                            .clicked()
+                    {
+                        clear_clicked = true;
+                    }
+
+                    let rep_active = repeat_mode != RepeatMode::Off;
+                    let rep_tip = match repeat_mode {
+                        RepeatMode::Off => "Repeat: Off",
+                        RepeatMode::All => "Repeat: All",
+                        RepeatMode::One => "Repeat: One",
+                    };
+                    if icon_circle_button(
+                        ui,
+                        Id::new("pl_repeat_btn"),
+                        24.0,
+                        false,
+                        alpha,
+                        |p, r, c| {
+                            let col = if rep_active {
+                                with_alpha(ACCENT_GLOW, alpha)
+                            } else {
+                                c
+                            };
+                            draw_repeat_icon(p, r, col, repeat_mode == RepeatMode::One);
+                        },
+                    )
+                    .on_hover_text(rep_tip)
+                    .clicked()
+                    {
+                        cycle_repeat = true;
+                    }
+
+                    if icon_circle_button(
+                        ui,
+                        Id::new("pl_shuffle_btn"),
+                        24.0,
+                        false,
+                        alpha,
+                        |p, r, c| {
+                            let col = if shuffle_on {
+                                with_alpha(ACCENT_GLOW, alpha)
+                            } else {
+                                c
+                            };
+                            draw_shuffle_icon(p, r, col);
+                        },
+                    )
+                    .on_hover_text(if shuffle_on {
+                        "Shuffle: On"
+                    } else {
+                        "Shuffle: Off"
+                    })
+                    .clicked()
+                    {
+                        toggle_shuffle = true;
+                    }
+                });
+            },
+        );
+
+        ui.add_space(8.0);
+
+        let items_snapshot: Vec<(usize, String, Option<u64>)> = self
+            .playlist
+            .items()
+            .iter()
+            .enumerate()
+            .map(|(i, it)| (i, it.title.clone(), it.duration_secs))
+            .collect();
+
+        egui::ScrollArea::vertical()
+            .id_salt("kino_playlist_scroll")
+            .max_height(250.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.set_width(card_w);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for (idx, title, dur) in &items_snapshot {
+                    let is_active = cur_idx == Some(*idx);
+                    let row_id = Id::new(("pl_row", *idx));
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(card_w, 30.0), Sense::click());
+                    let hover_t = ui
+                        .ctx()
+                        .animate_bool_with_time(row_id.with("h"), resp.hovered(), 0.12);
+                    let active_t = ui
+                        .ctx()
+                        .animate_bool_with_time(row_id.with("a"), is_active, 0.14);
+                    let p = ui.painter();
+
+                    let idle_fill = Color32::from_rgba_unmultiplied(
+                        255,
+                        255,
+                        255,
+                        (10.0 + hover_t * 18.0) as u8,
+                    );
+                    let act_fill = Color32::from_rgba_unmultiplied(
+                        ACCENT_ORANGE.r(),
+                        ACCENT_ORANGE.g(),
+                        ACCENT_ORANGE.b(),
+                        (54.0 + hover_t * 22.0) as u8,
+                    );
+                    p.rect_filled(
+                        rect,
+                        CornerRadius::same(10),
+                        with_alpha(lerp_color_rgba(idle_fill, act_fill, active_t), alpha),
+                    );
+                    if active_t > 0.01 {
+                        p.rect_stroke(
+                            rect,
+                            CornerRadius::same(10),
+                            Stroke::new(
+                                1.0_f32,
+                                with_alpha(
+                                    Color32::from_rgba_unmultiplied(
+                                        ACCENT_GLOW.r(),
+                                        ACCENT_GLOW.g(),
+                                        ACCENT_GLOW.b(),
+                                        (130.0 * active_t) as u8,
+                                    ),
+                                    alpha,
+                                ),
+                            ),
+                            StrokeKind::Inside,
+                        );
+                    }
+
+                    let row_hovered = ui.rect_contains_pointer(rect);
+                    let right_reserve = if row_hovered { 68.0 } else if dur.is_some() { 46.0 } else { 12.0 };
+                    let text_col = with_alpha(
+                        lerp_color_rgb(
+                            lerp_color_rgb(TEXT_PRIMARY, ACCENT_ICE, hover_t),
+                            ACCENT_ICE,
+                            active_t,
+                        ),
+                        alpha,
+                    );
+                    let mut job = egui::text::LayoutJob::single_section(
+                        format!("{}. {title}", idx + 1),
+                        egui::TextFormat {
+                            font_id: if is_active {
+                                font_semibold(12.0)
+                            } else {
+                                font_medium(12.0)
+                            },
+                            color: text_col,
+                            ..Default::default()
+                        },
+                    );
+                    job.wrap = egui::text::TextWrapping {
+                        max_width: (card_w - 14.0 - right_reserve).max(60.0),
+                        max_rows: 1,
+                        break_anywhere: true,
+                        overflow_character: Some('…'),
+                    };
+                    let galley = p.layout_job(job);
+                    let text_y = rect.center().y - galley.mesh_bounds.center().y;
+                    p.galley(Pos2::new(rect.left() + 10.0, text_y), galley, text_col);
+
+                    let mut action_clicked = false;
+                    if row_hovered {
+                        let btns_rect = Rect::from_min_max(
+                            Pos2::new(rect.right() - 66.0, rect.top()),
+                            Pos2::new(rect.right() - 4.0, rect.bottom()),
+                        );
+                        let mut b_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(btns_rect)
+                                .layout(Layout::right_to_left(Align::Center)),
+                        );
+                        b_ui.spacing_mut().item_spacing.x = 2.0;
+
+                        let rm_r = Rect::from_center_size(
+                            Pos2::new(btns_rect.right() - 10.0, rect.center().y),
+                            Vec2::splat(18.0),
+                        );
+                        let rm_resp = b_ui.interact(rm_r, row_id.with("rm"), Sense::click());
+                        draw_close_icon(
+                            b_ui.painter(),
+                            Rect::from_center_size(rm_r.center(), Vec2::splat(10.0)),
+                            if rm_resp.hovered() {
+                                ERROR_CORAL
+                            } else {
+                                with_alpha(TEXT_MUTED, alpha)
+                            },
+                        );
+                        if rm_resp.on_hover_text("Remove").clicked() {
+                            remove_idx = Some(*idx);
+                            action_clicked = true;
+                        }
+
+                        if *idx + 1 < pl_len {
+                            let dn_r = Rect::from_center_size(
+                                Pos2::new(btns_rect.right() - 30.0, rect.center().y),
+                                Vec2::splat(18.0),
+                            );
+                            let dn_resp = b_ui.interact(dn_r, row_id.with("dn"), Sense::click());
+                            draw_chevron_icon(
+                                b_ui.painter(),
+                                Rect::from_center_size(dn_r.center(), Vec2::splat(10.0)),
+                                if dn_resp.hovered() {
+                                    ACCENT_ICE
+                                } else {
+                                    with_alpha(TEXT_MUTED, alpha)
+                                },
+                                false,
+                            );
+                            if dn_resp.on_hover_text("Move down").clicked() {
+                                move_op = Some((*idx, *idx + 1));
+                                action_clicked = true;
+                            }
+                        }
+
+                        if *idx > 0 {
+                            let up_r = Rect::from_center_size(
+                                Pos2::new(btns_rect.right() - 50.0, rect.center().y),
+                                Vec2::splat(18.0),
+                            );
+                            let up_resp = b_ui.interact(up_r, row_id.with("up"), Sense::click());
+                            draw_chevron_icon(
+                                b_ui.painter(),
+                                Rect::from_center_size(up_r.center(), Vec2::splat(10.0)),
+                                if up_resp.hovered() {
+                                    ACCENT_ICE
+                                } else {
+                                    with_alpha(TEXT_MUTED, alpha)
+                                },
+                                true,
+                            );
+                            if up_resp.on_hover_text("Move up").clicked() {
+                                move_op = Some((*idx, *idx - 1));
+                                action_clicked = true;
+                            }
+                        }
+                    } else if let Some(d) = dur {
+                        let d_rect = Rect::from_min_max(
+                            Pos2::new(rect.right() - 48.0, rect.top()),
+                            Pos2::new(rect.right() - 10.0, rect.bottom()),
+                        );
+                        paint_ink_centered_text(
+                            p,
+                            d_rect,
+                            egui::Align2::RIGHT_CENTER,
+                            format_time(*d as f64),
+                            font_medium(11.0),
+                            with_alpha(TEXT_MUTED, alpha),
+                        );
+                    }
+
+                    if !action_clicked && resp.clicked() {
+                        play_idx = Some(*idx);
+                    }
+                }
+            });
+
+        if items_snapshot.is_empty() {
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("Queue is empty.\nAdd files, folders, or .m3u/.m3u8/.pls")
+                    .size(11.5)
+                    .color(with_alpha(TEXT_MUTED, alpha)),
+            );
+        }
+
+        if toggle_shuffle {
+            self.playlist.toggle_shuffle();
+            self.last_activity = Instant::now();
+        }
+        if cycle_repeat {
+            self.playlist.cycle_repeat();
+            self.sync_loop_playback();
+            self.last_activity = Instant::now();
+        }
+        if let Some((from, to)) = move_op {
+            self.playlist.move_item(from, to);
+            self.last_activity = Instant::now();
+        }
+        if let Some(idx) = remove_idx {
+            match self.playlist.remove(idx) {
+                RemoveOutcome::Unchanged => self.sync_loop_playback(),
+                RemoveOutcome::CurrentChanged(path) => self.open_media_file(path),
+                RemoveOutcome::BecameEmpty => {
+                    self.hud_popover = HudPopover::None;
+                }
+            }
+            self.last_activity = Instant::now();
+        }
+        if let Some(idx) = play_idx {
+            self.play_playlist_index(idx);
+        }
+        if add_clicked {
+            self.pick_and_add_to_playlist();
+        }
+        if save_clicked {
+            self.pick_and_save_playlist();
+        }
+        if clear_clicked {
+            if let Some(cur) = self.player.media().map(|m| m.path.clone()) {
+                self.playlist.set_single(cur);
+                if let Some(info) = self.player.media() {
+                    self.playlist
+                        .update_current_metadata(info.header_label(), info.duration_secs);
+                }
+                self.sync_loop_playback();
+            } else {
+                self.playlist.clear();
+            }
+            self.last_activity = Instant::now();
         }
     }
 
@@ -2152,7 +2806,9 @@ impl MediaPlayerApp {
     ) {
         // Riga a 3 colonne con altezza fissa 42px e Align::Center perfetto su tutti gli elementi
         let row_h = 42.0;
-        let side_w = ((row_w - 150.0) * 0.5).max(110.0);
+        let show_track_nav = self.playlist.len() > 1;
+        let min_center = if show_track_nav { 196.0 } else { 150.0 };
+        let side_w = ((row_w - min_center) * 0.5).max(118.0);
         let center_w = row_w - side_w * 2.0;
 
         ui.allocate_ui_with_layout(
@@ -2226,15 +2882,38 @@ impl MediaPlayerApp {
                     },
                 );
 
-                // Colonna centrale: -5s, Play/Pausa (morphing animato), +5s — perfettamente centrati!
+                // Colonna centrale: [Prev,] -5s, Play/Pausa (morphing animato), +5s [, Next] — perfettamente centrati!
                 ui.allocate_ui_with_layout(
                     Vec2::new(center_w, row_h),
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.set_min_width(center_w);
-                        ui.spacing_mut().item_spacing.x = 12.0;
-                        let controls_w = 32.0 + 12.0 + 40.0 + 12.0 + 32.0;
+                        let spacing = if show_track_nav { 8.0 } else { 12.0 };
+                        ui.spacing_mut().item_spacing.x = spacing;
+                        let controls_w = if show_track_nav {
+                            28.0 + spacing + 32.0 + spacing + 40.0 + spacing + 32.0 + spacing + 28.0
+                        } else {
+                            32.0 + spacing + 40.0 + spacing + 32.0
+                        };
                         ui.add_space(((center_w - controls_w) * 0.5).max(0.0));
+
+                        if show_track_nav {
+                            let has_prev = self.playlist.has_prev();
+                            if icon_circle_button(
+                                ui,
+                                Id::new("btn_prev_track"),
+                                28.0,
+                                false,
+                                if has_prev { alpha } else { alpha * 0.35 },
+                                |p, r, c| draw_track_nav_icon(p, r, c, false),
+                            )
+                            .on_hover_text("Previous track (PageUp)")
+                            .clicked()
+                                && has_prev
+                            {
+                                self.play_prev_track();
+                            }
+                        }
 
                         let step = self.settings.seek_step_secs;
                         let step_lbl = step as u32;
@@ -2285,16 +2964,34 @@ impl MediaPlayerApp {
                         {
                             self.seek_relative_with_feedback(step);
                         }
+
+                        if show_track_nav {
+                            let has_next = self.playlist.has_next();
+                            if icon_circle_button(
+                                ui,
+                                Id::new("btn_next_track"),
+                                28.0,
+                                false,
+                                if has_next { alpha } else { alpha * 0.35 },
+                                |p, r, c| draw_track_nav_icon(p, r, c, true),
+                            )
+                            .on_hover_text("Next track (PageDown)")
+                            .clicked()
+                                && has_next
+                            {
+                                self.play_next_track();
+                            }
+                        }
                     },
                 );
 
-                // Colonna destra: Fullscreen + Equalizer + Speed (Impostazioni resta in alto)
+                // Colonna destra: Fullscreen + Playlist + Subtitles + Equalizer + Speed (Impostazioni resta in alto)
                 ui.allocate_ui_with_layout(
                     Vec2::new(side_w, row_h),
                     Layout::right_to_left(Align::Center),
                     |ui| {
                         ui.set_min_width(side_w);
-                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().item_spacing.x = 5.0;
 
                         let fs_tip = if self.fullscreen {
                             "Exit fullscreen (F / Esc)"
@@ -2313,6 +3010,38 @@ impl MediaPlayerApp {
                         .clicked()
                         {
                             self.toggle_fullscreen(ctx);
+                        }
+
+                        let pl_active =
+                            self.playlist.len() > 1 || self.hud_popover == HudPopover::Playlist;
+                        let pl_act_t = ctx.animate_bool_with_time(
+                            Id::new("btn_pl_act"),
+                            pl_active,
+                            0.16,
+                        );
+                        if icon_circle_button(
+                            ui,
+                            Id::new("btn_pl_hud"),
+                            30.0,
+                            false,
+                            alpha,
+                            |p, r, c| {
+                                let col = with_alpha(
+                                    lerp_color_rgb(c, ACCENT_GLOW, pl_act_t),
+                                    alpha,
+                                );
+                                draw_playlist_icon(p, r, col);
+                            },
+                        )
+                        .on_hover_text("Playlist (P)")
+                        .clicked()
+                        {
+                            self.hud_popover = if self.hud_popover == HudPopover::Playlist {
+                                HudPopover::None
+                            } else {
+                                HudPopover::Playlist
+                            };
+                            self.last_activity = Instant::now();
                         }
 
                         let sub_active = self.subtitles.active_index().is_some()
@@ -2346,6 +3075,7 @@ impl MediaPlayerApp {
                             self.last_activity = Instant::now();
                         } else if sub_resp.secondary_clicked() {
                             self.subtitles.toggle();
+                            self.bitmap_sub_cache.clear();
                             self.last_activity = Instant::now();
                         }
 
@@ -2642,6 +3372,17 @@ impl eframe::App for MediaPlayerApp {
             self.video_renderer.lock().unwrap().upload_frame(frame);
         }
 
+        if matches!(self.player.state(), PlayerState::Ended) {
+            if !self.track_end_handled {
+                self.track_end_handled = true;
+                if let Some(next_path) = self.playlist.next_auto() {
+                    self.open_media_file(next_path);
+                }
+            }
+        } else {
+            self.track_end_handled = false;
+        }
+
         let hide_cursor = self.update_animations(ctx);
         self.render_viewport(ctx);
         self.render_floating_hud(ctx);
@@ -2665,7 +3406,13 @@ impl eframe::App for MediaPlayerApp {
                 self.settings_open,
             );
             if outcome.changed {
-                self.player.set_loop_playback(self.settings.loop_playback);
+                let target_repeat = if self.settings.loop_playback {
+                    RepeatMode::All
+                } else {
+                    RepeatMode::Off
+                };
+                self.playlist.set_repeat(target_repeat);
+                self.sync_loop_playback();
                 self.player
                     .set_hardware_acceleration(self.settings.hardware_acceleration);
                 if outcome.default_volume_changed {
@@ -3241,6 +3988,30 @@ fn draw_eq_icon(p: &egui::Painter, r: Rect, c: Color32) {
 
 fn draw_subtitles_icon(p: &egui::Painter, r: Rect, c: Color32) {
     draw_material_icon(p, r, "\u{e048}", 18.0, c);
+}
+
+fn draw_playlist_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    // Offset verticale ottico per bilanciare il peso delle tre barre in alto
+    draw_material_icon(p, r.translate(Vec2::new(0.0, 1.0)), "\u{e05f}", 20.0, c);
+}
+
+fn draw_track_nav_icon(p: &egui::Painter, r: Rect, c: Color32, next: bool) {
+    let glyph = if next { "\u{e044}" } else { "\u{e045}" };
+    draw_material_icon(p, r, glyph, 19.0, c);
+}
+
+fn draw_shuffle_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    draw_material_icon(p, r, "\u{e043}", 16.0, c);
+}
+
+fn draw_repeat_icon(p: &egui::Painter, r: Rect, c: Color32, repeat_one: bool) {
+    let glyph = if repeat_one { "\u{e041}" } else { "\u{e040}" };
+    draw_material_icon(p, r, glyph, 16.0, c);
+}
+
+fn draw_chevron_icon(p: &egui::Painter, r: Rect, c: Color32, up: bool) {
+    let glyph = if up { "\u{e316}" } else { "\u{e313}" };
+    draw_material_icon(p, r, glyph, 16.0, c);
 }
 
 fn subtitle_track_row(

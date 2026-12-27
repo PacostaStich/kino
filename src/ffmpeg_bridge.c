@@ -75,6 +75,7 @@ typedef pthread_mutex_t KinoMutex;
 typedef struct {
     int subtitle_index;
     int is_default;
+    int is_bitmap;
     char codec_name[64];
     char language[32];
     char title[128];
@@ -140,8 +141,11 @@ static int is_bitmap_subtitle_codec_id(enum AVCodecID id) {
     return id == AV_CODEC_ID_HDMV_PGS_SUBTITLE ||
            id == AV_CODEC_ID_DVD_SUBTITLE ||
            id == AV_CODEC_ID_DVB_SUBTITLE ||
-           id == AV_CODEC_ID_XSUB ||
-           id == AV_CODEC_ID_DVB_TELETEXT;
+           id == AV_CODEC_ID_XSUB;
+}
+
+static int is_unsupported_subtitle_codec_id(enum AVCodecID id) {
+    return id == AV_CODEC_ID_DVB_TELETEXT;
 }
 
 static double pick_fps(AVRational r) {
@@ -227,10 +231,11 @@ static int fill_probe_result(AVFormatContext *fmt, KinoProbeResult *out, char *e
             copy_str(out->audio_codec, sizeof(out->audio_codec), avcodec_get_name(par->codec_id));
         } else if (par->codec_type == AVMEDIA_TYPE_SUBTITLE) {
             int idx = sub_stream_counter++;
-            if (!is_bitmap_subtitle_codec_id(par->codec_id) && out->subtitle_count < KINO_MAX_SUBS) {
+            if (!is_unsupported_subtitle_codec_id(par->codec_id) && out->subtitle_count < KINO_MAX_SUBS) {
                 KinoProbeSub *sub = &out->subtitles[out->subtitle_count++];
                 sub->subtitle_index = idx;
                 sub->is_default = (st->disposition & AV_DISPOSITION_DEFAULT) ? 1 : 0;
+                sub->is_bitmap = is_bitmap_subtitle_codec_id(par->codec_id) ? 1 : 0;
                 copy_str(sub->codec_name, sizeof(sub->codec_name), avcodec_get_name(par->codec_id));
                 AVDictionaryEntry *lang = av_dict_get(st->metadata, "language", NULL, 0);
                 if (lang && lang->value) copy_str(sub->language, sizeof(sub->language), lang->value);
@@ -1798,6 +1803,184 @@ int kino_extract_subtitles(
                 }
                 if (txt && txt[0] != '\0') {
                     cb(start, end, txt, user_data);
+                }
+            }
+            avsubtitle_free(&sub);
+        }
+        av_packet_unref(pkt);
+    }
+
+    av_packet_free(&pkt);
+    avcodec_free_context(&codec);
+    avformat_close_input(&fmt);
+    return 0;
+}
+
+typedef void (*KinoBitmapSubCallback)(
+    double start_secs,
+    double end_secs,
+    int canvas_w,
+    int canvas_h,
+    int x,
+    int y,
+    int w,
+    int h,
+    const uint8_t *indices,
+    int stride,
+    const uint32_t *palette,
+    int is_new_packet,
+    void *user_data
+);
+
+int kino_extract_bitmap_subtitles(
+    const char *path,
+    int subtitle_index,
+    KinoBitmapSubCallback cb,
+    void *user_data,
+    char *err_buf,
+    int err_len
+) {
+    init_av_once();
+    if (!path || !cb || subtitle_index < 0) return -1;
+
+    AVFormatContext *fmt = NULL;
+    int ret = avformat_open_input(&fmt, path, NULL, NULL);
+    if (ret < 0) {
+        write_av_err(err_buf, err_len, "Failed to open media for bitmap subtitles", ret);
+        return ret;
+    }
+
+    fmt->probesize = 2 * 1024 * 1024;
+    fmt->max_analyze_duration = 2 * AV_TIME_BASE;
+    ret = avformat_find_stream_info(fmt, NULL);
+    if (ret < 0) {
+        write_av_err(err_buf, err_len, "Failed to inspect bitmap subtitles", ret);
+        avformat_close_input(&fmt);
+        return ret;
+    }
+
+    int stream_idx = -1;
+    int sub_counter = 0;
+    int fallback_video_w = 0;
+    int fallback_video_h = 0;
+    for (unsigned i = 0; i < fmt->nb_streams; i++) {
+        AVStream *st = fmt->streams[i];
+        if (!st->codecpar) continue;
+        if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+            !(st->disposition & AV_DISPOSITION_ATTACHED_PIC) &&
+            fallback_video_w == 0 && st->codecpar->width > 0 && st->codecpar->height > 0) {
+            fallback_video_w = st->codecpar->width;
+            fallback_video_h = st->codecpar->height;
+        }
+        if (st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
+            if (sub_counter == subtitle_index) {
+                stream_idx = (int)i;
+            }
+            sub_counter++;
+        }
+    }
+
+    if (stream_idx < 0) {
+        copy_str(err_buf, (size_t)err_len, "Subtitle track not found");
+        avformat_close_input(&fmt);
+        return -1;
+    }
+
+    for (unsigned i = 0; i < fmt->nb_streams; i++) {
+        if ((int)i != stream_idx) {
+            fmt->streams[i]->discard = AVDISCARD_ALL;
+        }
+    }
+
+    AVStream *st = fmt->streams[stream_idx];
+    const AVCodec *dec = avcodec_find_decoder(st->codecpar->codec_id);
+    if (!dec) {
+        copy_str(err_buf, (size_t)err_len, "Unsupported bitmap subtitle codec");
+        avformat_close_input(&fmt);
+        return -1;
+    }
+
+    AVCodecContext *codec = avcodec_alloc_context3(dec);
+    if (!codec || avcodec_parameters_to_context(codec, st->codecpar) < 0 ||
+        avcodec_open2(codec, dec, NULL) < 0) {
+        copy_str(err_buf, (size_t)err_len, "Failed to open bitmap subtitle decoder");
+        if (codec) avcodec_free_context(&codec);
+        avformat_close_input(&fmt);
+        return -1;
+    }
+
+    AVPacket *pkt = av_packet_alloc();
+    if (!pkt) {
+        copy_str(err_buf, (size_t)err_len, "Out of memory allocating subtitle packet");
+        avcodec_free_context(&codec);
+        avformat_close_input(&fmt);
+        return -1;
+    }
+
+    double time_base = av_q2d(st->time_base);
+    while (av_read_frame(fmt, pkt) >= 0) {
+        if (pkt->stream_index != stream_idx) {
+            av_packet_unref(pkt);
+            continue;
+        }
+        AVSubtitle sub;
+        memset(&sub, 0, sizeof(sub));
+        int got_sub = 0;
+        int dec_ret = avcodec_decode_subtitle2(codec, &sub, &got_sub, pkt);
+        if (dec_ret >= 0 && got_sub) {
+            double base_pts;
+            if (sub.pts != AV_NOPTS_VALUE) {
+                base_pts = (double)sub.pts / (double)AV_TIME_BASE;
+            } else if (pkt->pts != AV_NOPTS_VALUE) {
+                base_pts = (double)pkt->pts * time_base;
+            } else if (pkt->dts != AV_NOPTS_VALUE) {
+                base_pts = (double)pkt->dts * time_base;
+            } else {
+                base_pts = 0.0;
+            }
+            double start = base_pts + (double)sub.start_display_time / 1000.0;
+            if (start < 0.0) start = 0.0;
+
+            double end;
+            if (sub.end_display_time > sub.start_display_time && sub.end_display_time < 36000000u) {
+                end = base_pts + (double)sub.end_display_time / 1000.0;
+            } else if (pkt->duration > 0) {
+                end = base_pts + (double)pkt->duration * time_base;
+            } else {
+                end = -1.0;
+            }
+
+            int canvas_w = codec->width > 0 ? codec->width
+                : (st->codecpar->width > 0 ? st->codecpar->width : fallback_video_w);
+            int canvas_h = codec->height > 0 ? codec->height
+                : (st->codecpar->height > 0 ? st->codecpar->height : fallback_video_h);
+
+            if (sub.num_rects == 0) {
+                cb(start, start, canvas_w, canvas_h, 0, 0, 0, 0, NULL, 0, NULL, 1, user_data);
+            } else {
+                int first = 1;
+                for (unsigned r = 0; r < sub.num_rects; r++) {
+                    AVSubtitleRect *rect = sub.rects[r];
+                    if (!rect) continue;
+                    if (rect->type == SUBTITLE_BITMAP && rect->w > 0 && rect->h > 0 &&
+                        rect->data[0] && rect->data[1]) {
+                        cb(
+                            start,
+                            end,
+                            canvas_w,
+                            canvas_h,
+                            rect->x,
+                            rect->y,
+                            rect->w,
+                            rect->h,
+                            rect->data[0],
+                            rect->linesize[0],
+                            (const uint32_t *)rect->data[1],
+                            first,
+                            user_data
+                        );
+                        first = 0;
+                    }
                 }
             }
             avsubtitle_free(&sub);

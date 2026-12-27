@@ -242,6 +242,7 @@ pub struct SubtitleStreamInfo {
     pub language: Option<String>,
     pub title: Option<String>,
     pub is_default: bool,
+    pub is_bitmap: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -408,8 +409,13 @@ struct FfprobeTags {
 fn is_bitmap_subtitle_codec(codec: &str) -> bool {
     matches!(
         codec,
-        "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "xsub" | "dvb_teletext"
+        "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "xsub"
     )
+}
+
+#[cfg(test)]
+fn is_unsupported_subtitle_codec(codec: &str) -> bool {
+    codec == "dvb_teletext"
 }
 
 #[cfg(test)]
@@ -464,9 +470,10 @@ pub fn parse_ffprobe_json(path: &Path, json: &str) -> Result<MediaInfo, String> 
                 let sub_idx = subtitle_stream_counter;
                 subtitle_stream_counter += 1;
                 let codec = s.codec_name.unwrap_or_else(|| "unknown".into());
-                if !is_bitmap_subtitle_codec(&codec) {
+                if !is_unsupported_subtitle_codec(&codec) {
                     subtitles.push(SubtitleStreamInfo {
                         subtitle_index: sub_idx,
+                        is_bitmap: is_bitmap_subtitle_codec(&codec),
                         codec_name: codec,
                         language: s.tags.as_ref().and_then(|t| t.language.clone()),
                         title: s.tags.as_ref().and_then(|t| t.title.clone()),
@@ -598,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_subtitle_streams_and_skips_bitmap_while_keeping_index() {
+    fn parses_text_and_bitmap_subtitle_streams_with_indices() {
         let json = r#"{
             "streams": [
                 {"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "avg_frame_rate": "24/1"},
@@ -608,12 +615,16 @@ mod tests {
             "format": {"format_name": "matroska", "duration": "100.0"}
         }"#;
         let info = parse_ffprobe_json(Path::new("movie.mkv"), json).unwrap();
-        assert_eq!(info.subtitles.len(), 1);
-        assert_eq!(info.subtitles[0].subtitle_index, 1);
-        assert_eq!(info.subtitles[0].codec_name, "subrip");
-        assert_eq!(info.subtitles[0].language.as_deref(), Some("ita"));
-        assert_eq!(info.subtitles[0].title.as_deref(), Some("Italian"));
-        assert!(info.subtitles[0].is_default);
+        assert_eq!(info.subtitles.len(), 2);
+        assert_eq!(info.subtitles[0].subtitle_index, 0);
+        assert_eq!(info.subtitles[0].codec_name, "hdmv_pgs_subtitle");
+        assert!(info.subtitles[0].is_bitmap);
+        assert_eq!(info.subtitles[1].subtitle_index, 1);
+        assert_eq!(info.subtitles[1].codec_name, "subrip");
+        assert!(!info.subtitles[1].is_bitmap);
+        assert_eq!(info.subtitles[1].language.as_deref(), Some("ita"));
+        assert_eq!(info.subtitles[1].title.as_deref(), Some("Italian"));
+        assert!(info.subtitles[1].is_default);
     }
 
     #[test]

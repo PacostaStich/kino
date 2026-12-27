@@ -1,9 +1,11 @@
+use crate::ffmpeg_ffi::RawBitmapSubtitleEvent;
 use crate::probe::{MediaInfo, SubtitleStreamInfo};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "vtt", "ass", "ssa"];
+const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "vtt", "ass", "ssa", "sup", "idx"];
+const BITMAP_SUBTITLE_EXTENSIONS: &[&str] = &["sup", "idx"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubtitleCue {
@@ -12,11 +14,58 @@ pub struct SubtitleCue {
     pub text: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct BitmapSubtitleRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    palette: Vec<[u8; 4]>,
+    rle_indices: Vec<u8>,
+}
+
+impl BitmapSubtitleRect {
+    pub fn decode_rgba(&self) -> Vec<u8> {
+        let total_px = (self.width as usize).saturating_mul(self.height as usize);
+        let mut out = Vec::with_capacity(total_px * 4);
+        let mut pairs = self.rle_indices.chunks_exact(2);
+        for pair in &mut pairs {
+            let run = pair[0] as usize;
+            let idx = pair[1] as usize;
+            let rgba = self.palette.get(idx).copied().unwrap_or([0, 0, 0, 0]);
+            for _ in 0..run {
+                if out.len() >= total_px * 4 {
+                    break;
+                }
+                out.extend_from_slice(&rgba);
+            }
+        }
+        out.resize(total_px * 4, 0);
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BitmapSubtitleCue {
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub canvas_w: u32,
+    pub canvas_h: u32,
+    pub rects: Vec<BitmapSubtitleRect>,
+}
+
+#[derive(Debug, Clone)]
+pub enum SubtitleData {
+    Text(Vec<SubtitleCue>),
+    Bitmap(Vec<BitmapSubtitleCue>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubtitleTrackSource {
     Embedded {
         media_path: PathBuf,
         subtitle_index: usize,
+        is_bitmap: bool,
     },
     External(PathBuf),
 }
@@ -25,13 +74,14 @@ pub enum SubtitleTrackSource {
 pub struct SubtitleTrack {
     pub label: String,
     pub source: SubtitleTrackSource,
-    pub cues: Option<Vec<SubtitleCue>>,
+    pub is_bitmap: bool,
+    pub data: Option<SubtitleData>,
 }
 
 struct ExtractionResult {
     generation: u64,
     track_index: usize,
-    result: Result<Vec<SubtitleCue>, String>,
+    result: Result<SubtitleData, String>,
 }
 
 pub struct SubtitleManager {
@@ -41,6 +91,7 @@ pub struct SubtitleManager {
     loading_track: Option<usize>,
     last_error: Option<String>,
     generation: u64,
+    data_version: u64,
     rx: Option<Receiver<ExtractionResult>>,
 }
 
@@ -53,12 +104,14 @@ impl SubtitleManager {
             loading_track: None,
             last_error: None,
             generation: 0,
+            data_version: 0,
             rx: None,
         }
     }
 
     pub fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.data_version = self.data_version.wrapping_add(1);
         self.tracks.clear();
         self.active = None;
         self.last_active = None;
@@ -81,8 +134,10 @@ impl SubtitleManager {
                 source: SubtitleTrackSource::Embedded {
                     media_path: media.path.clone(),
                     subtitle_index: sub.subtitle_index,
+                    is_bitmap: sub.is_bitmap,
                 },
-                cues: None,
+                is_bitmap: sub.is_bitmap,
+                data: None,
             });
         }
 
@@ -92,10 +147,12 @@ impl SubtitleManager {
             if is_exact && exact_external.is_none() {
                 exact_external = Some(idx);
             }
+            let is_bitmap = is_bitmap_subtitle_file(&path);
             self.tracks.push(SubtitleTrack {
                 label: format_external_label(&path, &media.path),
                 source: SubtitleTrackSource::External(path),
-                cues: None,
+                is_bitmap,
+                data: None,
             });
         }
 
@@ -137,13 +194,6 @@ impl SubtitleManager {
             return Ok(());
         }
 
-        let cues = match load_subtitle_file(&path) {
-            Ok(c) => c,
-            Err(err) => {
-                self.last_error = Some(err.clone());
-                return Err(err);
-            }
-        };
         let label = match media_path {
             Some(mp) => format_external_label(&path, mp),
             None => path
@@ -152,11 +202,32 @@ impl SubtitleManager {
                 .unwrap_or("External subtitle")
                 .to_string(),
         };
+
+        if is_bitmap_subtitle_file(&path) {
+            let idx = self.tracks.len();
+            self.tracks.push(SubtitleTrack {
+                label,
+                source: SubtitleTrackSource::External(path),
+                is_bitmap: true,
+                data: None,
+            });
+            self.select_track(Some(idx));
+            return Ok(());
+        }
+
+        let cues = match load_subtitle_file(&path) {
+            Ok(c) => c,
+            Err(err) => {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+        };
         let idx = self.tracks.len();
         self.tracks.push(SubtitleTrack {
             label,
             source: SubtitleTrackSource::External(path),
-            cues: Some(cues),
+            is_bitmap: false,
+            data: Some(SubtitleData::Text(cues)),
         });
         self.select_track(Some(idx));
         Ok(())
@@ -164,6 +235,7 @@ impl SubtitleManager {
 
     pub fn select_track(&mut self, index: Option<usize>) {
         self.last_error = None;
+        self.data_version = self.data_version.wrapping_add(1);
         let Some(idx) = index else {
             self.active = None;
             self.loading_track = None;
@@ -175,24 +247,24 @@ impl SubtitleManager {
 
         for (i, t) in self.tracks.iter_mut().enumerate() {
             if i != idx {
-                t.cues = None;
+                t.data = None;
             }
         }
 
         self.active = Some(idx);
         self.last_active = Some(idx);
 
-        if self.tracks[idx].cues.is_some() {
+        if self.tracks[idx].data.is_some() {
             self.loading_track = None;
             return;
         }
 
         match self.tracks[idx].source.clone() {
-            SubtitleTrackSource::External(path) => {
+            SubtitleTrackSource::External(path) if !self.tracks[idx].is_bitmap => {
                 self.loading_track = None;
                 match load_subtitle_file(&path) {
                     Ok(cues) => {
-                        self.tracks[idx].cues = Some(cues);
+                        self.tracks[idx].data = Some(SubtitleData::Text(cues));
                     }
                     Err(err) => {
                         self.last_error = Some(err);
@@ -200,29 +272,48 @@ impl SubtitleManager {
                     }
                 }
             }
+            SubtitleTrackSource::External(path) => {
+                self.spawn_extraction(idx, path, 0, true);
+            }
             SubtitleTrackSource::Embedded {
                 media_path,
                 subtitle_index,
+                is_bitmap,
             } => {
-                if self.loading_track == Some(idx) {
-                    return;
-                }
-                self.generation = self.generation.wrapping_add(1);
-                let generation = self.generation;
-                let (tx, rx) = mpsc::channel();
-                self.rx = Some(rx);
-                self.loading_track = Some(idx);
-
-                thread::spawn(move || {
-                    let result = extract_embedded_subtitles(&media_path, subtitle_index);
-                    let _ = tx.send(ExtractionResult {
-                        generation,
-                        track_index: idx,
-                        result,
-                    });
-                });
+                self.spawn_extraction(idx, media_path, subtitle_index, is_bitmap);
             }
         }
+    }
+
+    fn spawn_extraction(
+        &mut self,
+        idx: usize,
+        media_path: PathBuf,
+        subtitle_index: usize,
+        is_bitmap: bool,
+    ) {
+        if self.loading_track == Some(idx) {
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.loading_track = Some(idx);
+
+        thread::spawn(move || {
+            let result = if is_bitmap {
+                extract_embedded_bitmap_subtitles(&media_path, subtitle_index)
+                    .map(SubtitleData::Bitmap)
+            } else {
+                extract_embedded_subtitles(&media_path, subtitle_index).map(SubtitleData::Text)
+            };
+            let _ = tx.send(ExtractionResult {
+                generation,
+                track_index: idx,
+                result,
+            });
+        });
     }
 
     pub fn toggle(&mut self) -> bool {
@@ -254,9 +345,10 @@ impl SubtitleManager {
         }
         self.loading_track = None;
         match msg.result {
-            Ok(cues) => {
+            Ok(data) => {
                 if let Some(track) = self.tracks.get_mut(msg.track_index) {
-                    track.cues = Some(cues);
+                    track.data = Some(data);
+                    self.data_version = self.data_version.wrapping_add(1);
                 }
             }
             Err(err) => {
@@ -271,7 +363,9 @@ impl SubtitleManager {
 
     pub fn active_text(&self, position_secs: f64) -> Option<String> {
         let idx = self.active?;
-        let cues = self.tracks.get(idx)?.cues.as_deref()?;
+        let Some(SubtitleData::Text(cues)) = self.tracks.get(idx)?.data.as_ref() else {
+            return None;
+        };
         let mut lines: Vec<&str> = Vec::new();
         for cue in cues {
             if cue.start_secs > position_secs {
@@ -287,12 +381,39 @@ impl SubtitleManager {
             Some(lines.join("\n"))
         }
     }
+
+    pub fn active_bitmap(&self, position_secs: f64) -> Option<((u64, usize), &BitmapSubtitleCue)> {
+        let idx = self.active?;
+        let Some(SubtitleData::Bitmap(cues)) = self.tracks.get(idx)?.data.as_ref() else {
+            return None;
+        };
+        let mut matched: Option<(usize, &BitmapSubtitleCue)> = None;
+        for (i, cue) in cues.iter().enumerate() {
+            if cue.start_secs > position_secs {
+                break;
+            }
+            if position_secs < cue.end_secs && !cue.rects.is_empty() {
+                matched = Some((i, cue));
+            }
+        }
+        matched.map(|(i, cue)| ((self.data_version, i), cue))
+    }
 }
 
 pub fn is_subtitle_file(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| SUBTITLE_EXTENSIONS.iter().any(|s| ext.eq_ignore_ascii_case(s)))
+}
+
+pub fn is_bitmap_subtitle_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            BITMAP_SUBTITLE_EXTENSIONS
+                .iter()
+                .any(|s| ext.eq_ignore_ascii_case(s))
+        })
 }
 
 fn format_embedded_label(sub: &SubtitleStreamInfo) -> String {
@@ -304,6 +425,18 @@ fn format_embedded_label(sub: &SubtitleStreamInfo) -> String {
         let lang_upper = lang.to_uppercase();
         if !parts.iter().any(|p| p.eq_ignore_ascii_case(lang)) {
             parts.push(lang_upper);
+        }
+    }
+    if sub.is_bitmap {
+        let tag = match sub.codec_name.as_str() {
+            "hdmv_pgs_subtitle" => "PGS",
+            "dvd_subtitle" => "DVD",
+            "dvb_subtitle" => "DVB",
+            "xsub" => "XSUB",
+            _ => "IMG",
+        };
+        if !parts.iter().any(|p| p.to_uppercase().contains(tag)) {
+            parts.push(tag.to_string());
         }
     }
     if parts.is_empty() {
@@ -385,6 +518,82 @@ fn discover_external_subtitles(media_path: &Path) -> Vec<(PathBuf, bool)> {
 
     found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     found
+}
+
+fn extract_embedded_bitmap_subtitles(
+    media_path: &Path,
+    subtitle_index: usize,
+) -> Result<Vec<BitmapSubtitleCue>, String> {
+    let events = crate::ffmpeg_ffi::extract_bitmap_subtitles(media_path, subtitle_index)?;
+    Ok(build_bitmap_cues(events))
+}
+
+fn build_bitmap_cues(events: Vec<RawBitmapSubtitleEvent>) -> Vec<BitmapSubtitleCue> {
+    let mut cues: Vec<BitmapSubtitleCue> = Vec::new();
+    for ev in events {
+        if ev.is_new_packet {
+            if let Some(prev) = cues.last_mut() {
+                if prev.end_secs < 0.0 {
+                    prev.end_secs = ev.start_secs.max(prev.start_secs);
+                }
+            }
+            if let Some(rect) = ev.rect {
+                cues.push(BitmapSubtitleCue {
+                    start_secs: ev.start_secs,
+                    end_secs: ev.end_secs,
+                    canvas_w: ev.canvas_w,
+                    canvas_h: ev.canvas_h,
+                    rects: vec![BitmapSubtitleRect {
+                        x: rect.x,
+                        y: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                        palette: rect.palette,
+                        rle_indices: rect.rle_indices,
+                    }],
+                });
+            }
+        } else if let (Some(last), Some(rect)) = (cues.last_mut(), ev.rect) {
+            last.rects.push(BitmapSubtitleRect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+                palette: rect.palette,
+                rle_indices: rect.rle_indices,
+            });
+        }
+    }
+
+    for cue in &mut cues {
+        if cue.end_secs < 0.0 {
+            cue.end_secs = cue.start_secs + 6.0;
+        }
+        if cue.canvas_w == 0 || cue.canvas_h == 0 {
+            let max_r = cue
+                .rects
+                .iter()
+                .map(|r| (r.x.max(0) as u32).saturating_add(r.width))
+                .max()
+                .unwrap_or(0);
+            let max_b = cue
+                .rects
+                .iter()
+                .map(|r| (r.y.max(0) as u32).saturating_add(r.height))
+                .max()
+                .unwrap_or(0);
+            if cue.canvas_w == 0 {
+                cue.canvas_w = max_r.max(720);
+            }
+            if cue.canvas_h == 0 {
+                cue.canvas_h = max_b.max(480);
+            }
+        }
+    }
+
+    cues.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+    cues.retain(|c| c.end_secs > c.start_secs && !c.rects.is_empty());
+    cues
 }
 
 fn extract_embedded_subtitles(media_path: &Path, subtitle_index: usize) -> Result<Vec<SubtitleCue>, String> {
@@ -646,7 +855,8 @@ mod tests {
         mgr.tracks.push(SubtitleTrack {
             label: "Test".into(),
             source: SubtitleTrackSource::External(PathBuf::from("test.srt")),
-            cues: Some(vec![
+            is_bitmap: false,
+            data: Some(SubtitleData::Text(vec![
                 SubtitleCue {
                     start_secs: 1.0,
                     end_secs: 3.0,
@@ -657,7 +867,7 @@ mod tests {
                     end_secs: 4.0,
                     text: "Line B".into(),
                 },
-            ]),
+            ])),
         });
         mgr.select_track(Some(0));
         assert_eq!(mgr.active_text(0.5), None);
@@ -723,24 +933,132 @@ mod tests {
         mgr.tracks.push(SubtitleTrack {
             label: "EN".into(),
             source: SubtitleTrackSource::External(a),
-            cues: None,
+            is_bitmap: false,
+            data: None,
         });
         mgr.tracks.push(SubtitleTrack {
             label: "IT".into(),
             source: SubtitleTrackSource::External(b),
-            cues: None,
+            is_bitmap: false,
+            data: None,
         });
 
         mgr.select_track(Some(0));
         assert_eq!(mgr.active_text(1.5).as_deref(), Some("English"));
-        assert!(mgr.tracks[0].cues.is_some());
-        assert!(mgr.tracks[1].cues.is_none());
+        assert!(mgr.tracks[0].data.is_some());
+        assert!(mgr.tracks[1].data.is_none());
 
         mgr.select_track(Some(1));
         assert_eq!(mgr.active_text(1.5).as_deref(), Some("Italiano"));
-        assert!(mgr.tracks[0].cues.is_none());
-        assert!(mgr.tracks[1].cues.is_some());
+        assert!(mgr.tracks[0].data.is_none());
+        assert!(mgr.tracks[1].data.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_bitmap_subtitle_extensions() {
+        assert!(is_subtitle_file(Path::new("movie.sup")));
+        assert!(is_subtitle_file(Path::new("movie.idx")));
+        assert!(is_bitmap_subtitle_file(Path::new("movie.SUP")));
+        assert!(is_bitmap_subtitle_file(Path::new("movie.idx")));
+        assert!(!is_bitmap_subtitle_file(Path::new("movie.srt")));
+    }
+
+    #[test]
+    fn decodes_bitmap_rle_to_rgba() {
+        let mut palette = vec![[0, 0, 0, 0]; 256];
+        palette[1] = [255, 128, 64, 255];
+        palette[2] = [10, 20, 30, 128];
+        let rect = BitmapSubtitleRect {
+            x: 10,
+            y: 20,
+            width: 3,
+            height: 2,
+            palette,
+            rle_indices: vec![2, 1, 3, 2, 1, 0],
+        };
+        let rgba = rect.decode_rgba();
+        assert_eq!(rgba.len(), 3 * 2 * 4);
+        assert_eq!(&rgba[0..4], &[255, 128, 64, 255]);
+        assert_eq!(&rgba[4..8], &[255, 128, 64, 255]);
+        assert_eq!(&rgba[8..12], &[10, 20, 30, 128]);
+        assert_eq!(&rgba[20..24], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn builds_bitmap_cues_with_pgs_clear_and_multi_rect() {
+        use crate::ffmpeg_ffi::RawBitmapSubtitleRect;
+        let mk_rect = |x, y, w, h| {
+            let mut palette = vec![[0, 0, 0, 0]; 256];
+            palette[1] = [255, 255, 255, 255];
+            RawBitmapSubtitleRect {
+                x,
+                y,
+                width: w,
+                height: h,
+                palette,
+                rle_indices: vec![(w * h) as u8, 1],
+            }
+        };
+
+        let events = vec![
+            RawBitmapSubtitleEvent {
+                start_secs: 1.0,
+                end_secs: -1.0,
+                canvas_w: 1920,
+                canvas_h: 1080,
+                is_new_packet: true,
+                rect: Some(mk_rect(100, 900, 4, 2)),
+            },
+            RawBitmapSubtitleEvent {
+                start_secs: 1.0,
+                end_secs: -1.0,
+                canvas_w: 1920,
+                canvas_h: 1080,
+                is_new_packet: false,
+                rect: Some(mk_rect(100, 940, 4, 2)),
+            },
+            // Clear packet closes the open-ended PGS cue at 3.5s
+            RawBitmapSubtitleEvent {
+                start_secs: 3.5,
+                end_secs: 3.5,
+                canvas_w: 1920,
+                canvas_h: 1080,
+                is_new_packet: true,
+                rect: None,
+            },
+            // EOF open-ended cue with unknown canvas gets 6s fallback and inferred canvas
+            RawBitmapSubtitleEvent {
+                start_secs: 10.0,
+                end_secs: -1.0,
+                canvas_w: 0,
+                canvas_h: 0,
+                is_new_packet: true,
+                rect: Some(mk_rect(10, 20, 4, 2)),
+            },
+        ];
+
+        let cues = build_bitmap_cues(events);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].rects.len(), 2);
+        assert!((cues[0].end_secs - 3.5).abs() < 1e-6);
+        assert_eq!((cues[1].canvas_w, cues[1].canvas_h), (720, 480));
+        assert!((cues[1].end_secs - 16.0).abs() < 1e-6);
+
+        let mut mgr = SubtitleManager::new();
+        mgr.tracks.push(SubtitleTrack {
+            label: "ENG · PGS".into(),
+            source: SubtitleTrackSource::External(PathBuf::from("movie.sup")),
+            is_bitmap: true,
+            data: Some(SubtitleData::Bitmap(cues)),
+        });
+        mgr.active = Some(0);
+        assert!(mgr.active_bitmap(0.5).is_none());
+        let (k1, c1) = mgr.active_bitmap(2.0).unwrap();
+        assert_eq!(k1.1, 0);
+        assert_eq!(c1.rects.len(), 2);
+        assert!(mgr.active_bitmap(3.5).is_none());
+        assert!(mgr.active_bitmap(12.0).is_some());
     }
 }
