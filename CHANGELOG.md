@@ -4,6 +4,19 @@ Notable changes to Kino are listed here.
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-27
+
+### Added
+- Timeline preview thumbnails. Hover over the progress bar to see a decoded frame from that timestamp without interrupting playback.
+- Embedded chapter support with a chapter menu and `[` / `]` shortcuts to jump between sections.
+- Picture controls for brightness, contrast, and aspect ratio (Auto, 16:9, 4:3, 21:9, 1:1, Stretch), plus support for the display aspect ratio stored in the file.
+- Custom keyboard shortcuts under **Settings → Shortcuts** for all 16 actions, including Ctrl, Alt, and Shift combinations. Right-click a shortcut to reset it, or click **Reset shortcuts** to restore defaults.
+- Scroll over the mute button to adjust volume; the icon shows the percentage while scrolling and fades back afterward.
+
+### Fixed
+- The speed button (`1x`) now matches the width and spacing of the other circular control buttons and expands into a pill for longer labels like `1.25x`.
+- Fixed vertical alignment between icons and labels with descenders (such as *Brightness* and *Aspect ratio*) in the picture menu.
+
 ## [0.1.4] - 2026-12-27
 
 ### Added

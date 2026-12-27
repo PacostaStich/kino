@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/PacostaStich/kino/releases/tag/v0.1.4"><img alt="Release" src="https://img.shields.io/badge/release-v0.1.4-f2622a?style=flat-square" /></a>
+  <a href="https://github.com/PacostaStich/kino/releases/tag/v0.1.5"><img alt="Release" src="https://img.shields.io/badge/release-v0.1.5-f2622a?style=flat-square" /></a>
   <a href="https://www.rust-lang.org/"><img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square&logo=rust&logoColor=white" /></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" /></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-informational?style=flat-square" />
@@ -81,9 +81,9 @@ sudo apt install pkg-config libavformat-dev libavcodec-dev libavutil-dev libswre
 
 ### Windows Installer (Recommended)
 
-Download `Kino-0.1.4-setup.exe` (~40 MB) from the [latest release](https://github.com/PacostaStich/kino/releases/latest) and run it. It bundles everything required for playback, does not ask for administrator rights, and leaves your system `PATH` untouched.
+Download `Kino-0.1.5-setup.exe` (~40 MB) from the [latest release](https://github.com/PacostaStich/kino/releases/latest) and run it. It bundles everything required for playback, does not ask for administrator rights, and leaves your system `PATH` untouched.
 
-> Starting with v0.1.2, Kino includes an in-app updater under **Settings → Updates**. If you are on v0.1.1 or earlier, install `Kino-0.1.4-setup.exe` manually once; later updates can be installed from inside the app.
+> Starting with v0.1.2, Kino includes an in-app updater under **Settings → Updates**. If you are on v0.1.1 or earlier, install `Kino-0.1.5-setup.exe` manually once; later updates can be installed from inside the app.
 
 ### Build from Source
 
@@ -125,6 +125,8 @@ sh packaging/linux/install.sh
 
 ## Keyboard Shortcuts & Controls
 
+All shortcuts below are defaults and can be customized in **Settings → Shortcuts**.
+
 | Input | Action |
 | :--- | :--- |
 | `Space` | Play / Pause |
@@ -133,11 +135,14 @@ sh packaging/linux/install.sh
 | `M` | Mute / Unmute |
 | `C` | Toggle subtitles on / off |
 | `P` | Toggle playlist |
+| `[` / `]` | Previous / next chapter |
+| `A` | Cycle aspect ratio |
 | `PageUp` / `PageDown` | Previous / next track in playlist |
 | `F` | Toggle fullscreen |
 | `O` | Open a media file or playlist |
 | `,` | Open / close Settings |
 | `Esc` | Close Settings / popup, or exit fullscreen |
+| Scroll on mute icon | Adjust volume |
 | Click on video | Play / Pause |
 | Double-click on video | Toggle fullscreen |
 | Drag & drop | Open dropped media files, folders, playlists, or subtitles |

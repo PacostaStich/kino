@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Kino 0.1.4 | Native Rust and FFmpeg desktop media player</title>
+  <title>Kino 0.1.5 | Native Rust and FFmpeg desktop media player</title>
   <meta name="description" content="Kino is a native desktop video and audio player written in Rust and backed by FFmpeg. Frameless dark window, frosted-glass controls, playlists, 3-band EQ, subtitles, and MIT licensed.">
   <meta name="theme-color" content="#0B0E13">
   <link rel="icon" href="assets/kino-icon.svg" type="image/svg+xml">
@@ -47,8 +47,8 @@
             <a
               class="btn-primary"
               id="hero-download-btn"
-              href="https://github.com/PacostaStich/kino/releases/download/v0.1.4/Kino-0.1.4-setup.exe"
-              download="Kino-0.1.4-setup.exe"
+              href="https://github.com/PacostaStich/kino/releases/download/v0.1.5/Kino-0.1.5-setup.exe"
+              download="Kino-0.1.5-setup.exe"
               data-download-primary
             >
               <svg class="btn-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -65,7 +65,7 @@
           </div>
 
           <p class="hero__meta hero-anim" id="hero-download-meta" style="--hero-delay: 320ms">
-            <code>Kino-0.1.4-setup.exe</code> (36.7 MB, Windows x64) · macOS &amp; Linux available · MIT License
+            <code>Kino-0.1.5-setup.exe</code> (36.8 MB, Windows x64) · macOS &amp; Linux available · MIT License
           </p>
         </header>
 
@@ -333,7 +333,7 @@
           <article class="craft__panel craft__panel--shortcuts">
             <h3 class="craft__panel-title">Keyboard</h3>
             <p class="sc-body">
-              Most actions have a single-key shortcut. Click to pause, double-click for fullscreen.
+              Rebind any shortcut in Settings → Shortcuts. Click to pause, double-click for fullscreen.
             </p>
             <dl class="key-grid">
               <div><dt><kbd>Space</kbd></dt><dd>Play / Pause</dd></div>
@@ -342,9 +342,11 @@
               <div><dt><kbd>M</kbd></dt><dd>Mute</dd></div>
               <div><dt><kbd>C</kbd></dt><dd>Subtitles</dd></div>
               <div><dt><kbd>P</kbd></dt><dd>Playlist</dd></div>
+              <div><dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Chapters</dd></div>
+              <div><dt><kbd>A</kbd></dt><dd>Aspect ratio</dd></div>
               <div><dt><kbd>PgUp</kbd> <kbd>PgDn</kbd></dt><dd>Prev / Next</dd></div>
               <div><dt><kbd>F</kbd></dt><dd>Fullscreen</dd></div>
-              <div><dt><kbd>O</kbd></dt><dd>Open / Playlist</dd></div>
+              <div><dt><kbd>O</kbd></dt><dd>Open file</dd></div>
               <div><dt><kbd>,</kbd></dt><dd>Settings</dd></div>
               <div><dt><kbd>Esc</kbd></dt><dd>Close / Exit</dd></div>
             </dl>
@@ -378,7 +380,7 @@ kino path/to/playlist.m3u8</code></pre>
       <div class="sc-wrap install__grid">
         <div class="install__primary" data-sc-in data-sc-stagger="85">
           <h2 class="sc-display sc-display--lg" data-release-heading>
-            Download Kino 0.1.4
+            Download Kino 0.1.5
           </h2>
           <p class="sc-body install__lead">
             Prebuilt packages for Windows, macOS, and Linux download directly from this page. Windows and macOS bundles include FFmpeg with no extra setup.
@@ -396,16 +398,16 @@ kino path/to/playlist.m3u8</code></pre>
                 <div class="download-card__info">
                   <div class="download-card__title-row">
                     <strong class="download-card__title">Windows Installer (x64)</strong>
-                    <span class="download-card__badge" data-asset-size="win">36.7 MB</span>
+                    <span class="download-card__badge" data-asset-size="win">36.8 MB</span>
                   </div>
                   <p class="download-card__meta">
-                    <code data-asset-file="win">Kino-0.1.4-setup.exe</code> · Bundles FFmpeg, no administrator rights required, leaves <code>PATH</code> untouched.
+                    <code data-asset-file="win">Kino-0.1.5-setup.exe</code> · Bundles FFmpeg, no administrator rights required, leaves <code>PATH</code> untouched.
                   </p>
                 </div>
                 <a
                   class="btn-primary download-card__btn"
-                  href="https://github.com/PacostaStich/kino/releases/download/v0.1.4/Kino-0.1.4-setup.exe"
-                  download="Kino-0.1.4-setup.exe"
+                  href="https://github.com/PacostaStich/kino/releases/download/v0.1.5/Kino-0.1.5-setup.exe"
+                  download="Kino-0.1.5-setup.exe"
                   data-asset-link="win"
                 >
                   <svg class="btn-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -439,13 +441,13 @@ cd kino &amp;&amp; cargo build --release</code></pre>
                     <span class="download-card__badge" data-asset-size="mac">18.4 MB</span>
                   </div>
                   <p class="download-card__meta">
-                    <code data-asset-file="mac">Kino-0.1.4-macos-arm64.dmg</code> · Standalone <code>Kino.app</code> with FFmpeg packaged inside. Drag to Applications.
+                    <code data-asset-file="mac">Kino-0.1.5-macos-arm64.dmg</code> · Standalone <code>Kino.app</code> with FFmpeg packaged inside. Drag to Applications.
                   </p>
                 </div>
                 <a
                   class="btn-primary download-card__btn"
-                  href="https://github.com/PacostaStich/kino/releases/download/v0.1.4/Kino-0.1.4-macos-arm64.dmg"
-                  download="Kino-0.1.4-macos-arm64.dmg"
+                  href="https://github.com/PacostaStich/kino/releases/download/v0.1.5/Kino-0.1.5-macos-arm64.dmg"
+                  download="Kino-0.1.5-macos-arm64.dmg"
                   data-asset-link="mac"
                 >
                   <svg class="btn-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -481,13 +483,13 @@ bash packaging/macos/package.sh</code></pre>
                     <span class="download-card__badge" data-asset-size="linux">4.4 MB</span>
                   </div>
                   <p class="download-card__meta">
-                    <code data-asset-file="linux">Kino-0.1.4-linux-x86_64.tar.gz</code> · Prebuilt binary with desktop entry, icons, and <code>install.sh</code>.
+                    <code data-asset-file="linux">Kino-0.1.5-linux-x86_64.tar.gz</code> · Prebuilt binary with desktop entry, icons, and <code>install.sh</code>.
                   </p>
                 </div>
                 <a
                   class="btn-primary download-card__btn"
-                  href="https://github.com/PacostaStich/kino/releases/download/v0.1.4/Kino-0.1.4-linux-x86_64.tar.gz"
-                  download="Kino-0.1.4-linux-x86_64.tar.gz"
+                  href="https://github.com/PacostaStich/kino/releases/download/v0.1.5/Kino-0.1.5-linux-x86_64.tar.gz"
+                  download="Kino-0.1.5-linux-x86_64.tar.gz"
                   data-asset-link="linux"
                 >
                   <svg class="btn-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -501,10 +503,10 @@ bash packaging/macos/package.sh</code></pre>
                 Extract and install into <code>~/.local</code> with desktop integration:
               </p>
               <div class="code-box">
-                <pre><code data-linux-install-cmd>tar -xzf Kino-0.1.4-linux-x86_64.tar.gz
-cd Kino-0.1.4
+                <pre><code data-linux-install-cmd>tar -xzf Kino-0.1.5-linux-x86_64.tar.gz
+cd Kino-0.1.5
 sh packaging/linux/install.sh ./kino</code></pre>
-                <button type="button" class="copy-btn" data-linux-install-copy data-copy="tar -xzf Kino-0.1.4-linux-x86_64.tar.gz&#10;cd Kino-0.1.4&#10;sh packaging/linux/install.sh ./kino">Copy</button>
+                <button type="button" class="copy-btn" data-linux-install-copy data-copy="tar -xzf Kino-0.1.5-linux-x86_64.tar.gz&#10;cd Kino-0.1.5&#10;sh packaging/linux/install.sh ./kino">Copy</button>
               </div>
 
               <details class="source-fold">
@@ -530,7 +532,7 @@ sh packaging/linux/install.sh</code></pre>
         <aside class="install__limits" aria-labelledby="limits-heading" data-sc-in data-sc-stagger="90">
           <h3 class="install__limits-title" id="limits-heading">Known limitations</h3>
           <p class="sc-body">
-            Kino 0.1.4 is an early release with two current limits:
+            Kino 0.1.5 is an early release with two current limits:
           </p>
           <ul class="limits-list" data-sc-in data-sc-stagger="95">
             <li>
@@ -563,14 +565,14 @@ sh packaging/linux/install.sh</code></pre>
           Open source, free to use.
         </h2>
         <p class="sc-body colophon__copy">
-          Kino 0.1.4 is written in Rust and backed by FFmpeg under the MIT License.
+          Kino 0.1.5 is written in Rust and backed by FFmpeg under the MIT License.
         </p>
         <div class="colophon__actions">
           <a
             class="btn-primary"
             id="colophon-download-btn"
-            href="https://github.com/PacostaStich/kino/releases/download/v0.1.4/Kino-0.1.4-setup.exe"
-            download="Kino-0.1.4-setup.exe"
+            href="https://github.com/PacostaStich/kino/releases/download/v0.1.5/Kino-0.1.5-setup.exe"
+            download="Kino-0.1.5-setup.exe"
             data-download-primary
           >
             <svg class="btn-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -589,7 +591,7 @@ sh packaging/linux/install.sh</code></pre>
           </a>
         </div>
         <footer class="colophon__meta">
-          <span data-release-version>Kino v0.1.4</span>
+          <span data-release-version>Kino v0.1.5</span>
           <span>MIT License, © 2026 PacostaStich</span>
         </footer>
       </div>

@@ -1,6 +1,6 @@
 [package]
 name = "kino"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 description = "Desktop media player written in Rust and backed by FFmpeg"
 authors = ["PacostaStich"]
