@@ -117,7 +117,9 @@ kino path/to/playlist.m3u8
 
 ### Desktop Installation (macOS & Linux)
 
-On macOS, build a standalone `Kino.app` bundle and `.dmg` image with FFmpeg bundled inside:
+On macOS (Apple Silicon), download `Kino-0.1.5-macos-arm64.dmg` from the [latest release](https://github.com/PacostaStich/kino/releases/latest), open it, and drag **Kino** into your **Applications** folder. It includes FFmpeg, so no extra setup is needed.
+
+To build from source on macOS (Intel or Apple Silicon) and package a standalone `Kino.app` and `.dmg`:
 ```bash
 cargo build --release
 bash packaging/macos/package.sh
