@@ -64,10 +64,12 @@ jobs:
             libswscale-dev \
             libasound2-dev \
             libxkbcommon-dev \
+            libxkbcommon-x11-dev \
             libwayland-dev \
             libx11-dev \
             libxcursor-dev \
             libxi-dev \
+            libxrandr-dev \
             libgl1-mesa-dev
 
       - name: Install dependencies (macOS)

@@ -45,13 +45,36 @@ export LDAI_OUTPUT="$OUT_PATH"
 
 rm -f "$OUT_PATH"
 
+# winit/eframe load these libraries via dlopen(), so linuxdeploy does not detect them automatically.
+LIB_ARGS=()
+for SONAME in \
+    libxkbcommon.so.0 \
+    libxkbcommon-x11.so.0 \
+    libX11-xcb.so.1 \
+    libXcursor.so.1 \
+    libXi.so.6 \
+    libXrandr.so.2 \
+    libwayland-client.so.0 \
+    libwayland-cursor.so.0 \
+    libwayland-egl.so.1; do
+    LIB_PATH="$(ldconfig -p 2>/dev/null | awk -v name="$SONAME" '$1 == name && $2 ~ /x86-64/ { print $NF; exit }')"
+    if [[ -z "$LIB_PATH" ]]; then
+        LIB_PATH="$(ldconfig -p 2>/dev/null | awk -v name="$SONAME" '$1 == name { print $NF; exit }')"
+    fi
+    if [[ -n "$LIB_PATH" && -e "$LIB_PATH" ]]; then
+        echo "Bundling runtime library: $LIB_PATH"
+        LIB_ARGS+=(--library "$LIB_PATH")
+    fi
+done
+
 (
     cd "$DIST_DIR"
     "$LINUXDEPLOY_BIN" \
         --appdir "$APPDIR" \
         --executable "$BIN_SRC" \
         --desktop-file "$REPO_ROOT/packaging/linux/kino.desktop" \
-        --icon-file "$ICON_PNG"
+        --icon-file "$ICON_PNG" \
+        "${LIB_ARGS[@]}"
 
     # Keep the scalable icon for desktop themes while ensuring the top-level
     # icon is PNG (required by appimagetool / AppImage catalog to generate .DirIcon).
