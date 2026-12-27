@@ -508,13 +508,13 @@
         url: 'https://github.com/PacostaStich/kino/releases/download/v0.1.5/Kino-0.1.5-linux-x86_64.tar.gz'
       },
       linuxAppImage: {
-        available: false,
+        available: true,
         label: 'Download AppImage',
         shortPlatform: 'Linux x86_64 AppImage',
         others: 'Windows & macOS available',
         file: 'Kino-0.1.5-linux-x86_64.AppImage',
-        size: 'Next release',
-        url: 'https://github.com/PacostaStich/kino/releases'
+        size: 'Portable',
+        url: 'https://github.com/PacostaStich/kino/releases/download/v0.1.5/Kino-0.1.5-linux-x86_64.AppImage'
       }
     }
   };
@@ -589,12 +589,10 @@
     var appImageSizeEl = document.querySelector('[data-asset-size="linux-appimage"]');
     if (appImageSizeEl && appImage.size) appImageSizeEl.textContent = appImage.size;
     var appImageCtaEl = document.querySelector('[data-asset-cta="linux-appimage"]');
-    if (appImageCtaEl) appImageCtaEl.textContent = appImage.available ? 'Download .AppImage' : 'View releases';
+    if (appImageCtaEl) appImageCtaEl.textContent = 'Download .AppImage';
     var appImageNoteEl = document.querySelector('[data-asset-note="linux-appimage"]');
     if (appImageNoteEl) {
-      appImageNoteEl.textContent = appImage.available
-        ? 'Single portable file you can make executable and run directly.'
-        : 'Single portable file you can make executable and run directly. Available starting with the next release.';
+      appImageNoteEl.textContent = 'Single file you can make executable and run directly.';
     }
 
     var appImageCmd =

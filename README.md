@@ -63,7 +63,7 @@ Kino is a native desktop player written in Rust for local video and audio files.
 ## Requirements
 
 - Windows installer: everything needed for playback is included, so you do not need to install FFmpeg separately.
-- Linux AppImage (starting with the next release): a single downloadable file that includes the desktop entry and icon, with no extra setup needed beyond making it executable.
+- Linux AppImage: a single downloadable file with the desktop entry and icon included. Make it executable and run it.
 - Building from source: Rust (`cargo`), a C compiler, and FFmpeg development libraries (plus `pkg-config` on macOS and Linux). Set `FFMPEG_DIR` if FFmpeg is installed in a custom directory. On Windows, the build picks up `Gyan.FFmpeg.Shared` automatically.
 
 ### Installing build dependencies
@@ -123,20 +123,20 @@ cargo build --release
 bash packaging/macos/package.sh
 ```
 
-On Linux, starting with the next release you can use the **AppImage** from the [releases page](https://github.com/PacostaStich/kino/releases) — download `Kino-<version>-linux-x86_64.AppImage`, make it executable, and run it directly:
+On Linux, download `Kino-0.1.5-linux-x86_64.AppImage` from the [latest release](https://github.com/PacostaStich/kino/releases/latest), make it executable, and run it:
 ```bash
-chmod +x Kino-<version>-linux-x86_64.AppImage
-./Kino-<version>-linux-x86_64.AppImage
+chmod +x Kino-0.1.5-linux-x86_64.AppImage
+./Kino-0.1.5-linux-x86_64.AppImage
 ```
 
-You can also download the `.tar.gz` archive from the [latest release](https://github.com/PacostaStich/kino/releases/latest), extract it, and install the binary, desktop entry, and app icon into `~/.local`:
+You can also grab the `.tar.gz` archive from the same release, extract it, and install the binary, desktop entry, and icon into `~/.local`:
 ```bash
-tar -xzf Kino-<version>-linux-x86_64.tar.gz
-cd Kino-<version>
+tar -xzf Kino-0.1.5-linux-x86_64.tar.gz
+cd Kino-0.1.5
 sh packaging/linux/install.sh ./kino
 ```
 
-Or build from source on Linux and either install into `~/.local` or create an AppImage locally:
+If you prefer building from source on Linux, you can install into `~/.local` or generate an AppImage locally:
 ```bash
 cargo build --release
 sh packaging/linux/install.sh
