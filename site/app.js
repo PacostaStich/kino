@@ -481,31 +481,31 @@
   // --------------------------------------------------------------------------
   var RELEASE_API = 'https://api.github.com/repos/PacostaStich/kino/releases/latest';
   var releaseData = {
-    version: '0.1.3',
+    version: '0.1.4',
     assets: {
       win: {
         label: 'Download for Windows',
         shortPlatform: 'Windows x64',
         others: 'macOS & Linux available',
-        file: 'Kino-0.1.3-setup.exe',
+        file: 'Kino-0.1.4-setup.exe',
         size: '36.7 MB',
-        url: 'https://github.com/PacostaStich/kino/releases/download/v0.1.3/Kino-0.1.3-setup.exe'
+        url: 'https://github.com/PacostaStich/kino/releases/download/v0.1.4/Kino-0.1.4-setup.exe'
       },
       mac: {
         label: 'Download for macOS',
         shortPlatform: 'macOS Apple Silicon',
         others: 'Windows & Linux available',
-        file: 'Kino-0.1.3-macos-arm64.dmg',
+        file: 'Kino-0.1.4-macos-arm64.dmg',
         size: '18.3 MB',
-        url: 'https://github.com/PacostaStich/kino/releases/download/v0.1.3/Kino-0.1.3-macos-arm64.dmg'
+        url: 'https://github.com/PacostaStich/kino/releases/download/v0.1.4/Kino-0.1.4-macos-arm64.dmg'
       },
       linux: {
         label: 'Download for Linux',
         shortPlatform: 'Linux x86_64',
         others: 'Windows & macOS available',
-        file: 'Kino-0.1.3-linux-x86_64.tar.gz',
+        file: 'Kino-0.1.4-linux-x86_64.tar.gz',
         size: '4.0 MB',
-        url: 'https://github.com/PacostaStich/kino/releases/download/v0.1.3/Kino-0.1.3-linux-x86_64.tar.gz'
+        url: 'https://github.com/PacostaStich/kino/releases/download/v0.1.4/Kino-0.1.4-linux-x86_64.tar.gz'
       }
     }
   };
@@ -640,7 +640,7 @@
           renderDownloads();
         }
       })
-      .catch(function () { /* keep static v0.1.3 fallback */ });
+      .catch(function () { /* keep static v0.1.4 fallback */ });
   }
 
   Array.prototype.slice.call(document.querySelectorAll('.copy-btn')).forEach(function (btn) {

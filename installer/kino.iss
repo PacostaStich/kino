@@ -1,5 +1,5 @@
 #define MyAppName "Kino"
-#define MyAppVersion "0.1.3"
+#define MyAppVersion "0.1.4"
 #define MyAppPublisher "PacostaStich"
 #define MyAppURL "https://github.com/PacostaStich/kino"
 #define MyAppExeName "kino.exe"

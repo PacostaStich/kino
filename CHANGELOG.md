@@ -4,6 +4,17 @@ Notable changes to Kino are listed here.
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-27
+
+### Added
+- Built-in playlists. You can open multiple files, whole folders, or `.m3u`, `.m3u8`, and `.pls` files from the file picker, by dragging and dropping them onto the window, or from the command line. Reorder or remove tracks in the queue, switch between shuffle and repeat modes (off, all, or one), and save your queue as `.m3u8`. Press `P` to open or close the playlist, and `PageUp` or `PageDown` to jump between tracks.
+- Image-based (bitmap) subtitles, including Blu-ray PGS, DVD, and DVB tracks, plus external `.sup` and `.idx` files.
+- Embedded broadcast teletext (DVB teletext) subtitles.
+- Direct GPU video rendering on macOS and Linux when the graphics driver supports it, reducing memory copies during hardware playback. Kino falls back to memory transfer automatically if the driver does not support it or the video is larger than the GPU limit.
+
+### Changed
+- Polished control alignment and added playlist icons across the interface.
+
 ## [0.1.3] - 2026-12-27
 
 ### Added
