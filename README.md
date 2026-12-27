@@ -28,8 +28,8 @@ Kino is a native desktop player written in Rust for local video and audio files.
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/screenshots/audio.png" alt="Kino audio mode with reactive ambient glow" /><br />
-      <sub>Audio mode with animated background colors that react to the music</sub>
+      <img src="docs/screenshots/audio.png" alt="Kino audio mode with cover art, track details, and reactive ambient glow" /><br />
+      <sub>Audio mode with cover art, track details, and animated background colors</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/screenshots/settings.png" alt="Kino frosted-glass settings overlay" /><br />
