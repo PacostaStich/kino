@@ -20,7 +20,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             name: Linux (x86_64)
             platform: linux
           - os: macos-latest
@@ -106,6 +106,10 @@ jobs:
           chmod +x "$STAGE/kino" "$STAGE/packaging/linux/install.sh"
           tar -C "$(dirname "$STAGE")" -czf "dist/${ARCHIVE}" "$(basename "$STAGE")"
 
+      - name: Build Linux AppImage
+        if: matrix.platform == 'linux'
+        run: bash packaging/linux/appimage.sh
+
       - name: Package macOS bundle and DMG
         if: matrix.platform == 'macos'
         run: bash packaging/macos/package.sh
@@ -125,6 +129,7 @@ jobs:
           name: dist-${{ matrix.platform }}
           path: |
             dist/*.tar.gz
+            dist/*.AppImage
             dist/*.dmg
             dist/*.exe
           if-no-files-found: error
