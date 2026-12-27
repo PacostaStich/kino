@@ -125,10 +125,10 @@ cargo build --release
 bash packaging/macos/package.sh
 ```
 
-On Linux, download `Kino-0.1.5-linux-x86_64.AppImage` from the [latest release](https://github.com/PacostaStich/kino/releases/latest), make it executable, and run it:
+On Linux, download `Kino-0.1.5-x86_64.AppImage` from the [latest release](https://github.com/PacostaStich/kino/releases/latest), make it executable, and run it:
 ```bash
-chmod +x Kino-0.1.5-linux-x86_64.AppImage
-./Kino-0.1.5-linux-x86_64.AppImage
+chmod +x Kino-0.1.5-x86_64.AppImage
+./Kino-0.1.5-x86_64.AppImage
 ```
 
 To add Kino to your app menu and set it as your default media player (so you can open video and audio files directly instead of launching Kino first and picking them inside the app), integrate the AppImage with [AppImageLauncher](https://github.com/TheAssassin/AppImageLauncher).

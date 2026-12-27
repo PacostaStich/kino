@@ -17,12 +17,11 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 APPDIR="$TMP_DIR/Kino.AppDir"
-OUT_PATH="$DIST_DIR/Kino-${VERSION}-linux-${ARCH}.AppImage"
+OUT_PATH="$DIST_DIR/Kino-${VERSION}-${ARCH}.AppImage"
 ICON_PNG="$TMP_DIR/kino.png"
 
 mkdir -p "$DIST_DIR" "$APPDIR/usr/share/icons/hicolor/scalable/apps"
 cp "$REPO_ROOT/assets/kino-icon.png" "$ICON_PNG"
-cp "$REPO_ROOT/assets/kino-icon.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/kino.svg"
 
 if [[ -n "${LINUXDEPLOY:-}" ]]; then
     LINUXDEPLOY_BIN="$LINUXDEPLOY"
@@ -38,6 +37,7 @@ fi
 
 export APPIMAGE_EXTRACT_AND_RUN=1
 export NO_STRIP=1
+export LINUXDEPLOY_OUTPUT_VERSION="$VERSION"
 export VERSION
 export ARCH
 export OUTPUT="$OUT_PATH"
@@ -51,7 +51,18 @@ rm -f "$OUT_PATH"
         --appdir "$APPDIR" \
         --executable "$BIN_SRC" \
         --desktop-file "$REPO_ROOT/packaging/linux/kino.desktop" \
-        --icon-file "$ICON_PNG" \
+        --icon-file "$ICON_PNG"
+
+    # Keep the scalable icon for desktop themes while ensuring the top-level
+    # icon is PNG (required by appimagetool / AppImage catalog to generate .DirIcon).
+    cp "$REPO_ROOT/assets/kino-icon.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/kino.svg"
+    if [[ ! -e "$APPDIR/kino.png" ]]; then
+        cp "$ICON_PNG" "$APPDIR/kino.png"
+    fi
+    ln -sf "kino.png" "$APPDIR/.DirIcon"
+
+    "$LINUXDEPLOY_BIN" \
+        --appdir "$APPDIR" \
         --output appimage
 )
 

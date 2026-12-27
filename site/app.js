@@ -512,9 +512,9 @@
         label: 'Download AppImage',
         shortPlatform: 'Linux x86_64 AppImage',
         others: 'Windows & macOS available',
-        file: 'Kino-0.1.5-linux-x86_64.AppImage',
+        file: 'Kino-0.1.5-x86_64.AppImage',
         size: 'Portable',
-        url: 'https://github.com/PacostaStich/kino/releases/download/v0.1.5/Kino-0.1.5-linux-x86_64.AppImage'
+        url: 'https://github.com/PacostaStich/kino/releases/download/v0.1.5/Kino-0.1.5-x86_64.AppImage'
       }
     }
   };
