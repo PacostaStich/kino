@@ -19,6 +19,8 @@ out vec4 frag_color;
 uniform sampler2D u_tex_y;
 uniform sampler2D u_tex_uv;
 uniform int u_full_range;
+uniform float u_brightness;
+uniform float u_contrast;
 void main() {
     float raw_y = texture(u_tex_y, v_uv).r;
     vec2 raw_uv = texture(u_tex_uv, v_uv).rg;
@@ -31,6 +33,7 @@ void main() {
         y - 0.1873 * uv.x - 0.4681 * uv.y,
         y + 1.8556 * uv.x
     );
+    rgb = (rgb - 0.5) * u_contrast + 0.5 + u_brightness;
     frag_color = vec4(clamp(rgb, 0.0, 1.0), 1.0);
 }
 "#;
@@ -44,6 +47,8 @@ uniform sampler2DRect u_tex_uv;
 uniform vec2 u_size_y;
 uniform vec2 u_size_uv;
 uniform int u_full_range;
+uniform float u_brightness;
+uniform float u_contrast;
 void main() {
     float raw_y = texture(u_tex_y, v_uv * u_size_y).r;
     vec2 raw_uv = texture(u_tex_uv, v_uv * u_size_uv).rg;
@@ -56,6 +61,7 @@ void main() {
         y - 0.1873 * uv.x - 0.4681 * uv.y,
         y + 1.8556 * uv.x
     );
+    rgb = (rgb - 0.5) * u_contrast + 0.5 + u_brightness;
     frag_color = vec4(clamp(rgb, 0.0, 1.0), 1.0);
 }
 "#;
@@ -64,8 +70,12 @@ const FRAG_RGBA_SRC: &str = r#"#version 330 core
 in vec2 v_uv;
 out vec4 frag_color;
 uniform sampler2D u_tex_rgba;
+uniform float u_brightness;
+uniform float u_contrast;
 void main() {
-    frag_color = vec4(texture(u_tex_rgba, v_uv).rgb, 1.0);
+    vec3 rgb = texture(u_tex_rgba, v_uv).rgb;
+    rgb = (rgb - 0.5) * u_contrast + 0.5 + u_brightness;
+    frag_color = vec4(clamp(rgb, 0.0, 1.0), 1.0);
 }
 "#;
 
@@ -484,8 +494,14 @@ struct GlResources {
     loc_y: Option<glow::UniformLocation>,
     loc_uv: Option<glow::UniformLocation>,
     loc_full_range: Option<glow::UniformLocation>,
+    loc_nv12_brightness: Option<glow::UniformLocation>,
+    loc_nv12_contrast: Option<glow::UniformLocation>,
     #[allow(dead_code)]
     loc_rgba: Option<glow::UniformLocation>,
+    #[allow(dead_code)]
+    loc_rgba_brightness: Option<glow::UniformLocation>,
+    #[allow(dead_code)]
+    loc_rgba_contrast: Option<glow::UniformLocation>,
     tex_width: usize,
     tex_height: usize,
     #[cfg(target_os = "windows")]
@@ -502,6 +518,10 @@ struct GlResources {
     loc_rect_size_uv: Option<glow::UniformLocation>,
     #[cfg(target_os = "macos")]
     loc_rect_full_range: Option<glow::UniformLocation>,
+    #[cfg(target_os = "macos")]
+    loc_rect_brightness: Option<glow::UniformLocation>,
+    #[cfg(target_os = "macos")]
+    loc_rect_contrast: Option<glow::UniformLocation>,
     #[cfg(target_os = "macos")]
     macos_tex_y: Option<glow::Texture>,
     #[cfg(target_os = "macos")]
@@ -525,6 +545,8 @@ pub struct Nv12GlRenderer {
     pending: Option<VideoFrame>,
     active: ActiveMode,
     clear_requested: bool,
+    brightness: f32,
+    contrast: f32,
 }
 
 impl Nv12GlRenderer {
@@ -534,7 +556,14 @@ impl Nv12GlRenderer {
             pending: None,
             active: ActiveMode::None,
             clear_requested: false,
+            brightness: 0.0,
+            contrast: 1.0,
         }
+    }
+
+    pub fn set_image_adjust(&mut self, brightness: f32, contrast: f32) {
+        self.brightness = brightness.clamp(-0.5, 0.5);
+        self.contrast = contrast.clamp(0.5, 1.5);
     }
 
     pub fn upload_frame(&mut self, frame: VideoFrame) {
@@ -703,6 +732,12 @@ impl Nv12GlRenderer {
                 if let Some(loc) = &res.loc_full_range {
                     gl.uniform_1_i32(Some(loc), 0);
                 }
+                if let Some(loc) = &res.loc_nv12_brightness {
+                    gl.uniform_1_f32(Some(loc), self.brightness);
+                }
+                if let Some(loc) = &res.loc_nv12_contrast {
+                    gl.uniform_1_f32(Some(loc), self.contrast);
+                }
                 gl.bind_vertex_array(Some(res.vao));
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 gl.bind_vertex_array(None);
@@ -714,11 +749,11 @@ impl Nv12GlRenderer {
             ActiveMode::Gpu(frame) => {
                 if let VideoFrameData::Gpu { pool, slot, .. } = &frame.data {
                     #[cfg(target_os = "windows")]
-                    paint_gpu_d3d11(gl, res, pool, *slot);
+                    paint_gpu_d3d11(gl, res, pool, *slot, self.brightness, self.contrast);
                     #[cfg(target_os = "macos")]
-                    paint_gpu_macos(gl, res, pool, *slot);
+                    paint_gpu_macos(gl, res, pool, *slot, self.brightness, self.contrast);
                     #[cfg(target_os = "linux")]
-                    paint_gpu_linux(gl, res, pool, *slot);
+                    paint_gpu_linux(gl, res, pool, *slot, self.brightness, self.contrast);
                     #[cfg(not(any(
                         target_os = "windows",
                         target_os = "macos",
@@ -777,7 +812,14 @@ impl Nv12GlRenderer {
 }
 
 #[cfg(target_os = "windows")]
-fn paint_gpu_d3d11(gl: &glow::Context, res: &mut GlResources, pool: &Arc<GpuPool>, slot: usize) {
+fn paint_gpu_d3d11(
+    gl: &glow::Context,
+    res: &mut GlResources,
+    pool: &Arc<GpuPool>,
+    slot: usize,
+    brightness: f32,
+    contrast: f32,
+) {
     if slot >= KINO_GPU_SLOTS {
         return;
     }
@@ -877,6 +919,12 @@ fn paint_gpu_d3d11(gl: &glow::Context, res: &mut GlResources, pool: &Arc<GpuPool
         if let Some(loc) = &res.loc_rgba {
             gl.uniform_1_i32(Some(loc), 0);
         }
+        if let Some(loc) = &res.loc_rgba_brightness {
+            gl.uniform_1_f32(Some(loc), brightness);
+        }
+        if let Some(loc) = &res.loc_rgba_contrast {
+            gl.uniform_1_f32(Some(loc), contrast);
+        }
         gl.bind_vertex_array(Some(res.vao));
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
         gl.bind_vertex_array(None);
@@ -888,7 +936,14 @@ fn paint_gpu_d3d11(gl: &glow::Context, res: &mut GlResources, pool: &Arc<GpuPool
 }
 
 #[cfg(target_os = "macos")]
-fn paint_gpu_macos(gl: &glow::Context, res: &mut GlResources, pool: &Arc<GpuPool>, slot: usize) {
+fn paint_gpu_macos(
+    gl: &glow::Context,
+    res: &mut GlResources,
+    pool: &Arc<GpuPool>,
+    slot: usize,
+    brightness: f32,
+    contrast: f32,
+) {
     if slot >= KINO_GPU_SLOTS {
         return;
     }
@@ -969,6 +1024,12 @@ fn paint_gpu_macos(gl: &glow::Context, res: &mut GlResources, pool: &Arc<GpuPool
         if let Some(loc) = &res.loc_rect_full_range {
             gl.uniform_1_i32(Some(loc), desc.is_full_range);
         }
+        if let Some(loc) = &res.loc_rect_brightness {
+            gl.uniform_1_f32(Some(loc), brightness);
+        }
+        if let Some(loc) = &res.loc_rect_contrast {
+            gl.uniform_1_f32(Some(loc), contrast);
+        }
         gl.bind_vertex_array(Some(res.vao));
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
         gl.bind_vertex_array(None);
@@ -981,7 +1042,14 @@ fn paint_gpu_macos(gl: &glow::Context, res: &mut GlResources, pool: &Arc<GpuPool
 }
 
 #[cfg(target_os = "linux")]
-fn paint_gpu_linux(gl: &glow::Context, res: &mut GlResources, pool: &Arc<GpuPool>, slot: usize) {
+fn paint_gpu_linux(
+    gl: &glow::Context,
+    res: &mut GlResources,
+    pool: &Arc<GpuPool>,
+    slot: usize,
+    brightness: f32,
+    contrast: f32,
+) {
     if slot >= KINO_GPU_SLOTS {
         return;
     }
@@ -1053,6 +1121,12 @@ fn paint_gpu_linux(gl: &glow::Context, res: &mut GlResources, pool: &Arc<GpuPool
         if let Some(loc) = &res.loc_full_range {
             gl.uniform_1_i32(Some(loc), desc.is_full_range);
         }
+        if let Some(loc) = &res.loc_nv12_brightness {
+            gl.uniform_1_f32(Some(loc), brightness);
+        }
+        if let Some(loc) = &res.loc_nv12_contrast {
+            gl.uniform_1_f32(Some(loc), contrast);
+        }
         gl.bind_vertex_array(Some(res.vao));
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
         gl.bind_vertex_array(None);
@@ -1081,7 +1155,11 @@ fn init_gl_resources(gl: &glow::Context) -> Option<GlResources> {
         let loc_y = gl.get_uniform_location(nv12_program, "u_tex_y");
         let loc_uv = gl.get_uniform_location(nv12_program, "u_tex_uv");
         let loc_full_range = gl.get_uniform_location(nv12_program, "u_full_range");
+        let loc_nv12_brightness = gl.get_uniform_location(nv12_program, "u_brightness");
+        let loc_nv12_contrast = gl.get_uniform_location(nv12_program, "u_contrast");
         let loc_rgba = gl.get_uniform_location(rgba_program, "u_tex_rgba");
+        let loc_rgba_brightness = gl.get_uniform_location(rgba_program, "u_brightness");
+        let loc_rgba_contrast = gl.get_uniform_location(rgba_program, "u_contrast");
 
         #[cfg(target_os = "macos")]
         let (
@@ -1091,6 +1169,8 @@ fn init_gl_resources(gl: &glow::Context) -> Option<GlResources> {
             loc_rect_size_y,
             loc_rect_size_uv,
             loc_rect_full_range,
+            loc_rect_brightness,
+            loc_rect_contrast,
             macos_tex_y,
             macos_tex_uv,
         ) = {
@@ -1100,9 +1180,13 @@ fn init_gl_resources(gl: &glow::Context) -> Option<GlResources> {
             let loc_sy = prog.and_then(|p| gl.get_uniform_location(p, "u_size_y"));
             let loc_suv = prog.and_then(|p| gl.get_uniform_location(p, "u_size_uv"));
             let loc_fr = prog.and_then(|p| gl.get_uniform_location(p, "u_full_range"));
+            let loc_rb = prog.and_then(|p| gl.get_uniform_location(p, "u_brightness"));
+            let loc_rc = prog.and_then(|p| gl.get_uniform_location(p, "u_contrast"));
             let ty = create_rect_linear_texture(gl);
             let tuv = create_rect_linear_texture(gl);
-            (prog, loc_ry, loc_ruv, loc_sy, loc_suv, loc_fr, ty, tuv)
+            (
+                prog, loc_ry, loc_ruv, loc_sy, loc_suv, loc_fr, loc_rb, loc_rc, ty, tuv,
+            )
         };
 
         #[cfg(target_os = "linux")]
@@ -1124,7 +1208,11 @@ fn init_gl_resources(gl: &glow::Context) -> Option<GlResources> {
             loc_y,
             loc_uv,
             loc_full_range,
+            loc_nv12_brightness,
+            loc_nv12_contrast,
             loc_rgba,
+            loc_rgba_brightness,
+            loc_rgba_contrast,
             tex_width: 0,
             tex_height: 0,
             #[cfg(target_os = "windows")]
@@ -1141,6 +1229,10 @@ fn init_gl_resources(gl: &glow::Context) -> Option<GlResources> {
             loc_rect_size_uv,
             #[cfg(target_os = "macos")]
             loc_rect_full_range,
+            #[cfg(target_os = "macos")]
+            loc_rect_brightness,
+            #[cfg(target_os = "macos")]
+            loc_rect_contrast,
             #[cfg(target_os = "macos")]
             macos_tex_y,
             #[cfg(target_os = "macos")]

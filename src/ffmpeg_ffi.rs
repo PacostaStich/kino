@@ -1,4 +1,6 @@
-use crate::probe::{AudioInfo, CoverArt, MediaInfo, MediaMetadata, SubtitleStreamInfo, VideoInfo};
+use crate::probe::{
+    AudioInfo, Chapter, CoverArt, MediaInfo, MediaMetadata, SubtitleStreamInfo, VideoInfo,
+};
 use std::ffi::{c_char, c_double, c_float, c_int, c_void, CStr, CString};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -112,6 +114,39 @@ extern "C" {
     ) -> c_int;
 
     fn kino_free_buffer(buf: *mut u8);
+
+    fn kino_demuxer_chapter_count(d: *mut c_void) -> c_int;
+
+    fn kino_demuxer_chapter_info(
+        d: *mut c_void,
+        idx: c_int,
+        out_start: *mut c_double,
+        out_end: *mut c_double,
+        title: *mut c_char,
+        title_len: c_int,
+    ) -> c_int;
+
+    fn kino_demuxer_display_aspect(d: *mut c_void) -> c_double;
+
+    fn kino_thumb_open(
+        path: *const c_char,
+        max_w: c_int,
+        max_h: c_int,
+        err_buf: *mut c_char,
+        err_len: c_int,
+    ) -> *mut c_void;
+
+    fn kino_thumb_size(t: *mut c_void, out_w: *mut c_int, out_h: *mut c_int);
+
+    fn kino_thumb_grab(
+        t: *mut c_void,
+        secs: c_double,
+        dst_rgba: *mut u8,
+        dst_len: c_int,
+        out_pts: *mut c_double,
+    ) -> c_int;
+
+    fn kino_thumb_close(t: *mut c_void);
 
     fn kino_demuxer_release(d: *mut c_void);
 
@@ -266,6 +301,7 @@ fn probe_result_to_media_info(
             height: raw.video_height.max(2) as u32,
             fps: raw.video_fps.clamp(1.0, 240.0),
             codec_name: cbuf_to_string(&raw.video_codec),
+            display_aspect: None,
         })
     } else {
         None
@@ -321,6 +357,7 @@ fn probe_result_to_media_info(
         subtitles,
         metadata,
         cover_art,
+        chapters: Vec::new(),
     }
 }
 
@@ -436,7 +473,142 @@ impl DemuxerContext {
         } else {
             None
         };
-        Ok((demux, probe_result_to_media_info(path, &raw, cover_art)))
+        let mut info = probe_result_to_media_info(path, &raw, cover_art);
+        info.chapters = demux.read_chapters(info.duration_secs);
+        if let Some(v) = info.video.as_mut() {
+            let dar = unsafe { kino_demuxer_display_aspect(demux.ptr) };
+            if dar.is_finite() && dar > 0.1 && dar < 10.0 {
+                v.display_aspect = Some(dar);
+            }
+        }
+        Ok((demux, info))
+    }
+
+    /// Legge i capitoli del contenitore (MKV/MP4/...) ordinati, con fine sempre valorizzata.
+    fn read_chapters(&self, duration: Option<f64>) -> Vec<Chapter> {
+        let count = unsafe { kino_demuxer_chapter_count(self.ptr) }.clamp(0, 4096);
+        let mut chapters = Vec::with_capacity(count as usize);
+        for idx in 0..count {
+            let mut start: c_double = 0.0;
+            let mut end: c_double = -1.0;
+            let mut title = [0 as c_char; 256];
+            let rc = unsafe {
+                kino_demuxer_chapter_info(
+                    self.ptr,
+                    idx,
+                    &mut start,
+                    &mut end,
+                    title.as_mut_ptr(),
+                    title.len() as c_int,
+                )
+            };
+            if rc != 0 || !start.is_finite() {
+                continue;
+            }
+            chapters.push(Chapter {
+                start_secs: start.max(0.0),
+                end_secs: end,
+                title: cbuf_to_string(&title).trim().to_string(),
+            });
+        }
+        normalize_chapters(chapters, duration)
+    }
+}
+
+/// Ordina i capitoli, scarta duplicati e completa fine/titoli mancanti.
+pub fn normalize_chapters(mut chapters: Vec<Chapter>, duration: Option<f64>) -> Vec<Chapter> {
+    chapters.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+    chapters.dedup_by(|b, a| (b.start_secs - a.start_secs).abs() < 0.05);
+    if let Some(d) = duration {
+        chapters.retain(|c| c.start_secs < d);
+    }
+    let n = chapters.len();
+    for i in 0..n {
+        let next_start = chapters.get(i + 1).map(|c| c.start_secs);
+        let c = &mut chapters[i];
+        let fallback_end = next_start.or(duration).unwrap_or(c.start_secs);
+        if !c.end_secs.is_finite() || c.end_secs <= c.start_secs {
+            c.end_secs = fallback_end;
+        }
+        if let Some(ns) = next_start {
+            c.end_secs = c.end_secs.min(ns);
+        }
+        if c.title.is_empty() {
+            c.title = format!("Chapter {}", i + 1);
+        }
+    }
+    // Un singolo capitolo che copre tutto il file non aggiunge informazioni utili.
+    if n == 1 {
+        chapters.clear();
+    }
+    chapters
+}
+
+/// Decoder dedicato alle anteprime della timeline (apre il file separatamente dal player).
+pub struct ThumbContext {
+    ptr: *mut c_void,
+    width: u32,
+    height: u32,
+}
+
+unsafe impl Send for ThumbContext {}
+
+impl ThumbContext {
+    pub fn open(path: &Path, max_w: u32, max_h: u32) -> Result<Self, String> {
+        let c_path = path_to_cstring(path)?;
+        let mut err_buf = [0 as c_char; 256];
+        let ptr = unsafe {
+            kino_thumb_open(
+                c_path.as_ptr(),
+                max_w as c_int,
+                max_h as c_int,
+                err_buf.as_mut_ptr(),
+                err_buf.len() as c_int,
+            )
+        };
+        if ptr.is_null() {
+            let msg = cbuf_to_string(&err_buf);
+            return Err(if msg.is_empty() {
+                "Failed to open thumbnail decoder.".to_string()
+            } else {
+                msg
+            });
+        }
+        let mut w: c_int = 0;
+        let mut h: c_int = 0;
+        unsafe { kino_thumb_size(ptr, &mut w, &mut h) };
+        Ok(Self {
+            ptr,
+            width: w.max(0) as u32,
+            height: h.max(0) as u32,
+        })
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Decodifica il keyframe più vicino a `secs`. Ritorna `(rgba, pts)` oppure `None`.
+    pub fn grab(&mut self, secs: f64) -> Option<(Vec<u8>, f64)> {
+        let len = (self.width as usize) * (self.height as usize) * 4;
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        let mut pts: c_double = secs;
+        let rc = unsafe {
+            kino_thumb_grab(self.ptr, secs, buf.as_mut_ptr(), len as c_int, &mut pts)
+        };
+        (rc == 1).then_some((buf, pts))
+    }
+}
+
+impl Drop for ThumbContext {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { kino_thumb_close(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
     }
 }
 
@@ -951,4 +1123,83 @@ pub fn extract_bitmap_subtitles(
         });
     }
     Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probe::hidden_command;
+
+    #[test]
+    fn normalize_chapters_sorts_dedups_and_fills_defaults() {
+        let raw = vec![
+            Chapter { start_secs: 60.0, end_secs: -1.0, title: "".into() },
+            Chapter { start_secs: 0.0, end_secs: 60.0, title: "Intro".into() },
+            Chapter { start_secs: 60.01, end_secs: 120.0, title: "Dup".into() },
+            Chapter { start_secs: 180.0, end_secs: 200.0, title: "Out".into() },
+        ];
+        let out = normalize_chapters(raw, Some(120.0));
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].title, "Intro");
+        assert_eq!(out[0].start_secs, 0.0);
+        assert_eq!(out[0].end_secs, 60.0);
+        assert_eq!(out[1].title, "Chapter 2");
+        assert_eq!(out[1].start_secs, 60.0);
+        assert_eq!(out[1].end_secs, 120.0);
+
+        let single = vec![Chapter { start_secs: 0.0, end_secs: 60.0, title: "Only".into() }];
+        assert!(normalize_chapters(single, Some(60.0)).is_empty());
+    }
+
+    #[test]
+    fn chapters_and_thumbnails_roundtrip_mkv_and_mp4() {
+        let tmp = std::env::temp_dir().join(format!("kino_ch_thumb_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let meta = tmp.join("chapters.ffmeta");
+        std::fs::write(
+            &meta,
+            ";FFMETADATA1\n\
+             [CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=Opening\n\
+             [CHAPTER]\nTIMEBASE=1/1000\nSTART=2000\nEND=4000\ntitle=Middle\n\
+             [CHAPTER]\nTIMEBASE=1/1000\nSTART=4000\nEND=6000\ntitle=Ending\n",
+        )
+        .expect("write ffmetadata");
+
+        for ext in ["mkv", "mp4"] {
+            let out_path = tmp.join(format!("sample.{ext}"));
+            let status = hidden_command("ffmpeg")
+                .args([
+                    "-y",
+                    "-f", "lavfi",
+                    "-i", "testsrc2=size=320x180:rate=25:duration=6",
+                    "-i", meta.to_str().unwrap(),
+                    "-map_metadata", "1",
+                    "-map_chapters", "1",
+                    "-c:v", "libx264",
+                    "-g", "25",
+                    "-pix_fmt", "yuv420p",
+                    out_path.to_str().unwrap(),
+                ])
+                .status()
+                .expect("ffmpeg richiesto per test capitoli/miniature");
+            assert!(status.success(), "ffmpeg failed for {ext}");
+
+            let (_demux, info) =
+                DemuxerContext::open_and_probe(&out_path, 0.0).expect("open_and_probe");
+            assert_eq!(info.chapters.len(), 3, "expected 3 chapters in {ext}");
+            assert_eq!(info.chapters[0].title, "Opening");
+            assert_eq!(info.chapters[1].title, "Middle");
+            assert_eq!(info.chapters[2].title, "Ending");
+            assert!((info.chapters[1].start_secs - 2.0).abs() < 0.1);
+            assert!(info.video.as_ref().and_then(|v| v.display_aspect).is_some());
+
+            let mut thumb = ThumbContext::open(&out_path, 224, 160).expect("ThumbContext::open");
+            let (tw, th) = thumb.size();
+            assert!(tw >= 16 && tw <= 224 && th >= 16 && th <= 160);
+            let (rgba, _pts) = thumb.grab(3.0).expect("thumb.grab(3.0)");
+            assert_eq!(rgba.len(), (tw as usize) * (th as usize) * 4);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

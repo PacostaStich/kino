@@ -226,6 +226,15 @@ pub struct VideoInfo {
     pub height: u32,
     pub fps: f64,
     pub codec_name: String,
+    /// Rapporto d'aspetto di visualizzazione dichiarato dal file (tiene conto dei pixel non quadrati).
+    pub display_aspect: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chapter {
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub title: String,
 }
 
 #[derive(Debug, Clone)]
@@ -255,6 +264,7 @@ pub struct MediaInfo {
     pub subtitles: Vec<SubtitleStreamInfo>,
     pub metadata: MediaMetadata,
     pub cover_art: Option<CoverArt>,
+    pub chapters: Vec<Chapter>,
 }
 
 impl MediaInfo {
@@ -446,6 +456,7 @@ pub fn parse_ffprobe_json(path: &Path, json: &str) -> Result<MediaInfo, String> 
                     height: h,
                     fps,
                     codec_name: s.codec_name.unwrap_or_else(|| "unknown".into()),
+                    display_aspect: None,
                 });
             }
             Some("audio") if audio.is_none() => {
@@ -527,6 +538,7 @@ pub fn parse_ffprobe_json(path: &Path, json: &str) -> Result<MediaInfo, String> 
         subtitles,
         metadata,
         cover_art: None,
+        chapters: Vec::new(),
     })
 }
 

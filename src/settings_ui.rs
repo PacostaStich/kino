@@ -1,4 +1,7 @@
-use crate::settings::AppSettings;
+use crate::settings::{
+    encode_shortcut, format_shortcut_display, key_to_name, AppSettings, ShortcutAction,
+    ShortcutBindings,
+};
 use crate::ui::{
     draw_close_icon, font_medium, font_semibold, lerp, paint_frosted_glass_surface,
     paint_ink_centered_text, with_alpha, GlassBackdrop, ACCENT_GLOW, ACCENT_ICE, ACCENT_ORANGE,
@@ -15,14 +18,30 @@ const TEXT_SECONDARY: Color32 = Color32::from_rgb(212, 214, 224);
 pub enum SettingsTab {
     Playback,
     Appearance,
+    Shortcuts,
     Credits,
 }
 
-const SETTINGS_TABS: [(SettingsTab, &str); 3] = [
+const SETTINGS_TABS: [(SettingsTab, &str); 4] = [
     (SettingsTab::Playback, "Playback"),
     (SettingsTab::Appearance, "Appearance"),
+    (SettingsTab::Shortcuts, "Shortcuts"),
     (SettingsTab::Credits, "Credits"),
 ];
+
+const SHORTCUT_CAPTURE_ID: &str = "kino_shortcut_capture";
+
+pub fn is_capturing_shortcut(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Option<ShortcutAction>>(Id::new(SHORTCUT_CAPTURE_ID)))
+        .flatten()
+        .is_some()
+}
+
+pub fn clear_shortcut_capture(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.insert_temp::<Option<ShortcutAction>>(Id::new(SHORTCUT_CAPTURE_ID), None);
+    });
+}
 
 const TAB_CONTENT_SLIDE_PX: f32 = 18.0;
 
@@ -31,7 +50,8 @@ impl SettingsTab {
         match self {
             Self::Playback => 0,
             Self::Appearance => 1,
-            Self::Credits => 2,
+            Self::Shortcuts => 2,
+            Self::Credits => 3,
         }
     }
 
@@ -235,6 +255,9 @@ pub fn render_settings_modal(
                         SettingsTab::Appearance => {
                             render_appearance_tab(ui, row_w, settings, &mut outcome);
                         }
+                        SettingsTab::Shortcuts => {
+                            render_shortcuts_tab(ui, ctx, row_w, settings, interactive, &mut outcome);
+                        }
                         SettingsTab::Credits => {
                             render_credits_tab(
                                 ui,
@@ -282,6 +305,10 @@ pub fn render_settings_modal(
                 );
             }
 
+            if !interactive || *active_tab != SettingsTab::Shortcuts {
+                clear_shortcut_capture(ctx);
+            }
+
             // Footer con "Ripristina predefiniti" sulle schede di configurazione
             if *active_tab != SettingsTab::Credits {
                 content_ui.add_space(10.0);
@@ -295,12 +322,22 @@ pub fn render_settings_modal(
                                 .color(TEXT_SECONDARY),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if subtle_pill_button(ui, "reset_defaults", "Reset defaults")
-                                .clicked()
-                            {
-                                *settings = AppSettings::default();
-                                outcome.changed = true;
-                                outcome.default_volume_changed = true;
+                            let is_shortcuts = *active_tab == SettingsTab::Shortcuts;
+                            let btn_label = if is_shortcuts {
+                                "Reset shortcuts"
+                            } else {
+                                "Reset defaults"
+                            };
+                            if subtle_pill_button(ui, "reset_defaults", btn_label).clicked() {
+                                if is_shortcuts {
+                                    settings.shortcuts = ShortcutBindings::default();
+                                    clear_shortcut_capture(ctx);
+                                    outcome.changed = true;
+                                } else {
+                                    *settings = AppSettings::default();
+                                    outcome.changed = true;
+                                    outcome.default_volume_changed = true;
+                                }
                             }
                         });
                     },
@@ -739,6 +776,164 @@ fn render_appearance_tab(
     );
 }
 
+fn render_shortcuts_tab(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    row_w: f32,
+    settings: &mut AppSettings,
+    interactive: bool,
+    outcome: &mut SettingsModalOutcome,
+) {
+    let capture_id = Id::new(SHORTCUT_CAPTURE_ID);
+    let mut capturing = ctx
+        .data(|d| d.get_temp::<Option<ShortcutAction>>(capture_id))
+        .flatten();
+
+    if interactive {
+        if let Some(target_action) = capturing {
+            let captured = ctx.input(|i| {
+                if i.key_pressed(egui::Key::Escape) {
+                    return Some(Err(()));
+                }
+                for ev in &i.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } = ev
+                    {
+                        if key_to_name(*key).is_some() {
+                            if let Some(encoded) = encode_shortcut(*modifiers, *key) {
+                                return Some(Ok(encoded));
+                            }
+                        }
+                    }
+                }
+                None
+            });
+            match captured {
+                Some(Ok(binding)) => {
+                    settings.shortcuts.assign(target_action, binding);
+                    outcome.changed = true;
+                    capturing = None;
+                    ctx.data_mut(|d| d.insert_temp::<Option<ShortcutAction>>(capture_id, None));
+                }
+                Some(Err(())) => {
+                    capturing = None;
+                    ctx.data_mut(|d| d.insert_temp::<Option<ShortcutAction>>(capture_id, None));
+                }
+                None => {}
+            }
+        }
+    }
+
+    for action in ShortcutAction::ALL {
+        let is_capturing = capturing == Some(action);
+        let binding = settings.shortcuts.get(action).to_owned();
+        let display = if is_capturing {
+            "Press key...".to_owned()
+        } else {
+            format_shortcut_display(&binding)
+        };
+        let is_unbound = !is_capturing && binding.is_empty();
+        let is_modified = binding != action.default_binding();
+
+        setting_row(
+            ui,
+            row_w,
+            132.0,
+            action.label(),
+            action.subtitle(),
+            |ui| {
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(118.0, 26.0), Sense::click());
+                let hov = ui.ctx().animate_bool_with_time(
+                    Id::new(("sc_btn_h", action)),
+                    resp.hovered(),
+                    0.12,
+                );
+                let act_t = ui.ctx().animate_bool_with_time(
+                    Id::new(("sc_btn_a", action)),
+                    is_capturing,
+                    0.12,
+                );
+                let p = ui.painter();
+                let idle_bg = Color32::from_rgba_unmultiplied(
+                    255,
+                    255,
+                    255,
+                    (if is_modified { 24.0 } else { 14.0 } + hov * 18.0) as u8,
+                );
+                let cap_bg = Color32::from_rgba_unmultiplied(
+                    ACCENT_ORANGE.r(),
+                    ACCENT_ORANGE.g(),
+                    ACCENT_ORANGE.b(),
+                    52,
+                );
+                p.rect_filled(
+                    rect,
+                    CornerRadius::same(13),
+                    lerp_color(idle_bg, cap_bg, act_t),
+                );
+                let stroke_col = if is_capturing {
+                    Color32::from_rgba_unmultiplied(ACCENT_GLOW.r(), ACCENT_GLOW.g(), ACCENT_GLOW.b(), 190)
+                } else if is_modified {
+                    Color32::from_rgba_unmultiplied(ACCENT_GLOW.r(), ACCENT_GLOW.g(), ACCENT_GLOW.b(), 95)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (38.0 + hov * 24.0) as u8)
+                };
+                p.rect_stroke(
+                    rect,
+                    CornerRadius::same(13),
+                    Stroke::new(1.0_f32, stroke_col),
+                    StrokeKind::Inside,
+                );
+                let text_col = if is_capturing {
+                    ACCENT_GLOW
+                } else if is_unbound {
+                    Color32::from_rgb(154, 156, 168)
+                } else {
+                    lerp_color(TEXT_PRIMARY, ACCENT_ICE, hov)
+                };
+                paint_ink_centered_text(
+                    p,
+                    rect,
+                    egui::Align2::CENTER_CENTER,
+                    display,
+                    if is_capturing {
+                        font_semibold(11.5)
+                    } else {
+                        font_medium(12.0)
+                    },
+                    text_col,
+                );
+
+                let resp = resp.on_hover_text(if is_capturing {
+                    "Press any key combo • Esc to cancel"
+                } else {
+                    "Click to rebind • Right-click to reset"
+                });
+                if interactive && resp.clicked() {
+                    let next = if is_capturing { None } else { Some(action) };
+                    capturing = next;
+                    ctx.data_mut(|d| d.insert_temp::<Option<ShortcutAction>>(capture_id, next));
+                } else if interactive && resp.secondary_clicked() {
+                    settings.shortcuts.reset_action(action);
+                    if is_capturing {
+                        capturing = None;
+                        ctx.data_mut(|d| {
+                            d.insert_temp::<Option<ShortcutAction>>(capture_id, None)
+                        });
+                    }
+                    outcome.changed = true;
+                }
+            },
+        );
+    }
+}
+
 fn render_credits_tab(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -831,7 +1026,7 @@ fn render_credits_tab(
         ui.add_space(8.0);
         ui.label(
             egui::RichText::new(
-                "Shortcuts: Space (Play/Pause)  •  ←/→ (Skip)  •  ↑/↓ (Volume)  •  M (Mute)  •  C (Subtitles)  •  F (Fullscreen)  •  O (Open)  •  , (Settings)",
+                "Keyboard shortcuts can be customized anytime in the Shortcuts tab.",
             )
             .size(12.0)
             .color(TEXT_SECONDARY),

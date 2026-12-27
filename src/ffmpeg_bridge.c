@@ -616,6 +616,51 @@ void kino_free_buffer(uint8_t *buf) {
     free(buf);
 }
 
+/* ==================== CHAPTERS + DISPLAY ASPECT ==================== */
+
+int kino_demuxer_chapter_count(KinoDemuxer *d) {
+    if (!d || !d->fmt) return 0;
+    return (int)d->fmt->nb_chapters;
+}
+
+int kino_demuxer_chapter_info(
+    KinoDemuxer *d,
+    int idx,
+    double *out_start,
+    double *out_end,
+    char *title,
+    int title_len
+) {
+    if (!d || !d->fmt || idx < 0 || (unsigned)idx >= d->fmt->nb_chapters) return -1;
+    const AVChapter *ch = d->fmt->chapters[idx];
+    if (!ch) return -1;
+    double tb = av_q2d(ch->time_base);
+    if (out_start) *out_start = (ch->start != AV_NOPTS_VALUE) ? (double)ch->start * tb : 0.0;
+    if (out_end) *out_end = (ch->end != AV_NOPTS_VALUE) ? (double)ch->end * tb : -1.0;
+    if (title && title_len > 0) {
+        AVDictionaryEntry *t = av_dict_get(ch->metadata, "title", NULL, 0);
+        copy_str(title, (size_t)title_len, (t && !is_blank_str(t->value)) ? t->value : "");
+    }
+    return 0;
+}
+
+/* Rapporto d'aspetto di visualizzazione (DAR) del flusso video, 0 se sconosciuto. */
+static double stream_display_aspect(AVFormatContext *fmt, AVStream *st) {
+    if (!fmt || !st || !st->codecpar) return 0.0;
+    int w = st->codecpar->width;
+    int h = st->codecpar->height;
+    if (w <= 0 || h <= 0) return 0.0;
+    AVRational sar = av_guess_sample_aspect_ratio(fmt, st, NULL);
+    double s = (sar.num > 0 && sar.den > 0) ? av_q2d(sar) : 1.0;
+    if (s < 0.1 || s > 10.0) s = 1.0;
+    return ((double)w * s) / (double)h;
+}
+
+double kino_demuxer_display_aspect(KinoDemuxer *d) {
+    if (!d || !d->fmt || d->video_stream_idx < 0) return 0.0;
+    return stream_display_aspect(d->fmt, d->fmt->streams[d->video_stream_idx]);
+}
+
 static void kino_demuxer_retain(KinoDemuxer *d) {
     if (!d) return;
     kino_mutex_lock(&d->lock);
@@ -1892,6 +1937,205 @@ void kino_video_close(KinoVideoCtx *v) {
     if (v->gpu_pool) kino_gpu_pool_release(v->gpu_pool);
     if (v->hw_device_ctx) av_buffer_unref(&v->hw_device_ctx);
     free(v);
+}
+
+/* ==================== THUMBNAILS (anteprime timeline) ==================== */
+
+/* Contesto indipendente dalla riproduzione: apre il file una seconda volta e decodifica
+ * in software solo i keyframe, così la ricerca delle anteprime non disturba il player. */
+typedef struct {
+    AVFormatContext *fmt;
+    AVCodecContext *codec;
+    AVPacket *pkt;
+    AVFrame *frame;
+    struct SwsContext *sws;
+    int stream_idx;
+    double time_base;
+    int out_w;
+    int out_h;
+} KinoThumbCtx;
+
+void kino_thumb_close(KinoThumbCtx *t) {
+    if (!t) return;
+    if (t->sws) sws_freeContext(t->sws);
+    if (t->pkt) av_packet_free(&t->pkt);
+    if (t->frame) av_frame_free(&t->frame);
+    if (t->codec) avcodec_free_context(&t->codec);
+    if (t->fmt) avformat_close_input(&t->fmt);
+    free(t);
+}
+
+KinoThumbCtx *kino_thumb_open(const char *path, int max_w, int max_h, char *err_buf, int err_len) {
+    init_av_once();
+    if (!path || max_w < 16 || max_h < 16) return NULL;
+    KinoThumbCtx *t = (KinoThumbCtx *)calloc(1, sizeof(KinoThumbCtx));
+    if (!t) return NULL;
+    t->stream_idx = -1;
+
+    int ret = avformat_open_input(&t->fmt, path, NULL, NULL);
+    if (ret < 0) {
+        write_av_err(err_buf, err_len, "Failed to open media", ret);
+        free(t);
+        return NULL;
+    }
+    t->fmt->probesize = 2 * 1024 * 1024;
+    t->fmt->max_analyze_duration = 2 * AV_TIME_BASE;
+    ret = avformat_find_stream_info(t->fmt, NULL);
+    if (ret < 0) {
+        write_av_err(err_buf, err_len, "Failed to inspect media", ret);
+        kino_thumb_close(t);
+        return NULL;
+    }
+
+    for (unsigned i = 0; i < t->fmt->nb_streams; i++) {
+        AVStream *st = t->fmt->streams[i];
+        if (t->stream_idx < 0 && st->codecpar &&
+            st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+            !(st->disposition & AV_DISPOSITION_ATTACHED_PIC) &&
+            st->codecpar->width > 0 && st->codecpar->height > 0) {
+            t->stream_idx = (int)i;
+        } else {
+            st->discard = AVDISCARD_ALL;
+        }
+    }
+    if (t->stream_idx < 0) {
+        copy_str(err_buf, (size_t)err_len, "No video stream found");
+        kino_thumb_close(t);
+        return NULL;
+    }
+
+    AVStream *st = t->fmt->streams[t->stream_idx];
+    const AVCodec *dec = avcodec_find_decoder(st->codecpar->codec_id);
+    if (!dec) {
+        copy_str(err_buf, (size_t)err_len, "Unsupported video codec");
+        kino_thumb_close(t);
+        return NULL;
+    }
+    t->codec = avcodec_alloc_context3(dec);
+    if (!t->codec || avcodec_parameters_to_context(t->codec, st->codecpar) < 0) {
+        copy_str(err_buf, (size_t)err_len, "Failed to configure thumbnail decoder");
+        kino_thumb_close(t);
+        return NULL;
+    }
+    t->codec->thread_count = 2;
+    t->codec->thread_type = FF_THREAD_SLICE;
+    t->codec->skip_frame = AVDISCARD_NONKEY;
+    ret = avcodec_open2(t->codec, dec, NULL);
+    if (ret < 0) {
+        write_av_err(err_buf, err_len, "Failed to open thumbnail decoder", ret);
+        kino_thumb_close(t);
+        return NULL;
+    }
+
+    t->pkt = av_packet_alloc();
+    t->frame = av_frame_alloc();
+    if (!t->pkt || !t->frame) {
+        copy_str(err_buf, (size_t)err_len, "Out of memory allocating thumbnail buffers");
+        kino_thumb_close(t);
+        return NULL;
+    }
+    t->time_base = av_q2d(st->time_base);
+
+    double dar = stream_display_aspect(t->fmt, st);
+    if (dar <= 0.0) dar = (double)st->codecpar->width / (double)st->codecpar->height;
+    int w = max_w;
+    int h = (int)((double)w / dar + 0.5);
+    if (h > max_h) {
+        h = max_h;
+        w = (int)((double)h * dar + 0.5);
+    }
+    if (w < 16) w = 16;
+    if (h < 16) h = 16;
+    t->out_w = w & ~1;
+    t->out_h = h & ~1;
+    return t;
+}
+
+void kino_thumb_size(KinoThumbCtx *t, int *out_w, int *out_h) {
+    if (out_w) *out_w = t ? t->out_w : 0;
+    if (out_h) *out_h = t ? t->out_h : 0;
+}
+
+static int thumb_convert(KinoThumbCtx *t, uint8_t *dst_rgba, int dst_len) {
+    int need = t->out_w * t->out_h * 4;
+    if (dst_len < need || t->frame->width <= 0 || t->frame->height <= 0) return -1;
+    t->sws = sws_getCachedContext(
+        t->sws,
+        t->frame->width,
+        t->frame->height,
+        (enum AVPixelFormat)t->frame->format,
+        t->out_w,
+        t->out_h,
+        AV_PIX_FMT_RGBA,
+        SWS_BILINEAR,
+        NULL,
+        NULL,
+        NULL
+    );
+    if (!t->sws) return -1;
+    uint8_t *dst_planes[4] = { dst_rgba, NULL, NULL, NULL };
+    int dst_linesizes[4] = { t->out_w * 4, 0, 0, 0 };
+    int h = sws_scale(
+        t->sws,
+        (const uint8_t *const *)t->frame->data,
+        t->frame->linesize,
+        0,
+        t->frame->height,
+        dst_planes,
+        dst_linesizes
+    );
+    return h > 0 ? 0 : -1;
+}
+
+/* Decodifica il keyframe più vicino (precedente) a `secs` in RGBA `out_w * out_h`.
+ * Ritorna 1 se il frame è stato scritto, 0 se non disponibile, < 0 su errore. */
+int kino_thumb_grab(KinoThumbCtx *t, double secs, uint8_t *dst_rgba, int dst_len, double *out_pts) {
+    if (!t || !dst_rgba || t->time_base <= 0.0) return -1;
+    if (secs < 0.0) secs = 0.0;
+
+    /* Stessa convenzione temporale del player: secondi = pts grezzo * time_base. */
+    int64_t ts = (int64_t)(secs / t->time_base);
+    if (av_seek_frame(t->fmt, t->stream_idx, ts, AVSEEK_FLAG_BACKWARD) < 0) {
+        av_seek_frame(t->fmt, t->stream_idx, ts, AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_ANY);
+    }
+    avcodec_flush_buffers(t->codec);
+    t->codec->skip_frame = AVDISCARD_NONKEY;
+
+    int video_pkts = 0;
+    int total_pkts = 0;
+    int flushed = 0;
+    for (;;) {
+        int r = avcodec_receive_frame(t->codec, t->frame);
+        if (r == 0) {
+            int64_t bts = t->frame->best_effort_timestamp;
+            if (out_pts) {
+                *out_pts = (bts != AV_NOPTS_VALUE) ? (double)bts * t->time_base : secs;
+            }
+            int conv = thumb_convert(t, dst_rgba, dst_len);
+            av_frame_unref(t->frame);
+            return conv == 0 ? 1 : -1;
+        }
+        if (r == AVERROR_EOF) return 0;
+        if (r != AVERROR(EAGAIN)) return r;
+        if (flushed) return 0;
+
+        /* Alcuni flussi non marcano i keyframe: dopo troppi pacchetti scartati decodifica tutto. */
+        if (video_pkts == 96) t->codec->skip_frame = AVDISCARD_DEFAULT;
+        if (video_pkts > 480 || total_pkts > 4096) return 0;
+
+        int rd = av_read_frame(t->fmt, t->pkt);
+        if (rd < 0) {
+            avcodec_send_packet(t->codec, NULL);
+            flushed = 1;
+            continue;
+        }
+        total_pkts++;
+        if (t->pkt->stream_index == t->stream_idx) {
+            video_pkts++;
+            avcodec_send_packet(t->codec, t->pkt);
+        }
+        av_packet_unref(t->pkt);
+    }
 }
 
 /* ==================== AUDIO DECODER (libavcodec + libswresample) ==================== */

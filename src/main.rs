@@ -9,6 +9,7 @@ mod probe;
 mod settings;
 mod settings_ui;
 mod subtitles;
+mod thumbnails;
 mod ui;
 mod updater;
 mod video;
