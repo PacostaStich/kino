@@ -304,7 +304,7 @@ static void kino_extract_stream_color(const AVStream *st, KinoColorInfo *out) {
                 par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF)) {
             has_dovi = 1;
         }
-#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(58, 130, 100)
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 2, 100)
         if (av_packet_side_data_get(
                 par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_DYNAMIC_HDR10_PLUS)) {
             has_hdr10_plus = 1;
@@ -313,7 +313,11 @@ static void kino_extract_stream_color(const AVStream *st, KinoColorInfo *out) {
     }
 #else
     {
+#if LIBAVFORMAT_VERSION_MAJOR >= 59
         size_t sz = 0;
+#else
+        int sz = 0;
+#endif
         const uint8_t *d = av_stream_get_side_data(st, AV_PKT_DATA_CONTENT_LIGHT_LEVEL, &sz);
         if (d && sz >= sizeof(AVContentLightMetadata)) {
             const AVContentLightMetadata *cll = (const AVContentLightMetadata *)d;
@@ -330,7 +334,7 @@ static void kino_extract_stream_color(const AVStream *st, KinoColorInfo *out) {
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(58, 78, 100)
         if (av_stream_get_side_data(st, AV_PKT_DATA_DOVI_CONF, &sz)) has_dovi = 1;
 #endif
-#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(58, 130, 100)
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 2, 100)
         if (av_stream_get_side_data(st, AV_PKT_DATA_DYNAMIC_HDR10_PLUS, &sz)) has_hdr10_plus = 1;
 #endif
     }
@@ -430,7 +434,7 @@ static void kino_extract_frame_color(
 #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(56, 25, 100)
     if (av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS)) has_hdr10_plus = 1;
 #endif
-#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(56, 60, 100)
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 9, 100)
     if (av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_RPU_BUFFER)) has_dovi = 1;
 #endif
 
