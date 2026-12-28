@@ -983,7 +983,7 @@ kbd {
 }
 
 /* ============================================================================
-   ACT 6: INSTALL & KNOWN LIMITATIONS (Staggered flow reveals)
+   ACT 6: INSTALL (Staggered flow reveals)
    ============================================================================ */
 .install {
   padding-top: clamp(3.5rem, 7vw, 6.5rem);
@@ -1216,6 +1216,26 @@ kbd {
   font-size: var(--sc-t-sm);
   color: var(--kino-mist);
 }
+.install__hint {
+  margin: var(--sc-3) 0 0;
+  font-size: var(--sc-t-xs);
+  line-height: 1.55;
+  color: var(--kino-mist);
+}
+.install__hint a {
+  color: var(--kino-chalk);
+  text-decoration: underline;
+  text-decoration-color: rgba(241, 243, 246, 0.36);
+  text-underline-offset: 0.22em;
+  transition: color var(--sc-d-fast) var(--sc-ease-out),
+              text-decoration-color var(--sc-d-fast) var(--sc-ease-out);
+}
+@media (hover: hover) and (pointer: fine) {
+  .install__hint a:hover {
+    color: var(--kino-ember-hi);
+    text-decoration-color: var(--kino-ember-hi);
+  }
+}
 
 .code-box {
   position: relative;
@@ -1263,40 +1283,14 @@ kbd {
   }
 }
 
-.install__limits {
+.install__aside {
   padding-top: var(--sc-5);
   border-top: 1px solid var(--sc-hairline-strong);
 }
-.install__limits-title {
-  margin: 0 0 var(--sc-3);
+.storage-paths__title {
+  margin: 0 0 var(--sc-4);
   font-family: var(--sc-font-display);
   font-size: var(--sc-t-xl);
-  font-weight: 600;
-  color: var(--kino-chalk);
-}
-.limits-list {
-  margin: var(--sc-4) 0 0;
-  padding-left: 1.15rem;
-  display: flex;
-  flex-direction: column;
-  gap: var(--sc-4);
-  color: var(--kino-mist);
-  font-size: var(--sc-t-sm);
-  line-height: 1.58;
-}
-.limits-list strong {
-  color: var(--kino-chalk);
-  font-weight: 600;
-}
-.storage-paths {
-  margin-top: var(--sc-6);
-  padding-top: var(--sc-5);
-  border-top: 1px solid var(--sc-hairline);
-}
-.storage-paths__title {
-  margin: 0 0 var(--sc-3);
-  font-family: var(--sc-font-display);
-  font-size: var(--sc-t-sm);
   font-weight: 600;
   color: var(--kino-chalk);
 }

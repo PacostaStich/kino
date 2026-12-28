@@ -180,7 +180,7 @@
                   </li>
                   <li>
                     <strong>Direct FFmpeg pipeline</strong>
-                    <span>Hardware decoding on Windows, macOS, and Linux with automatic software fallback, plus text, teletext, and bitmap subtitles.</span>
+                    <span>Hardware decoding and direct GPU rendering on Windows, macOS, and Linux with automatic fallback, plus text, teletext, and bitmap subtitles.</span>
                   </li>
                   <li>
                     <strong>Drag and drop</strong>
@@ -374,7 +374,7 @@ kino path/to/playlist.m3u8</code></pre>
     </section>
 
     <!-- ================================================================
-         ACT 6: INSTALL & KNOWN LIMITATIONS (Staggered flow reveals)
+         ACT 6: INSTALL (Staggered flow reveals)
          ================================================================ -->
     <section id="chapter-install" class="chapter chapter--obsidian install" data-sc-act="flow">
       <div class="sc-wrap install__grid">
@@ -507,6 +507,9 @@ bash packaging/macos/package.sh</code></pre>
 ./Kino-0.1.5-x86_64.AppImage</code></pre>
                 <button type="button" class="copy-btn" data-linux-appimage-copy data-copy="chmod +x Kino-0.1.5-x86_64.AppImage&#10;./Kino-0.1.5-x86_64.AppImage">Copy</button>
               </div>
+              <p class="install__hint">
+                To add Kino to your app menu and set it as your default media player, integrate the AppImage with <a href="https://github.com/TheAssassin/AppImageLauncher">AppImageLauncher</a>.
+              </p>
 
               <div class="download-card download-card--spaced">
                 <div class="download-card__info">
@@ -563,22 +566,9 @@ bash packaging/linux/appimage.sh</code></pre>
           </div>
         </div>
 
-        <aside class="install__limits" aria-labelledby="limits-heading" data-sc-in data-sc-stagger="90">
-          <h3 class="install__limits-title" id="limits-heading">Known limitations</h3>
-          <p class="sc-body">
-            Kino handles hardware playback automatically, with two practical fallbacks:
-          </p>
-          <ul class="limits-list" data-sc-in data-sc-stagger="95">
-            <li>
-              <strong>Automatic memory-transfer fallback.</strong> Direct GPU rendering runs on Windows, macOS, and Linux when supported, and falls back to memory transfer if the graphics driver does not support it or the video exceeds the GPU size limit. On Windows, hardware decoding activates above 1440p to keep memory usage low on smaller videos.
-            </li>
-            <li>
-              <strong>Software fallback on older hardware.</strong> Hardware decoding runs on Windows, macOS, and Linux, and drops back to software automatically if your GPU or driver does not support a file.
-            </li>
-          </ul>
-
-          <div class="storage-paths" data-sc-in data-sc-stagger="80">
-            <h4 class="storage-paths__title">Settings storage</h4>
+        <aside class="install__aside" aria-labelledby="storage-heading" data-sc-in data-sc-stagger="80">
+          <div class="storage-paths">
+            <h3 class="storage-paths__title" id="storage-heading">Settings storage</h3>
             <ul>
               <li><span>Windows</span><code>%APPDATA%\Kino\settings.json</code></li>
               <li><span>macOS</span><code>~/Library/Application Support/Kino/settings.json</code></li>
@@ -619,6 +609,12 @@ bash packaging/linux/appimage.sh</code></pre>
           </a>
           <a class="link-quiet" href="https://github.com/PacostaStich/kino">
             View repository
+          </a>
+          <a class="link-quiet" href="https://github.com/PacostaStich/kino/blob/main/CONTRIBUTING.md">
+            Contributing
+          </a>
+          <a class="link-quiet" href="https://github.com/PacostaStich/kino/graphs/contributors">
+            Contributors
           </a>
           <a class="link-quiet" href="https://github.com/PacostaStich/kino/blob/main/LICENSE">
             MIT License
