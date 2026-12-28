@@ -66,7 +66,6 @@ Measured on a Windows 11 PC (RTX 3060, 32 GB RAM):
 
 | Metric | Result |
 | :--- | :--- |
-| App size (`kino.exe`, without FFmpeg) | 3.96 MB |
 | Startup time | ~38 ms |
 | RAM usage (idle) | ~89 MB |
 | RAM usage (1080p video) | ~143 MB |
