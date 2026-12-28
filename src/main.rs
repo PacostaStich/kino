@@ -6,6 +6,7 @@ mod media_controls;
 mod player;
 mod playlist;
 mod probe;
+mod resume;
 mod settings;
 mod settings_ui;
 mod subtitles;

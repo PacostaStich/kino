@@ -1,6 +1,6 @@
 use crate::settings::{
-    encode_shortcut, format_shortcut_display, key_to_name, AppSettings, ShortcutAction,
-    ShortcutBindings,
+    encode_shortcut, format_shortcut_display, key_to_name, AppSettings, ResumePlaybackMode,
+    ShortcutAction, ShortcutBindings,
 };
 use crate::ui::{
     draw_close_icon, font_medium, font_semibold, lerp, paint_frosted_glass_surface,
@@ -656,6 +656,24 @@ fn render_playback_tab(
         "Start playing immediately when opening a file",
         |ui| {
             if glass_toggle(ui, "autoplay_toggle", &mut settings.autoplay_on_open) {
+                outcome.changed = true;
+            }
+        },
+    );
+
+    setting_row(
+        ui,
+        row_w,
+        180.0,
+        "Resume playback",
+        "Remember position for videos longer than 15 minutes",
+        |ui| {
+            let options = [
+                (ResumePlaybackMode::Ask, "Ask"),
+                (ResumePlaybackMode::Auto, "Auto"),
+                (ResumePlaybackMode::Off, "Off"),
+            ];
+            if segmented_chips(ui, "resume_mode", &options, &mut settings.resume_playback) {
                 outcome.changed = true;
             }
         },

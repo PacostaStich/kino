@@ -6,6 +6,10 @@ use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
 use std::time::Instant;
 
+pub const AUDIO_DELAY_STEP_SECS: f64 = 0.05;
+pub const MIN_AUDIO_DELAY_SECS: f64 = -5.0;
+pub const MAX_AUDIO_DELAY_SECS: f64 = 5.0;
+
 #[cfg(target_os = "windows")]
 fn trim_process_memory() {
     #[link(name = "kernel32")]
@@ -89,6 +93,7 @@ pub struct Player {
     muted: bool,
     loop_playback: bool,
     speed: f64,
+    audio_delay_secs: f64,
     eq: EqBands,
     max_texture_side: Option<u32>,
     hardware_acceleration: bool,
@@ -111,6 +116,7 @@ impl Player {
             muted: false,
             loop_playback: false,
             speed: 1.0,
+            audio_delay_secs: 0.0,
             eq: EqBands::default(),
             max_texture_side: None,
             hardware_acceleration: true,
@@ -175,6 +181,25 @@ impl Player {
         self.speed
     }
 
+    pub fn audio_delay_secs(&self) -> f64 {
+        self.audio_delay_secs
+    }
+
+    pub fn set_audio_delay(&mut self, delay_secs: f64) -> f64 {
+        let clamped = if delay_secs.is_finite() {
+            delay_secs.clamp(MIN_AUDIO_DELAY_SECS, MAX_AUDIO_DELAY_SECS)
+        } else {
+            0.0
+        };
+        let rounded = (clamped * 1000.0).round() / 1000.0;
+        self.audio_delay_secs = if rounded.abs() < 1e-4 { 0.0 } else { rounded };
+        self.audio_delay_secs
+    }
+
+    pub fn adjust_audio_delay(&mut self, delta_secs: f64) -> f64 {
+        self.set_audio_delay(self.audio_delay_secs + delta_secs)
+    }
+
     pub fn eq(&self) -> EqBands {
         self.eq
     }
@@ -197,10 +222,12 @@ impl Player {
     }
 
     pub fn position_secs(&self) -> f64 {
+        let has_video = self.media.as_ref().is_some_and(|m| m.video.is_some());
+        let delay = if has_video { self.audio_delay_secs } else { 0.0 };
         let pos = if self.audio_active {
             self.audio
                 .as_ref()
-                .map_or_else(|| self.wall_clock.position_secs(), |a| a.playback_secs())
+                .map_or_else(|| self.wall_clock.position_secs(), |a| a.playback_secs() + delay)
         } else {
             self.wall_clock.position_secs()
         };
@@ -212,12 +239,38 @@ impl Player {
         }
     }
 
+    #[allow(dead_code)]
     pub fn open(&mut self, path: PathBuf, autoplay: bool) {
+        self.open_at(path, 0.0, autoplay);
+    }
+
+    pub fn open_at(&mut self, path: PathBuf, start_secs: f64, autoplay: bool) {
         self.stop_pipelines();
-        match DemuxerContext::open_and_probe(&path, 0.0) {
+        self.audio_delay_secs = 0.0;
+        let requested = if start_secs.is_finite() && start_secs > 0.0 {
+            start_secs
+        } else {
+            0.0
+        };
+        match DemuxerContext::open_and_probe(&path, requested) {
             Ok((demux, info)) => {
+                let dur = info.duration_secs.unwrap_or(0.0);
+                let valid_start = if requested > 0.0
+                    && info.video.is_some()
+                    && (dur <= 0.0 || requested < (dur - 0.5).max(0.0))
+                {
+                    requested
+                } else {
+                    0.0
+                };
                 self.media = Some(info);
-                if let Err(err) = self.start_from_with_demux(0.0, autoplay, Some(demux)) {
+                let reuse_demux = if (valid_start - requested).abs() < 1e-6 {
+                    Some(demux)
+                } else {
+                    drop(demux);
+                    None
+                };
+                if let Err(err) = self.start_from_with_demux(valid_start, autoplay, reuse_demux) {
                     self.state = PlayerState::Error(err);
                 }
             }
@@ -267,6 +320,7 @@ impl Player {
         self.stop_pipelines();
         self.audio = None;
         self.media = None;
+        self.audio_delay_secs = 0.0;
         self.wall_clock = WallClock::new(0.0, false, self.speed);
         self.state = PlayerState::Idle;
         trim_process_memory();
@@ -437,7 +491,15 @@ impl Player {
             .clone()
             .ok_or_else(|| "No file loaded.".to_string())?;
 
-        self.wall_clock = WallClock::new(start_secs, play, self.speed);
+        let delay = if info.video.is_some() && info.audio.is_some() {
+            self.audio_delay_secs
+        } else {
+            0.0
+        };
+        let (demux_start, video_start, audio_start) =
+            compute_sync_starts(start_secs, delay, info.duration_secs.unwrap_or(0.0));
+
+        self.wall_clock = WallClock::new(video_start, play, self.speed);
         self.pending_frame = None;
         self.video_finished = info.video.is_none();
         self.need_preview_frame = info.video.is_some();
@@ -446,7 +508,7 @@ impl Player {
             Some(d) => d,
             None => DemuxerContext::open(
                 &info.path,
-                start_secs,
+                demux_start,
                 info.video.is_some(),
                 info.audio.is_some(),
             )?,
@@ -457,7 +519,7 @@ impl Player {
                 self.audio = Some(AudioEngine::new()?);
             }
             if let Some(audio) = &mut self.audio {
-                audio.start_shared(&demux, start_secs, self.speed)?;
+                audio.start_shared(&demux, audio_start, self.speed)?;
                 audio.set_volume(self.volume);
                 audio.set_muted(self.muted);
                 audio.set_eq(self.eq);
@@ -473,7 +535,7 @@ impl Player {
             self.video = Some(VideoDecoder::start_shared(
                 &demux,
                 video_info,
-                start_secs,
+                video_start,
                 self.speed,
                 self.max_texture_side,
                 self.hardware_acceleration,
@@ -537,6 +599,35 @@ pub fn clamp_seek(target_secs: f64, duration_secs: f64) -> f64 {
     }
 }
 
+/// Calcola gli istanti di partenza di demuxer, video e audio dato un ritardo audio (in secondi).
+/// Un ritardo positivo significa che l'audio suona in ritardo rispetto al video (`V = A + delay`).
+pub fn compute_sync_starts(
+    start_secs: f64,
+    audio_delay_secs: f64,
+    duration_secs: f64,
+) -> (f64, f64, f64) {
+    let base = clamp_seek(start_secs, duration_secs);
+    let audio_start = clamp_seek(base - audio_delay_secs, duration_secs);
+    let video_start = if audio_delay_secs > 0.0 && base < audio_delay_secs {
+        clamp_seek((audio_start + audio_delay_secs).max(base), duration_secs)
+    } else {
+        base
+    };
+    let demux_start = video_start.min(audio_start);
+    (demux_start, video_start, audio_start)
+}
+
+pub fn format_delay_ms(delay_secs: f64) -> String {
+    let ms = (delay_secs * 1000.0).round() as i64;
+    if ms > 0 {
+        format!("+{ms} ms")
+    } else if ms < 0 {
+        format!("{ms} ms")
+    } else {
+        "0 ms".to_string()
+    }
+}
+
 pub fn format_time(secs: f64) -> String {
     let total = secs.max(0.0).floor() as u64;
     let hours = total / 3600;
@@ -569,6 +660,39 @@ mod tests {
         assert_eq!(clamp_seek(-10.0, 60.0), 0.0);
         assert!((clamp_seek(100.0, 60.0) - 59.9).abs() < 1e-6);
         assert_eq!(clamp_seek(12.5, 0.0), 12.5);
+    }
+
+    #[test]
+    fn audio_delay_clamping_formatting_and_sync_starts() {
+        let mut player = Player::new();
+        assert_eq!(player.audio_delay_secs(), 0.0);
+        assert!((player.adjust_audio_delay(0.05) - 0.05).abs() < 1e-9);
+        assert!((player.adjust_audio_delay(0.05) - 0.10).abs() < 1e-9);
+        assert!((player.adjust_audio_delay(-0.10) - 0.0).abs() < 1e-9);
+        assert_eq!(player.set_audio_delay(99.0), MAX_AUDIO_DELAY_SECS);
+        assert_eq!(player.set_audio_delay(-99.0), MIN_AUDIO_DELAY_SECS);
+
+        assert_eq!(format_delay_ms(0.0), "0 ms");
+        assert_eq!(format_delay_ms(0.15), "+150 ms");
+        assert_eq!(format_delay_ms(-0.05), "-50 ms");
+
+        // Positive delay (+0.5s): at video=100s audio plays 99.5s
+        let (demux, video, audio) = compute_sync_starts(100.0, 0.5, 3600.0);
+        assert!((demux - 99.5).abs() < 1e-6);
+        assert!((video - 100.0).abs() < 1e-6);
+        assert!((audio - 99.5).abs() < 1e-6);
+
+        // Negative delay (-0.5s): at video=100s audio plays 100.5s
+        let (demux, video, audio) = compute_sync_starts(100.0, -0.5, 3600.0);
+        assert!((demux - 100.0).abs() < 1e-6);
+        assert!((video - 100.0).abs() < 1e-6);
+        assert!((audio - 100.5).abs() < 1e-6);
+
+        // Near start with positive delay clamps audio to 0 and aligns video to delay
+        let (demux, video, audio) = compute_sync_starts(0.0, 1.0, 3600.0);
+        assert_eq!(demux, 0.0);
+        assert_eq!(audio, 0.0);
+        assert!((video - 1.0).abs() < 1e-6);
     }
 
     #[test]

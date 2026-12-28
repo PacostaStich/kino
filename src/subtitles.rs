@@ -6,6 +6,9 @@ use std::thread;
 
 const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "vtt", "ass", "ssa", "sup", "idx"];
 const BITMAP_SUBTITLE_EXTENSIONS: &[&str] = &["sup", "idx"];
+pub const SUBTITLE_DELAY_STEP_SECS: f64 = 0.05;
+pub const MIN_SUBTITLE_DELAY_SECS: f64 = -30.0;
+pub const MAX_SUBTITLE_DELAY_SECS: f64 = 30.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubtitleCue {
@@ -92,6 +95,7 @@ pub struct SubtitleManager {
     last_error: Option<String>,
     generation: u64,
     data_version: u64,
+    delay_secs: f64,
     rx: Option<Receiver<ExtractionResult>>,
 }
 
@@ -105,6 +109,7 @@ impl SubtitleManager {
             last_error: None,
             generation: 0,
             data_version: 0,
+            delay_secs: 0.0,
             rx: None,
         }
     }
@@ -117,6 +122,7 @@ impl SubtitleManager {
         self.last_active = None;
         self.loading_track = None;
         self.last_error = None;
+        self.delay_secs = 0.0;
         self.rx = None;
     }
 
@@ -182,6 +188,25 @@ impl SubtitleManager {
 
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
+    }
+
+    pub fn delay_secs(&self) -> f64 {
+        self.delay_secs
+    }
+
+    pub fn set_delay_secs(&mut self, delay_secs: f64) -> f64 {
+        let clamped = if delay_secs.is_finite() {
+            delay_secs.clamp(MIN_SUBTITLE_DELAY_SECS, MAX_SUBTITLE_DELAY_SECS)
+        } else {
+            0.0
+        };
+        let rounded = (clamped * 1000.0).round() / 1000.0;
+        self.delay_secs = if rounded.abs() < 1e-4 { 0.0 } else { rounded };
+        self.delay_secs
+    }
+
+    pub fn adjust_delay_secs(&mut self, delta_secs: f64) -> f64 {
+        self.set_delay_secs(self.delay_secs + delta_secs)
     }
 
     pub fn load_external_file(&mut self, path: PathBuf, media_path: Option<&Path>) -> Result<(), String> {
@@ -366,12 +391,13 @@ impl SubtitleManager {
         let Some(SubtitleData::Text(cues)) = self.tracks.get(idx)?.data.as_ref() else {
             return None;
         };
+        let lookup_pos = position_secs - self.delay_secs;
         let mut lines: Vec<&str> = Vec::new();
         for cue in cues {
-            if cue.start_secs > position_secs {
+            if cue.start_secs > lookup_pos {
                 break;
             }
-            if position_secs <= cue.end_secs && !cue.text.is_empty() {
+            if lookup_pos <= cue.end_secs && !cue.text.is_empty() {
                 lines.push(cue.text.as_str());
             }
         }
@@ -387,12 +413,13 @@ impl SubtitleManager {
         let Some(SubtitleData::Bitmap(cues)) = self.tracks.get(idx)?.data.as_ref() else {
             return None;
         };
+        let lookup_pos = position_secs - self.delay_secs;
         let mut matched: Option<(usize, &BitmapSubtitleCue)> = None;
         for (i, cue) in cues.iter().enumerate() {
-            if cue.start_secs > position_secs {
+            if cue.start_secs > lookup_pos {
                 break;
             }
-            if position_secs < cue.end_secs && !cue.rects.is_empty() {
+            if lookup_pos < cue.end_secs && !cue.rects.is_empty() {
                 matched = Some((i, cue));
             }
         }
@@ -1060,5 +1087,43 @@ mod tests {
         assert_eq!(c1.rects.len(), 2);
         assert!(mgr.active_bitmap(3.5).is_none());
         assert!(mgr.active_bitmap(12.0).is_some());
+
+        // Positive delay (+1.0s) shifts bitmap cue [1.0, 3.5) to [2.0, 4.5)
+        mgr.set_delay_secs(1.0);
+        assert!(mgr.active_bitmap(1.5).is_none());
+        assert!(mgr.active_bitmap(4.0).is_some());
+    }
+
+    #[test]
+    fn subtitle_delay_shifts_text_cues_forward_and_backward() {
+        let mut mgr = SubtitleManager::new();
+        mgr.tracks.push(SubtitleTrack {
+            label: "ITA".into(),
+            source: SubtitleTrackSource::External(PathBuf::from("movie.srt")),
+            is_bitmap: false,
+            data: Some(SubtitleData::Text(vec![SubtitleCue {
+                start_secs: 10.0,
+                end_secs: 12.0,
+                text: "Hello".into(),
+            }])),
+        });
+        mgr.active = Some(0);
+
+        assert_eq!(mgr.active_text(10.5).as_deref(), Some("Hello"));
+        assert_eq!(mgr.active_text(12.5), None);
+
+        // Positive delay (+1.0s): subtitle appears 1s later -> [11.0, 13.0]
+        mgr.adjust_delay_secs(1.0);
+        assert_eq!(mgr.active_text(10.5), None);
+        assert_eq!(mgr.active_text(12.5).as_deref(), Some("Hello"));
+
+        // Negative delay (-1.0s): subtitle appears 1s earlier -> [9.0, 11.0]
+        mgr.set_delay_secs(-1.0);
+        assert_eq!(mgr.active_text(9.5).as_deref(), Some("Hello"));
+        assert_eq!(mgr.active_text(11.5), None);
+
+        // Clamping
+        assert_eq!(mgr.set_delay_secs(100.0), MAX_SUBTITLE_DELAY_SECS);
+        assert_eq!(mgr.set_delay_secs(-100.0), MIN_SUBTITLE_DELAY_SECS);
     }
 }

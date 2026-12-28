@@ -1,14 +1,17 @@
 use crate::audio::{EqBands, EQ_MAX_DB, EQ_MIN_DB, MAX_SPEED, MIN_SPEED};
 use crate::media_controls::{file_uri_to_path, SystemMediaControls};
-use crate::player::{format_time, Player, PlayerState};
+use crate::player::{
+    format_delay_ms, format_time, Player, PlayerState, AUDIO_DELAY_STEP_SECS,
+};
 use crate::playlist::{expand_paths, save_m3u8, Playlist, RemoveOutcome, RepeatMode};
 use crate::probe::Chapter;
+use crate::resume::{ResumeStore, MIN_RESUME_DURATION_SECS};
 use souvlaki::{MediaControlEvent, MediaPosition, SeekDirection};
-use crate::settings::{shortcut_pressed, AppSettings};
+use crate::settings::{shortcut_pressed, AppSettings, ResumePlaybackMode};
 use crate::settings_ui::{
     is_capturing_shortcut, render_settings_modal, SettingsTab, UpdateAction,
 };
-use crate::subtitles::{is_subtitle_file, SubtitleManager};
+use crate::subtitles::{is_subtitle_file, SubtitleManager, SUBTITLE_DELAY_STEP_SECS};
 use crate::thumbnails::ThumbnailCache;
 use crate::updater::{UpdateManager, UpdateState};
 use crate::video_renderer::Nv12GlRenderer;
@@ -32,6 +35,10 @@ const ERROR_CORAL: Color32 = Color32::from_rgb(244, 108, 118);
 const HUD_FADE_IN_SECS: f32 = 0.16;
 const HUD_FADE_OUT_SECS: f32 = 0.22;
 const FEEDBACK_DURATION_SECS: f32 = 0.52;
+const OSD_SYNC_DURATION_SECS: f32 = 1.6;
+const OSD_RESUME_DURATION_SECS: f32 = 2.4;
+const RESUME_PROMPT_DURATION_SECS: f32 = 12.0;
+const RESUME_AUTOSAVE_INTERVAL_SECS: f32 = 5.0;
 const HOME_ENTER_DURATION_SECS: f32 = 0.30;
 const VOL_SCROLL_HOLD_SECS: f32 = 0.55;
 
@@ -488,6 +495,27 @@ struct CenterFeedback {
     started: Instant,
 }
 
+#[derive(Clone, Copy)]
+enum OsdIcon {
+    AudioSync,
+    SubtitleSync,
+    ResetSync,
+    Resume,
+}
+
+struct OsdToast {
+    icon: OsdIcon,
+    label: String,
+    value: String,
+    started: Instant,
+    duration_secs: f32,
+}
+
+struct ResumePrompt {
+    position_secs: f64,
+    shown_at: Instant,
+}
+
 pub struct MediaPlayerApp {
     player: Player,
     media_controls: SystemMediaControls,
@@ -498,6 +526,11 @@ pub struct MediaPlayerApp {
     track_end_handled: bool,
     updater: UpdateManager,
     settings: AppSettings,
+    resume_store: ResumeStore,
+    resume_prompt: Option<ResumePrompt>,
+    last_resume_save_at: Instant,
+    last_resume_saved_pos: Option<f64>,
+    osd_toast: Option<OsdToast>,
     settings_open: bool,
     settings_tab: SettingsTab,
     hud_popover: HudPopover,
@@ -588,6 +621,11 @@ impl MediaPlayerApp {
             track_end_handled: false,
             updater,
             settings,
+            resume_store: ResumeStore::load(),
+            resume_prompt: None,
+            last_resume_save_at: now,
+            last_resume_saved_pos: None,
+            osd_toast: None,
             settings_open: false,
             settings_tab: SettingsTab::Playback,
             hud_popover: HudPopover::None,
@@ -644,6 +682,153 @@ impl MediaPlayerApp {
         self.last_activity = Instant::now();
     }
 
+    fn show_osd_toast(
+        &mut self,
+        icon: OsdIcon,
+        label: impl Into<String>,
+        value: impl Into<String>,
+        duration_secs: f32,
+    ) {
+        self.osd_toast = Some(OsdToast {
+            icon,
+            label: label.into(),
+            value: value.into(),
+            started: Instant::now(),
+            duration_secs,
+        });
+    }
+
+    fn adjust_audio_delay_with_osd(&mut self, delta_secs: f64) {
+        let Some(info) = self.player.media() else {
+            return;
+        };
+        if info.video.is_none() || info.audio.is_none() {
+            return;
+        }
+        let delay = self.player.adjust_audio_delay(delta_secs);
+        self.show_osd_toast(
+            OsdIcon::AudioSync,
+            "Audio sync",
+            format_delay_ms(delay),
+            OSD_SYNC_DURATION_SECS,
+        );
+    }
+
+    fn adjust_subtitle_delay_with_osd(&mut self, delta_secs: f64) {
+        if self.player.media().is_none() {
+            return;
+        }
+        let delay = self.subtitles.adjust_delay_secs(delta_secs);
+        self.bitmap_sub_cache.clear();
+        self.show_osd_toast(
+            OsdIcon::SubtitleSync,
+            "Subtitle sync",
+            format_delay_ms(delay),
+            OSD_SYNC_DURATION_SECS,
+        );
+    }
+
+    fn reset_sync_with_osd(&mut self) {
+        if self.player.media().is_none() {
+            return;
+        }
+        let had_audio = self.player.audio_delay_secs().abs() > 1e-4;
+        let had_sub = self.subtitles.delay_secs().abs() > 1e-4;
+        if !had_audio && !had_sub {
+            return;
+        }
+        self.player.set_audio_delay(0.0);
+        self.subtitles.set_delay_secs(0.0);
+        self.bitmap_sub_cache.clear();
+        self.show_osd_toast(
+            OsdIcon::ResetSync,
+            "Sync reset",
+            "0 ms",
+            OSD_SYNC_DURATION_SECS,
+        );
+    }
+
+    fn save_resume_position(&mut self, force: bool) {
+        if self.settings.resume_playback == ResumePlaybackMode::Off {
+            return;
+        }
+        // Non sovrascrivere la posizione salvata finché il banner di ripresa è in attesa di risposta
+        if self.resume_prompt.is_some() {
+            return;
+        }
+        let Some((path, dur)) = self.player.media().and_then(|m| {
+            let dur = m.duration_secs?;
+            (m.video.is_some() && dur > MIN_RESUME_DURATION_SECS).then(|| (m.path.clone(), dur))
+        }) else {
+            return;
+        };
+        if matches!(self.player.state(), PlayerState::Idle | PlayerState::Error(_)) {
+            return;
+        }
+        let pos = self.player.position_secs();
+        let now = Instant::now();
+        if !force {
+            if now.duration_since(self.last_resume_save_at).as_secs_f32()
+                < RESUME_AUTOSAVE_INTERVAL_SECS
+            {
+                return;
+            }
+            if let Some(prev) = self.last_resume_saved_pos {
+                if (pos - prev).abs() < 2.0 {
+                    return;
+                }
+            }
+        }
+        self.last_resume_save_at = now;
+        self.last_resume_saved_pos = Some(pos);
+        if self.resume_store.record(&path, pos, dur) {
+            self.resume_store.save();
+        }
+    }
+
+    fn clear_current_resume_position(&mut self) {
+        if let Some(path) = self.player.media().map(|m| m.path.clone()) {
+            if self.resume_store.clear(&path) {
+                self.resume_store.save();
+            }
+        }
+        self.last_resume_saved_pos = None;
+    }
+
+    fn accept_resume_prompt(&mut self) {
+        let Some(prompt) = self.resume_prompt.take() else {
+            return;
+        };
+        let target = prompt.position_secs;
+        self.player.seek(target);
+        self.last_resume_saved_pos = Some(target);
+        self.last_resume_save_at = Instant::now();
+        self.show_osd_toast(
+            OsdIcon::Resume,
+            "Resumed at",
+            format_time(target),
+            OSD_RESUME_DURATION_SECS,
+        );
+        self.last_activity = Instant::now();
+    }
+
+    fn dismiss_resume_prompt(&mut self, clear_saved: bool) {
+        if self.resume_prompt.take().is_none() {
+            return;
+        }
+        if clear_saved {
+            self.clear_current_resume_position();
+        }
+        self.last_resume_save_at = Instant::now();
+        self.last_activity = Instant::now();
+    }
+
+    fn seek_and_track(&mut self, target_secs: f64) {
+        self.resume_prompt = None;
+        self.player.seek(target_secs);
+        self.save_resume_position(true);
+    }
+
     fn sync_loop_playback(&mut self) {
         self.player
             .set_loop_playback(self.playlist.should_loop_current_track());
@@ -666,6 +851,11 @@ impl MediaPlayerApp {
     }
 
     fn open_media_file(&mut self, path: PathBuf) {
+        self.save_resume_position(true);
+        self.resume_prompt = None;
+        self.osd_toast = None;
+        self.last_resume_saved_pos = None;
+        self.last_resume_save_at = Instant::now();
         self.home_enter_at = None;
         self.video_size = None;
         self.video_renderer.lock().unwrap().clear();
@@ -683,7 +873,17 @@ impl MediaPlayerApp {
         self.scrub_value = None;
         self.track_end_handled = false;
         self.last_activity = Instant::now();
-        self.player.open(path, self.settings.autoplay_on_open);
+
+        let auto_resume_pos = if self.settings.resume_playback == ResumePlaybackMode::Auto {
+            self.resume_store.peek(&path)
+        } else {
+            None
+        };
+        self.player.open_at(
+            path,
+            auto_resume_pos.unwrap_or(0.0),
+            self.settings.autoplay_on_open,
+        );
         if let Some(info) = self.player.media().cloned() {
             self.cover_palette = info.cover_art.as_ref().map(|c| c.palette);
             self.subtitles.reset_for_media(&info);
@@ -693,6 +893,38 @@ impl MediaPlayerApp {
             if info.video.is_some() {
                 if let Some(dur) = info.duration_secs.filter(|&d| d > 0.0) {
                     self.thumbnails.set_media(Some(&info.path), dur);
+                    if dur > MIN_RESUME_DURATION_SECS {
+                        match self.settings.resume_playback {
+                            ResumePlaybackMode::Auto => {
+                                if let Some(saved) = auto_resume_pos {
+                                    let actual = self.player.position_secs();
+                                    if actual >= 4.0 {
+                                        self.last_resume_saved_pos = Some(actual);
+                                        self.show_osd_toast(
+                                            OsdIcon::Resume,
+                                            "Resumed at",
+                                            format_time(saved),
+                                            OSD_RESUME_DURATION_SECS,
+                                        );
+                                    }
+                                }
+                            }
+                            ResumePlaybackMode::Ask => {
+                                if let Some(saved) = self.resume_store.get(&info.path, dur) {
+                                    self.resume_prompt = Some(ResumePrompt {
+                                        position_secs: saved,
+                                        shown_at: Instant::now(),
+                                    });
+                                }
+                            }
+                            ResumePlaybackMode::Off => {}
+                        }
+                    } else if auto_resume_pos.is_some() {
+                        self.player.seek(0.0);
+                        if self.resume_store.clear(&info.path) {
+                            self.resume_store.save();
+                        }
+                    }
                 }
             } else if self.hud_popover == HudPopover::Image {
                 self.hud_popover = HudPopover::None;
@@ -728,6 +960,10 @@ impl MediaPlayerApp {
     }
 
     fn return_to_home(&mut self, ctx: &egui::Context) {
+        self.save_resume_position(true);
+        self.resume_prompt = None;
+        self.osd_toast = None;
+        self.last_resume_saved_pos = None;
         self.player.close();
         self.media_controls.update_media(None);
         self.subtitles.clear();
@@ -820,6 +1056,9 @@ impl MediaPlayerApp {
             return;
         }
         self.player.toggle_play_pause();
+        if !self.player.is_playing() {
+            self.save_resume_position(true);
+        }
         let kind = if self.player.is_playing() {
             FeedbackKind::Play
         } else {
@@ -832,7 +1071,9 @@ impl MediaPlayerApp {
         if self.player.media().is_none() {
             return;
         }
+        self.resume_prompt = None;
         self.player.seek_relative(delta);
+        self.save_resume_position(true);
         self.trigger_feedback(if delta < 0.0 {
             FeedbackKind::SkipBack
         } else {
@@ -854,7 +1095,7 @@ impl MediaPlayerApp {
             Some(i) if i > 0 => i - 1,
             _ => 0,
         };
-        self.player.seek(chapters[target_idx].start_secs);
+        self.seek_and_track(chapters[target_idx].start_secs);
         self.last_activity = Instant::now();
     }
 
@@ -871,7 +1112,7 @@ impl MediaPlayerApp {
             None => 0,
         };
         if let Some(ch) = chapters.get(next_idx) {
-            self.player.seek(ch.start_secs);
+            self.seek_and_track(ch.start_secs);
             self.last_activity = Instant::now();
         }
     }
@@ -903,6 +1144,7 @@ impl MediaPlayerApp {
                     let was_playing = self.player.is_playing();
                     self.player.pause();
                     if was_playing && !self.player.is_playing() {
+                        self.save_resume_position(true);
                         self.trigger_feedback(FeedbackKind::Pause);
                     }
                 }
@@ -922,7 +1164,7 @@ impl MediaPlayerApp {
                 MediaControlEvent::Previous => {
                     if self.playlist.len() > 1 {
                         if self.player.position_secs() > 3.0 {
-                            self.player.seek(0.0);
+                            self.seek_and_track(0.0);
                         } else {
                             self.play_prev_track();
                         }
@@ -945,7 +1187,7 @@ impl MediaPlayerApp {
                     self.seek_relative_with_feedback(signed);
                 }
                 MediaControlEvent::SetPosition(MediaPosition(pos)) => {
-                    self.player.seek(pos.as_secs_f64());
+                    self.seek_and_track(pos.as_secs_f64());
                 }
                 MediaControlEvent::SetVolume(vol) => {
                     self.player.set_volume(vol.clamp(0.0, 1.0) as f32);
@@ -1001,6 +1243,11 @@ impl MediaPlayerApp {
         let mut vol_delta: Option<f32> = None;
         let mut toggle_mute = false;
         let mut toggle_subtitles = false;
+        let mut audio_delay_delta: Option<f64> = None;
+        let mut sub_delay_delta: Option<f64> = None;
+        let mut reset_sync = false;
+        let mut accept_resume = false;
+        let mut dismiss_resume = false;
         let mut toggle_playlist = false;
         let mut prev_chapter = false;
         let mut next_chapter = false;
@@ -1029,6 +1276,8 @@ impl MediaPlayerApp {
             if i.key_pressed(egui::Key::Escape) {
                 if self.settings_open {
                     close_settings = true;
+                } else if self.resume_prompt.is_some() {
+                    dismiss_resume = true;
                 } else if self.hud_popover != HudPopover::None {
                     self.hud_popover = HudPopover::None;
                 } else if self.fullscreen {
@@ -1037,6 +1286,14 @@ impl MediaPlayerApp {
             }
             if self.settings_open {
                 return;
+            }
+            if self.resume_prompt.is_some()
+                && i.key_pressed(egui::Key::Enter)
+                && !i.modifiers.ctrl
+                && !i.modifiers.alt
+                && !i.modifiers.shift
+            {
+                accept_resume = true;
             }
             if shortcut_pressed(i, &sc.play_pause) {
                 toggle_play = true;
@@ -1058,6 +1315,21 @@ impl MediaPlayerApp {
             }
             if shortcut_pressed(i, &sc.subtitles) {
                 toggle_subtitles = true;
+            }
+            if shortcut_pressed(i, &sc.audio_delay_plus) {
+                audio_delay_delta = Some(AUDIO_DELAY_STEP_SECS);
+            }
+            if shortcut_pressed(i, &sc.audio_delay_minus) {
+                audio_delay_delta = Some(-AUDIO_DELAY_STEP_SECS);
+            }
+            if shortcut_pressed(i, &sc.subtitle_delay_plus) {
+                sub_delay_delta = Some(SUBTITLE_DELAY_STEP_SECS);
+            }
+            if shortcut_pressed(i, &sc.subtitle_delay_minus) {
+                sub_delay_delta = Some(-SUBTITLE_DELAY_STEP_SECS);
+            }
+            if shortcut_pressed(i, &sc.reset_sync) {
+                reset_sync = true;
             }
             if shortcut_pressed(i, &sc.playlist) {
                 toggle_playlist = true;
@@ -1125,6 +1397,21 @@ impl MediaPlayerApp {
             self.subtitles.toggle();
             self.bitmap_sub_cache.clear();
             self.last_activity = Instant::now();
+        }
+        if let Some(delta) = audio_delay_delta {
+            self.adjust_audio_delay_with_osd(delta);
+        }
+        if let Some(delta) = sub_delay_delta {
+            self.adjust_subtitle_delay_with_osd(delta);
+        }
+        if reset_sync {
+            self.reset_sync_with_osd();
+        }
+        if accept_resume {
+            self.accept_resume_prompt();
+        }
+        if dismiss_resume {
+            self.dismiss_resume_prompt(false);
         }
         if toggle_playlist && self.player.media().is_some() {
             self.hud_popover = if self.hud_popover == HudPopover::Playlist {
@@ -1218,10 +1505,20 @@ impl MediaPlayerApp {
             self.audio_bass = 0.0;
         }
 
-        // 3. Scadenza feedback centrale e transizione ritorno alla home
+        // 3. Scadenza feedback centrale, OSD toast, banner ripresa e transizione ritorno alla home
         if let Some(fb) = &self.feedback {
             if fb.started.elapsed().as_secs_f32() >= FEEDBACK_DURATION_SECS {
                 self.feedback = None;
+            }
+        }
+        if let Some(toast) = &self.osd_toast {
+            if toast.started.elapsed().as_secs_f32() >= toast.duration_secs {
+                self.osd_toast = None;
+            }
+        }
+        if let Some(prompt) = &self.resume_prompt {
+            if prompt.shown_at.elapsed().as_secs_f32() >= RESUME_PROMPT_DURATION_SECS {
+                self.resume_prompt = None;
             }
         }
         if let Some(started) = self.home_enter_at {
@@ -1230,7 +1527,7 @@ impl MediaPlayerApp {
             }
         }
 
-        target_hud == 0.0 && self.hud_alpha <= 0.05
+        target_hud == 0.0 && self.hud_alpha <= 0.05 && self.resume_prompt.is_none()
     }
 
     fn is_animating(&self) -> bool {
@@ -1238,8 +1535,9 @@ impl MediaPlayerApp {
         let morph_anim = self.play_morph > 0.01 && self.play_morph < 0.99;
         let audio_anim = self.audio_energy > 0.0 || self.audio_bass > 0.0;
         let feedback_anim = self.feedback.is_some();
+        let osd_anim = self.osd_toast.is_some() || self.resume_prompt.is_some();
         let home_anim = self.home_enter_at.is_some();
-        hud_anim || morph_anim || audio_anim || feedback_anim || home_anim
+        hud_anim || morph_anim || audio_anim || feedback_anim || osd_anim || home_anim
     }
 
     fn render_viewport(&mut self, ctx: &egui::Context) {
@@ -2418,6 +2716,28 @@ impl MediaPlayerApp {
             self.player.set_eq(eq);
             self.last_activity = Instant::now();
         }
+
+        if self.player.media().is_some_and(|m| m.video.is_some() && m.audio.is_some()) {
+            let cur_delay = self.player.audio_delay_secs();
+            if let Some(new_delay) = sync_delay_row(
+                ui,
+                Id::new("eq_audio_sync"),
+                "Audio sync",
+                cur_delay,
+                AUDIO_DELAY_STEP_SECS,
+                card_w,
+                alpha,
+            ) {
+                let applied = self.player.set_audio_delay(new_delay);
+                self.show_osd_toast(
+                    OsdIcon::AudioSync,
+                    "Audio sync",
+                    format_delay_ms(applied),
+                    OSD_SYNC_DURATION_SECS,
+                );
+                self.last_activity = Instant::now();
+            }
+        }
     }
 
     fn render_image_popover(&mut self, ui: &mut egui::Ui, alpha: f32) {
@@ -2721,7 +3041,7 @@ impl MediaPlayerApp {
         } else if go_next {
             self.jump_next_chapter();
         } else if let Some(target) = seek_to {
-            self.player.seek(target);
+            self.seek_and_track(target);
             self.last_activity = Instant::now();
         }
     }
@@ -2923,6 +3243,27 @@ impl MediaPlayerApp {
         }
         if load_clicked {
             self.pick_and_load_subtitle();
+        }
+
+        let cur_sub_delay = self.subtitles.delay_secs();
+        if let Some(new_delay) = sync_delay_row(
+            ui,
+            Id::new("sub_sync_row"),
+            "Subtitle sync",
+            cur_sub_delay,
+            SUBTITLE_DELAY_STEP_SECS,
+            card_w,
+            alpha,
+        ) {
+            let applied = self.subtitles.set_delay_secs(new_delay);
+            self.bitmap_sub_cache.clear();
+            self.show_osd_toast(
+                OsdIcon::SubtitleSync,
+                "Subtitle sync",
+                format_delay_ms(applied),
+                OSD_SYNC_DURATION_SECS,
+            );
+            self.last_activity = Instant::now();
         }
     }
 
@@ -3353,7 +3694,7 @@ impl MediaPlayerApp {
                         self.scrub_value = Some((new_frac as f64) * duration);
                     } else if released {
                         self.scrub_value = None;
-                        self.player.seek((new_frac as f64) * duration);
+                        self.seek_and_track((new_frac as f64) * duration);
                     }
                 }
 
@@ -3888,6 +4229,7 @@ impl MediaPlayerApp {
                         }
 
                         let sub_active = self.subtitles.active_index().is_some()
+                            || self.subtitles.delay_secs().abs() > 1e-4
                             || self.hud_popover == HudPopover::Subtitles;
                         let sub_act_t = ctx.animate_bool_with_time(
                             Id::new("btn_sub_act"),
@@ -3908,7 +4250,7 @@ impl MediaPlayerApp {
                                 draw_subtitles_icon(p, r, col);
                             },
                         )
-                        .on_hover_text("Subtitles (C) • Right-click to toggle");
+                        .on_hover_text("Subtitles (C) & sync (Ctrl + / -) • Right-click to toggle");
                         if sub_resp.clicked() {
                             self.hud_popover = if self.hud_popover == HudPopover::Subtitles {
                                 HudPopover::None
@@ -3959,8 +4301,9 @@ impl MediaPlayerApp {
                             }
                         }
 
-                        let eq_active =
-                            !self.player.eq().is_flat() || self.hud_popover == HudPopover::Equalizer;
+                        let eq_active = !self.player.eq().is_flat()
+                            || self.player.audio_delay_secs().abs() > 1e-4
+                            || self.hud_popover == HudPopover::Equalizer;
                         let eq_act_t = ctx.animate_bool_with_time(
                             Id::new("btn_eq_act"),
                             eq_active,
@@ -3980,7 +4323,7 @@ impl MediaPlayerApp {
                                 draw_eq_icon(p, r, col);
                             },
                         )
-                        .on_hover_text("Equalizer")
+                        .on_hover_text("Equalizer & audio sync (+ / -)")
                         .clicked()
                         {
                             self.hud_popover = if self.hud_popover == HudPopover::Equalizer {
@@ -4205,6 +4548,211 @@ impl MediaPlayerApp {
             }
         }
     }
+
+    fn render_resume_prompt(&mut self, ctx: &egui::Context) {
+        if self.settings_open {
+            return;
+        }
+        let Some((pos, elapsed)) = self
+            .resume_prompt
+            .as_ref()
+            .map(|p| (p.position_secs, p.shown_at.elapsed().as_secs_f32()))
+        else {
+            return;
+        };
+
+        let fade_in = ease_out_cubic((elapsed / 0.18).clamp(0.0, 1.0));
+        let remaining = (RESUME_PROMPT_DURATION_SECS - elapsed).max(0.0);
+        let fade_out = (remaining / 0.35).clamp(0.0, 1.0);
+        let alpha = (fade_in * fade_out).clamp(0.0, 1.0);
+        if alpha <= 0.01 {
+            return;
+        }
+
+        let hud_t = smoothstep(self.hud_alpha);
+        let base_y = lerp(24.0, 74.0, hud_t) - (1.0 - fade_in) * 8.0;
+        let backdrop = self.current_glass_backdrop();
+        let glass_intensity = self.settings.glass_intensity;
+        let time_str = format_time(pos);
+
+        let mut accept = false;
+        let mut restart = false;
+        let mut dismiss = false;
+
+        let area_resp = egui::Area::new(Id::new("kino_resume_prompt"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, base_y))
+            .show(ctx, |ui| {
+                show_frosted_glass_pill(ui, 22, 12, 7, alpha, glass_intensity, backdrop, |ui| {
+                    ui.set_height(28.0);
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                        draw_morph_play_pause(
+                            ui.painter(),
+                            icon_rect.shrink(2.0),
+                            with_alpha(ACCENT_GLOW, alpha),
+                            0.0,
+                        );
+
+                        ui.label(
+                            egui::RichText::new("Resume from")
+                                .font(font_medium(12.5))
+                                .color(with_alpha(TEXT_MUTED, alpha)),
+                        );
+                        ui.label(
+                            egui::RichText::new(&time_str)
+                                .font(font_semibold(12.5))
+                                .color(with_alpha(TEXT_PRIMARY, alpha)),
+                        );
+
+                        ui.add_space(2.0);
+
+                        if compact_chip(
+                            ui,
+                            Id::new("resume_accept_btn"),
+                            "Resume",
+                            true,
+                            alpha,
+                            68.0,
+                        )
+                        .on_hover_text("Resume playback (Enter)")
+                        .clicked()
+                        {
+                            accept = true;
+                        }
+
+                        if compact_chip(
+                            ui,
+                            Id::new("resume_restart_btn"),
+                            "Start over",
+                            false,
+                            alpha,
+                            76.0,
+                        )
+                        .on_hover_text("Play from beginning and clear saved position")
+                        .clicked()
+                        {
+                            restart = true;
+                        }
+
+                        if icon_circle_button(
+                            ui,
+                            Id::new("resume_dismiss_btn"),
+                            24.0,
+                            false,
+                            alpha,
+                            |p, r, c| draw_close_icon(p, r, c),
+                        )
+                        .on_hover_text("Dismiss (Esc)")
+                        .clicked()
+                        {
+                            dismiss = true;
+                        }
+                    });
+                });
+            });
+
+        if area_resp.response.contains_pointer() {
+            self.hud_hovered = true;
+            if let Some(prompt) = &mut self.resume_prompt {
+                if remaining < 3.0 {
+                    prompt.shown_at = Instant::now()
+                        - Duration::from_secs_f32((RESUME_PROMPT_DURATION_SECS - 3.0).max(0.0));
+                }
+            }
+        }
+
+        if accept {
+            self.accept_resume_prompt();
+        } else if restart {
+            self.dismiss_resume_prompt(true);
+        } else if dismiss {
+            self.dismiss_resume_prompt(false);
+        }
+    }
+
+    fn render_osd_toast(&self, ctx: &egui::Context) {
+        if self.settings_open {
+            return;
+        }
+        let Some(toast) = &self.osd_toast else {
+            return;
+        };
+        let elapsed = toast.started.elapsed().as_secs_f32();
+        if elapsed >= toast.duration_secs {
+            return;
+        }
+
+        let fade_in = ease_out_cubic((elapsed / 0.10).clamp(0.0, 1.0));
+        let remaining = (toast.duration_secs - elapsed).max(0.0);
+        let fade_out = (remaining / 0.30).clamp(0.0, 1.0);
+        let alpha = (fade_in * fade_out).clamp(0.0, 1.0);
+        if alpha <= 0.01 {
+            return;
+        }
+
+        let hud_t = smoothstep(self.hud_alpha);
+        let prompt_offset = if self.resume_prompt.is_some() { 50.0 } else { 0.0 };
+        let base_y = lerp(24.0, 74.0, hud_t) + prompt_offset - (1.0 - fade_in) * 6.0;
+        let backdrop = self.current_glass_backdrop();
+        let glass_intensity = self.settings.glass_intensity;
+        let is_neutral = toast.value == "0 ms";
+        let value_col = if is_neutral {
+            with_alpha(TEXT_PRIMARY, alpha)
+        } else {
+            with_alpha(ACCENT_GLOW, alpha)
+        };
+
+        egui::Area::new(Id::new("kino_osd_toast"))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, base_y))
+            .show(ctx, |ui| {
+                show_frosted_glass_pill(ui, 19, 13, 6, alpha, glass_intensity, backdrop, |ui| {
+                    ui.set_height(24.0);
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                        let icon_col = with_alpha(ACCENT_GLOW, alpha);
+                        match toast.icon {
+                            OsdIcon::AudioSync => {
+                                draw_material_icon(ui.painter(), icon_rect, "\u{e050}", 16.0, icon_col);
+                            }
+                            OsdIcon::SubtitleSync => {
+                                draw_material_icon(ui.painter(), icon_rect, "\u{e048}", 16.0, icon_col);
+                            }
+                            OsdIcon::ResetSync => {
+                                draw_material_icon(ui.painter(), icon_rect, "\u{e040}", 15.0, icon_col);
+                            }
+                            OsdIcon::Resume => {
+                                draw_morph_play_pause(
+                                    ui.painter(),
+                                    icon_rect.shrink(2.0),
+                                    icon_col,
+                                    0.0,
+                                );
+                            }
+                        }
+
+                        ui.label(
+                            egui::RichText::new(&toast.label)
+                                .font(font_medium(12.0))
+                                .color(with_alpha(TEXT_MUTED, alpha)),
+                        );
+                        ui.label(
+                            egui::RichText::new(&toast.value)
+                                .font(font_semibold(12.5))
+                                .color(value_col),
+                        );
+                    });
+                });
+            });
+    }
 }
 
 impl eframe::App for MediaPlayerApp {
@@ -4257,17 +4805,24 @@ impl eframe::App for MediaPlayerApp {
         if matches!(self.player.state(), PlayerState::Ended) {
             if !self.track_end_handled {
                 self.track_end_handled = true;
+                self.resume_prompt = None;
+                self.clear_current_resume_position();
                 if let Some(next_path) = self.playlist.next_auto() {
                     self.open_media_file(next_path);
                 }
             }
         } else {
             self.track_end_handled = false;
+            if self.player.is_playing() {
+                self.save_resume_position(false);
+            }
         }
 
         let hide_cursor = self.update_animations(ctx);
         self.render_viewport(ctx);
         self.render_floating_hud(ctx);
+        self.render_resume_prompt(ctx);
+        self.render_osd_toast(ctx);
 
         let settings_anim = ctx.animate_bool_with_time(
             Id::new("kino_settings_modal_anim"),
@@ -4338,6 +4893,7 @@ impl eframe::App for MediaPlayerApp {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.save_resume_position(true);
         self.thumbnails.reset();
         self.player.close();
         self.media_controls.update_media(None);
@@ -5205,6 +5761,71 @@ fn compact_chip(
         text_col,
     );
     resp
+}
+
+fn sync_delay_row(
+    ui: &mut egui::Ui,
+    id: Id,
+    label: &str,
+    delay_secs: f64,
+    step_secs: f64,
+    card_w: f32,
+    alpha: f32,
+) -> Option<f64> {
+    ui.add_space(8.0);
+    let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(card_w, 1.0), Sense::hover());
+    ui.painter().rect_filled(
+        sep_rect,
+        CornerRadius::ZERO,
+        with_alpha(Color32::from_rgba_unmultiplied(255, 255, 255, 22), alpha),
+    );
+    ui.add_space(8.0);
+
+    let mut next: Option<f64> = None;
+    let is_offset = delay_secs.abs() > 1e-4;
+    let val_label = format_delay_ms(delay_secs);
+
+    ui.allocate_ui_with_layout(
+        Vec2::new(card_w, 24.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            let controls_w = 26.0 + 4.0 + 68.0 + 4.0 + 26.0;
+            let lbl_w = (card_w - controls_w).max(60.0);
+            let (lbl_rect, _) = ui.allocate_exact_size(Vec2::new(lbl_w, 24.0), Sense::hover());
+            paint_ink_centered_text(
+                ui.painter(),
+                lbl_rect,
+                egui::Align2::LEFT_CENTER,
+                label.to_owned(),
+                font_medium(12.0),
+                with_alpha(TEXT_MUTED, alpha),
+            );
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if compact_chip(ui, id.with("plus"), "+", false, alpha, 26.0)
+                    .on_hover_text("+50 ms")
+                    .clicked()
+                {
+                    next = Some(delay_secs + step_secs);
+                }
+                if compact_chip(ui, id.with("val"), &val_label, is_offset, alpha, 68.0)
+                    .on_hover_text("Click to reset to 0 ms (Backspace)")
+                    .clicked()
+                    && is_offset
+                {
+                    next = Some(0.0);
+                }
+                if compact_chip(ui, id.with("minus"), "-", false, alpha, 26.0)
+                    .on_hover_text("-50 ms")
+                    .clicked()
+                {
+                    next = Some(delay_secs - step_secs);
+                }
+            });
+        },
+    );
+    next
 }
 
 fn eq_band_row(

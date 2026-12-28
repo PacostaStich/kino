@@ -11,6 +11,11 @@ pub enum ShortcutAction {
     VolumeDown,
     Mute,
     Subtitles,
+    AudioDelayMinus,
+    AudioDelayPlus,
+    SubtitleDelayMinus,
+    SubtitleDelayPlus,
+    ResetSync,
     Playlist,
     PrevChapter,
     NextChapter,
@@ -23,7 +28,7 @@ pub enum ShortcutAction {
 }
 
 impl ShortcutAction {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 21] = [
         Self::PlayPause,
         Self::SeekBack,
         Self::SeekForward,
@@ -31,6 +36,11 @@ impl ShortcutAction {
         Self::VolumeDown,
         Self::Mute,
         Self::Subtitles,
+        Self::AudioDelayMinus,
+        Self::AudioDelayPlus,
+        Self::SubtitleDelayMinus,
+        Self::SubtitleDelayPlus,
+        Self::ResetSync,
         Self::Playlist,
         Self::PrevChapter,
         Self::NextChapter,
@@ -51,6 +61,11 @@ impl ShortcutAction {
             Self::VolumeDown => "Volume down",
             Self::Mute => "Mute / Unmute",
             Self::Subtitles => "Toggle subtitles",
+            Self::AudioDelayMinus => "Audio delay -",
+            Self::AudioDelayPlus => "Audio delay +",
+            Self::SubtitleDelayMinus => "Subtitle delay -",
+            Self::SubtitleDelayPlus => "Subtitle delay +",
+            Self::ResetSync => "Reset A/V sync",
             Self::Playlist => "Toggle playlist",
             Self::PrevChapter => "Previous chapter",
             Self::NextChapter => "Next chapter",
@@ -72,6 +87,11 @@ impl ShortcutAction {
             Self::VolumeDown => "Decrease volume by 5%",
             Self::Mute => "Silence or restore audio output",
             Self::Subtitles => "Show or hide active subtitle track",
+            Self::AudioDelayMinus => "Advance audio by 50 ms relative to video",
+            Self::AudioDelayPlus => "Delay audio by 50 ms relative to video",
+            Self::SubtitleDelayMinus => "Show subtitles 50 ms earlier",
+            Self::SubtitleDelayPlus => "Delay subtitles by 50 ms",
+            Self::ResetSync => "Reset audio and subtitle delay to 0 ms",
             Self::Playlist => "Open or close the playlist panel",
             Self::PrevChapter => "Jump to the previous chapter marker",
             Self::NextChapter => "Jump to the next chapter marker",
@@ -93,6 +113,11 @@ impl ShortcutAction {
             Self::VolumeDown => "ArrowDown",
             Self::Mute => "M",
             Self::Subtitles => "C",
+            Self::AudioDelayMinus => "Minus",
+            Self::AudioDelayPlus => "Plus",
+            Self::SubtitleDelayMinus => "Ctrl+Minus",
+            Self::SubtitleDelayPlus => "Ctrl+Plus",
+            Self::ResetSync => "Backspace",
             Self::Playlist => "P",
             Self::PrevChapter => "OpenBracket",
             Self::NextChapter => "CloseBracket",
@@ -116,6 +141,11 @@ pub struct ShortcutBindings {
     pub volume_down: String,
     pub mute: String,
     pub subtitles: String,
+    pub audio_delay_minus: String,
+    pub audio_delay_plus: String,
+    pub subtitle_delay_minus: String,
+    pub subtitle_delay_plus: String,
+    pub reset_sync: String,
     pub playlist: String,
     pub prev_chapter: String,
     pub next_chapter: String,
@@ -137,6 +167,15 @@ impl Default for ShortcutBindings {
             volume_down: ShortcutAction::VolumeDown.default_binding().to_owned(),
             mute: ShortcutAction::Mute.default_binding().to_owned(),
             subtitles: ShortcutAction::Subtitles.default_binding().to_owned(),
+            audio_delay_minus: ShortcutAction::AudioDelayMinus.default_binding().to_owned(),
+            audio_delay_plus: ShortcutAction::AudioDelayPlus.default_binding().to_owned(),
+            subtitle_delay_minus: ShortcutAction::SubtitleDelayMinus
+                .default_binding()
+                .to_owned(),
+            subtitle_delay_plus: ShortcutAction::SubtitleDelayPlus
+                .default_binding()
+                .to_owned(),
+            reset_sync: ShortcutAction::ResetSync.default_binding().to_owned(),
             playlist: ShortcutAction::Playlist.default_binding().to_owned(),
             prev_chapter: ShortcutAction::PrevChapter.default_binding().to_owned(),
             next_chapter: ShortcutAction::NextChapter.default_binding().to_owned(),
@@ -160,6 +199,11 @@ impl ShortcutBindings {
             ShortcutAction::VolumeDown => &self.volume_down,
             ShortcutAction::Mute => &self.mute,
             ShortcutAction::Subtitles => &self.subtitles,
+            ShortcutAction::AudioDelayMinus => &self.audio_delay_minus,
+            ShortcutAction::AudioDelayPlus => &self.audio_delay_plus,
+            ShortcutAction::SubtitleDelayMinus => &self.subtitle_delay_minus,
+            ShortcutAction::SubtitleDelayPlus => &self.subtitle_delay_plus,
+            ShortcutAction::ResetSync => &self.reset_sync,
             ShortcutAction::Playlist => &self.playlist,
             ShortcutAction::PrevChapter => &self.prev_chapter,
             ShortcutAction::NextChapter => &self.next_chapter,
@@ -181,6 +225,11 @@ impl ShortcutBindings {
             ShortcutAction::VolumeDown => &mut self.volume_down,
             ShortcutAction::Mute => &mut self.mute,
             ShortcutAction::Subtitles => &mut self.subtitles,
+            ShortcutAction::AudioDelayMinus => &mut self.audio_delay_minus,
+            ShortcutAction::AudioDelayPlus => &mut self.audio_delay_plus,
+            ShortcutAction::SubtitleDelayMinus => &mut self.subtitle_delay_minus,
+            ShortcutAction::SubtitleDelayPlus => &mut self.subtitle_delay_plus,
+            ShortcutAction::ResetSync => &mut self.reset_sync,
             ShortcutAction::Playlist => &mut self.playlist,
             ShortcutAction::PrevChapter => &mut self.prev_chapter,
             ShortcutAction::NextChapter => &mut self.next_chapter,
@@ -241,7 +290,15 @@ impl ParsedShortcut {
         } else {
             m.ctrl == self.ctrl
         };
-        ctrl_ok && m.alt == self.alt && m.shift == self.shift
+        // On ANSI/US layouts typing '+' requires Shift+'=' while on ISO/Italian layouts
+        // and numpads '+' has shift=false. Accept Key::Plus regardless of Shift when
+        // the binding does not require Shift explicitly.
+        let shift_ok = if self.key == egui::Key::Plus && !self.shift {
+            true
+        } else {
+            m.shift == self.shift
+        };
+        ctrl_ok && m.alt == self.alt && shift_ok
     }
 }
 
@@ -249,6 +306,14 @@ pub fn parse_shortcut(spec: &str) -> Option<ParsedShortcut> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return None;
+    }
+    if trimmed == "+" {
+        return Some(ParsedShortcut {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: egui::Key::Plus,
+        });
     }
     let mut ctrl = false;
     let mut alt = false;
@@ -344,6 +409,7 @@ fn key_display_name(key: egui::Key) -> &'static str {
         Key::Slash => "/",
         Key::Backslash => "\\",
         Key::Minus => "-",
+        Key::Plus => "+",
         Key::Equals => "=",
         Key::Semicolon => ";",
         Key::Quote => "'",
@@ -418,6 +484,7 @@ pub fn key_to_name(key: egui::Key) -> Option<&'static str> {
         Key::Slash => "Slash",
         Key::Backslash => "Backslash",
         Key::Minus => "Minus",
+        Key::Plus => "Plus",
         Key::Equals => "Equals",
         Key::Semicolon => "Semicolon",
         Key::Quote => "Quote",
@@ -498,6 +565,7 @@ fn name_to_key(name: &str) -> Option<egui::Key> {
         "slash" | "/" => Key::Slash,
         "backslash" | "\\" => Key::Backslash,
         "minus" | "-" => Key::Minus,
+        "plus" => Key::Plus,
         "equals" | "=" => Key::Equals,
         "semicolon" | ";" => Key::Semicolon,
         "quote" | "'" => Key::Quote,
@@ -520,6 +588,17 @@ fn name_to_key(name: &str) -> Option<egui::Key> {
     })
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ResumePlaybackMode {
+    /// Chiede con un banner se riprendere dal punto salvato
+    #[default]
+    Ask,
+    /// Riprende automaticamente dal punto salvato
+    Auto,
+    /// Disattiva il salvataggio e la ripresa della posizione
+    Off,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
@@ -529,6 +608,8 @@ pub struct AppSettings {
     pub loop_playback: bool,
     /// Avvia subito la riproduzione all'apertura di un file
     pub autoplay_on_open: bool,
+    /// Ripresa della riproduzione per video di durata superiore a 15 minuti
+    pub resume_playback: ResumePlaybackMode,
     /// Usa la decodifica video hardware quando disponibile (con fallback automatico a software)
     pub hardware_acceleration: bool,
     /// Volume iniziale all'avvio (0.0..=1.0)
@@ -555,6 +636,7 @@ impl Default for AppSettings {
             seek_step_secs: 5.0,
             loop_playback: true,
             autoplay_on_open: true,
+            resume_playback: ResumePlaybackMode::Ask,
             hardware_acceleration: true,
             default_volume: 0.8,
             glass_intensity: 0.72,
@@ -610,31 +692,30 @@ impl AppSettings {
     }
 }
 
-fn settings_file_path() -> Option<PathBuf> {
+pub(crate) fn config_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         std::env::var_os("APPDATA")
             .map(PathBuf::from)
-            .map(|p| p.join("Kino").join("settings.json"))
+            .map(|p| p.join("Kino"))
     }
     #[cfg(target_os = "macos")]
     {
         std::env::var_os("HOME")
             .map(PathBuf::from)
-            .map(|h| {
-                h.join("Library")
-                    .join("Application Support")
-                    .join("Kino")
-                    .join("settings.json")
-            })
+            .map(|h| h.join("Library").join("Application Support").join("Kino"))
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .map(|p| p.join("kino").join("settings.json"))
+            .map(|p| p.join("kino"))
     }
+}
+
+fn settings_file_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("settings.json"))
 }
 
 #[cfg(test)]
@@ -673,6 +754,18 @@ mod tests {
             "Ctrl + O"
         };
         assert_eq!(format_shortcut_display("Ctrl+O"), expected_ctrl_o);
+        assert_eq!(format_shortcut_display(&sc.audio_delay_plus), "+");
+        assert_eq!(format_shortcut_display(&sc.audio_delay_minus), "-");
+        let expected_ctrl_plus = if cfg!(target_os = "macos") {
+            "⌘ + +"
+        } else {
+            "Ctrl + +"
+        };
+        assert_eq!(
+            format_shortcut_display(&sc.subtitle_delay_plus),
+            expected_ctrl_plus
+        );
+        assert_eq!(parse_shortcut("+").map(|p| p.key), Some(egui::Key::Plus));
 
         // Reassigning a key clears the previous owner so no silent duplicate remains
         sc.assign(ShortcutAction::Mute, "Space".to_owned());
