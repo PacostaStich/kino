@@ -196,7 +196,7 @@ Thanks to everyone who has helped improve Kino.
   <img src="https://contrib.rocks/image?repo=PacostaStich/kino" alt="Kino contributors" />
 </a>
 
-Want to contribute? You can open an [issue](https://github.com/PacostaStich/kino/issues) to report a bug or suggest a feature, or submit a pull request.
+Want to contribute? Read [CONTRIBUTING.md](CONTRIBUTING.md), open an [issue](https://github.com/PacostaStich/kino/issues) to report a bug or suggest a feature, or submit a pull request.
 
 ## License
 
