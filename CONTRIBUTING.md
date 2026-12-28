@@ -63,4 +63,4 @@ Open an issue on GitHub using the matching template:
 
 ## License
 
-By contributing to Kino, you agree that your contributions will be licensed under the [MIT License](LICENSE).
+By contributing to Kino, you agree that your contributions will be licensed under the [MIT License](LICENSE). Participation in this project is covered by the [Code of Conduct](CODE_OF_CONDUCT.md).
