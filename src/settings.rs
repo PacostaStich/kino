@@ -599,6 +599,50 @@ pub enum ResumePlaybackMode {
     Off,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ToneMappingMode {
+    /// Tone mapping automatico HDR -> SDR (ITU-R BT.2390)
+    #[default]
+    Auto,
+    /// Curva filmica ACES per alte luci cinematografiche
+    Aces,
+    /// Compressione morbida Reinhard con preservazione della luminanza
+    Reinhard,
+    /// Disattiva il tone mapping HDR -> SDR
+    Off,
+}
+
+impl ToneMappingMode {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Aces, Self::Reinhard, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Aces => "ACES",
+            Self::Reinhard => "Soft",
+            Self::Off => "Off",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (BT.2390 HDR → SDR)",
+            Self::Aces => "ACES filmic tone mapping",
+            Self::Reinhard => "Soft Reinhard tone mapping",
+            Self::Off => "Off (passthrough)",
+        }
+    }
+
+    pub fn to_shader_id(self) -> i32 {
+        match self {
+            Self::Off => 0,
+            Self::Auto => 1,
+            Self::Aces => 2,
+            Self::Reinhard => 3,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
@@ -612,6 +656,8 @@ pub struct AppSettings {
     pub resume_playback: ResumePlaybackMode,
     /// Usa la decodifica video hardware quando disponibile (con fallback automatico a software)
     pub hardware_acceleration: bool,
+    /// Modalità di tone mapping automatico da HDR a SDR
+    pub hdr_tone_mapping: ToneMappingMode,
     /// Volume iniziale all'avvio (0.0..=1.0)
     pub default_volume: f32,
     /// Intensità dell'effetto Frosted Glass sulle pillole (0.0..=1.0)
@@ -638,6 +684,7 @@ impl Default for AppSettings {
             autoplay_on_open: true,
             resume_playback: ResumePlaybackMode::Ask,
             hardware_acceleration: true,
+            hdr_tone_mapping: ToneMappingMode::Auto,
             default_volume: 0.8,
             glass_intensity: 0.72,
             frosted_blur: true,
@@ -729,6 +776,7 @@ mod tests {
             default_volume: 1.5,
             glass_intensity: -0.2,
             hud_hide_delay_secs: -1.0,
+            hdr_tone_mapping: ToneMappingMode::Aces,
             ..Default::default()
         }
         .sanitized();
@@ -737,6 +785,8 @@ mod tests {
         assert_eq!(s.default_volume, 1.0);
         assert_eq!(s.glass_intensity, 0.0);
         assert_eq!(s.hud_hide_delay_secs, 1.5);
+        assert_eq!(s.hdr_tone_mapping, ToneMappingMode::Aces);
+        assert_eq!(AppSettings::default().hdr_tone_mapping, ToneMappingMode::Auto);
 
         let json = serde_json::to_string(&s).unwrap();
         let parsed: AppSettings = serde_json::from_str(&json).unwrap();

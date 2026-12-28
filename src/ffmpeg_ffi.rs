@@ -1,5 +1,6 @@
 use crate::probe::{
-    AudioInfo, Chapter, CoverArt, MediaInfo, MediaMetadata, SubtitleStreamInfo, VideoInfo,
+    AudioInfo, Chapter, ColorPrimaries, ColorSpace, ColorTransfer, CoverArt, HdrFormat, MediaInfo,
+    MediaMetadata, SubtitleStreamInfo, VideoColorInfo, VideoInfo,
 };
 use std::ffi::{c_char, c_double, c_float, c_int, c_void, CStr, CString};
 use std::path::Path;
@@ -8,6 +9,65 @@ use std::sync::Arc;
 
 const KINO_MAX_SUBS: usize = 32;
 pub const KINO_GPU_SLOTS: usize = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct KinoColorInfo {
+    pub colorspace: c_int,
+    pub color_primaries: c_int,
+    pub color_trc: c_int,
+    pub is_full_range: c_int,
+    pub is_10bit: c_int,
+    pub hdr_format: c_int,
+    pub bit_depth: c_int,
+    pub peak_nits: c_float,
+}
+
+impl KinoColorInfo {
+    pub fn to_video_color_info(self) -> VideoColorInfo {
+        let colorspace = match self.colorspace {
+            1 => ColorSpace::Bt601,
+            2 => ColorSpace::Bt2020,
+            _ => ColorSpace::Bt709,
+        };
+        let primaries = match self.color_primaries {
+            1 => ColorPrimaries::Bt601,
+            2 => ColorPrimaries::Bt2020,
+            3 => ColorPrimaries::DisplayP3,
+            _ => ColorPrimaries::Bt709,
+        };
+        let transfer = match self.color_trc {
+            1 => ColorTransfer::Pq,
+            2 => ColorTransfer::Hlg,
+            _ => ColorTransfer::Sdr,
+        };
+        let hdr_format = match self.hdr_format {
+            1 => HdrFormat::Hdr10,
+            2 => HdrFormat::Hdr10Plus,
+            3 => HdrFormat::Hlg,
+            4 => HdrFormat::DolbyVision,
+            _ => HdrFormat::None,
+        };
+        let bit_depth = self.bit_depth.clamp(8, 16) as u8;
+        let peak_nits = if self.peak_nits.is_finite() && self.peak_nits >= 203.0 {
+            self.peak_nits.min(10000.0)
+        } else if transfer != ColorTransfer::Sdr {
+            1000.0
+        } else {
+            203.0
+        };
+        VideoColorInfo {
+            colorspace,
+            primaries,
+            transfer,
+            is_full_range: self.is_full_range != 0,
+            is_10bit: self.is_10bit != 0,
+            hdr_format,
+            bit_depth,
+            peak_nits,
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -19,6 +79,7 @@ pub struct KinoMacSurfaceDesc {
     pub uv_height: c_int,
     pub is_10bit: c_int,
     pub is_full_range: c_int,
+    pub color: KinoColorInfo,
 }
 
 #[repr(C)]
@@ -38,6 +99,7 @@ pub struct KinoLinuxDmabufDesc {
     pub uv_offset: u32,
     pub uv_pitch: u32,
     pub uv_modifier: u64,
+    pub color: KinoColorInfo,
 }
 
 #[repr(C)]
@@ -61,6 +123,7 @@ struct KinoProbeResult {
     video_height: c_int,
     video_fps: c_double,
     video_codec: [c_char; 64],
+    video_color: KinoColorInfo,
 
     has_audio: c_int,
     audio_sample_rate: c_int,
@@ -183,6 +246,7 @@ extern "C" {
         dst_len: c_int,
         min_pts: c_double,
         out_pts: *mut c_double,
+        out_color: *mut KinoColorInfo,
     ) -> c_int;
 
     fn kino_video_close(ctx: *mut c_void);
@@ -218,7 +282,12 @@ extern "C" {
     #[cfg(target_os = "windows")]
     fn kino_win_interop_ensure_output(w: *mut c_void, out_w: c_int, out_h: c_int) -> c_int;
     #[cfg(target_os = "windows")]
-    fn kino_win_interop_convert(w: *mut c_void, pool: *mut c_void, slot: c_int) -> c_int;
+    fn kino_win_interop_convert(
+        w: *mut c_void,
+        pool: *mut c_void,
+        slot: c_int,
+        tone_map_mode: c_int,
+    ) -> c_int;
     fn kino_gpu_pool_get_macos_surface(
         p: *mut c_void,
         slot: c_int,
@@ -329,6 +398,7 @@ fn probe_result_to_media_info(
             fps: raw.video_fps.clamp(1.0, 240.0),
             codec_name: cbuf_to_string(&raw.video_codec),
             display_aspect: None,
+            color_info: raw.video_color.to_video_color_info(),
         })
     } else {
         None
@@ -787,8 +857,15 @@ impl WinInterop {
         unsafe { kino_win_interop_ensure_output(self.ptr, out_w as c_int, out_h as c_int) == 0 }
     }
 
-    pub fn convert(&mut self, pool: &GpuPool, slot: usize) -> bool {
-        unsafe { kino_win_interop_convert(self.ptr, pool.raw_ptr(), slot as c_int) == 0 }
+    pub fn convert(&mut self, pool: &GpuPool, slot: usize, tone_map_mode: i32) -> bool {
+        unsafe {
+            kino_win_interop_convert(
+                self.ptr,
+                pool.raw_ptr(),
+                slot as c_int,
+                tone_map_mode as c_int,
+            ) == 0
+        }
     }
 
     pub fn release_slots(&mut self) {
@@ -809,7 +886,7 @@ impl Drop for WinInterop {
 }
 
 pub enum VideoReadOutcome {
-    GpuFrame(f64),
+    GpuFrame(f64, VideoColorInfo),
     NeedCpuBuffer,
     Eof,
 }
@@ -910,6 +987,7 @@ impl VideoContext {
 
     pub fn read_gpu(&mut self, slot: usize, min_pts: f64) -> Result<VideoReadOutcome, String> {
         let mut pts: c_double = 0.0;
+        let mut color = KinoColorInfo::default();
         let rc = unsafe {
             kino_video_read_frame(
                 self.ptr,
@@ -918,19 +996,25 @@ impl VideoContext {
                 0,
                 min_pts,
                 &mut pts,
+                &mut color,
             )
         };
         match rc {
-            2 => Ok(VideoReadOutcome::GpuFrame(pts)),
+            2 => Ok(VideoReadOutcome::GpuFrame(pts, color.to_video_color_info())),
             0 => Ok(VideoReadOutcome::Eof),
             -2 => Ok(VideoReadOutcome::NeedCpuBuffer),
             other => Err(format!("Video decode error ({other})")),
         }
     }
 
-    /// Legge il prossimo frame NV12 con `pts >= min_pts`. Ritorna `Ok(Some(pts))`, `Ok(None)` su EOF.
-    pub fn read_nv12(&mut self, dst: &mut [u8], min_pts: f64) -> Result<Option<f64>, String> {
+    /// Legge il prossimo frame CPU (NV12 8-bit o P010 10-bit se il buffer è abbastanza grande) con `pts >= min_pts`.
+    pub fn read_cpu_frame(
+        &mut self,
+        dst: &mut [u8],
+        min_pts: f64,
+    ) -> Result<Option<(f64, VideoColorInfo)>, String> {
         let mut pts: c_double = 0.0;
+        let mut color = KinoColorInfo::default();
         let rc = unsafe {
             kino_video_read_frame(
                 self.ptr,
@@ -939,10 +1023,11 @@ impl VideoContext {
                 dst.len() as c_int,
                 min_pts,
                 &mut pts,
+                &mut color,
             )
         };
         if rc > 0 {
-            Ok(Some(pts))
+            Ok(Some((pts, color.to_video_color_info())))
         } else if rc == 0 {
             Ok(None)
         } else {

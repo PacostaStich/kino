@@ -2,7 +2,7 @@ use crate::audio::{MAX_SPEED, MIN_SPEED};
 use crate::ffmpeg_ffi::{
     DemuxerContext, GpuPool, VideoContext, VideoReadOutcome, KINO_GPU_SLOTS,
 };
-use crate::probe::VideoInfo;
+use crate::probe::{VideoColorInfo, VideoInfo};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
@@ -79,7 +79,7 @@ pub fn should_use_hw_decode(
 }
 
 pub enum VideoFrameData {
-    /// Frame NV12 in RAM (piano Y: `width * height`, piano UV: `width * height / 2`).
+    /// Frame YUV biplanare in RAM: NV12 8-bit (`w * h * 3 / 2`) o P010LE 10-bit (`w * h * 3`).
     Nv12 {
         buf: Vec<u8>,
         recycle: Option<SyncSender<Vec<u8>>>,
@@ -96,6 +96,7 @@ pub struct VideoFrame {
     pub width: usize,
     pub height: usize,
     pub data: VideoFrameData,
+    pub color: VideoColorInfo,
     pub pts_secs: f64,
 }
 
@@ -187,10 +188,11 @@ impl VideoDecoder {
     ) -> Result<Self, String> {
         let width = out_w as usize;
         let height = out_h as usize;
+        let want_10bit_buf = info.color_info.bit_depth > 8 || info.is_hdr();
         let frame_bytes = width
             .checked_mul(height)
             .and_then(|n| n.checked_mul(3))
-            .map(|n| n / 2)
+            .map(|n| if want_10bit_buf { n } else { n / 2 })
             .ok_or_else(|| "Video frame dimensions overflow buffer size.".to_string())?;
         let media_fps = effective_media_fps(info.fps, speed);
         let step_secs = if media_fps + 0.01 < info.fps {
@@ -245,7 +247,7 @@ impl VideoDecoder {
                     };
 
                     match ctx.read_gpu(slot, next_min_pts) {
-                        Ok(VideoReadOutcome::GpuFrame(pts)) => {
+                        Ok(VideoReadOutcome::GpuFrame(pts, color)) => {
                             if step_secs > 0.0 {
                                 next_min_pts = pts + step_secs;
                             }
@@ -257,6 +259,7 @@ impl VideoDecoder {
                                     slot,
                                     recycle: Some(slot_tx.clone()),
                                 },
+                                color,
                                 pts_secs: pts,
                             };
                             if tx.send(frame).is_err() {
@@ -289,8 +292,8 @@ impl VideoDecoder {
                     _ => vec![0u8; frame_bytes],
                 };
 
-                match ctx.read_nv12(&mut buf, next_min_pts) {
-                    Ok(Some(pts)) => {
+                match ctx.read_cpu_frame(&mut buf, next_min_pts) {
+                    Ok(Some((pts, color))) => {
                         if step_secs > 0.0 {
                             next_min_pts = pts + step_secs;
                         }
@@ -301,6 +304,7 @@ impl VideoDecoder {
                                 buf,
                                 recycle: Some(free_tx.clone()),
                             },
+                            color,
                             pts_secs: pts,
                         };
                         if tx.send(frame).is_err() {

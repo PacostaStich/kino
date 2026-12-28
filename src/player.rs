@@ -836,7 +836,7 @@ mod tests {
             .expect("apertura video con hwaccel richiesta fallita");
             let mut hw_buf = vec![0u8; (vinfo.width as usize) * (vinfo.height as usize) * 3 / 2];
             let pts = hw_ctx
-                .read_nv12(&mut hw_buf, 0.0)
+                .read_cpu_frame(&mut hw_buf, 0.0)
                 .expect("lettura frame con hwaccel/fallback fallita");
             assert!(pts.is_some(), "atteso almeno un frame da hwaccel/fallback");
             let _backend = hw_ctx.hw_backend();
@@ -973,8 +973,8 @@ mod tests {
 
             let mut decoded = 0usize;
             for _ in 0..4 {
-                match ctx.read_nv12(&mut buf, start_secs).expect("lettura NV12 4K fallita") {
-                    Some(_pts) => decoded += 1,
+                match ctx.read_cpu_frame(&mut buf, start_secs).expect("lettura NV12 4K fallita") {
+                    Some((_pts, _color)) => decoded += 1,
                     None => break,
                 }
             }
@@ -1011,8 +1011,8 @@ mod tests {
 
         let mut hevc_decoded = 0usize;
         for _ in 0..4 {
-            match ctx_hevc.read_nv12(&mut buf, 0.0).expect("lettura P010LE->NV12 4K fallita") {
-                Some(_pts) => hevc_decoded += 1,
+            match ctx_hevc.read_cpu_frame(&mut buf, 0.0).expect("lettura P010LE->NV12 4K fallita") {
+                Some((_pts, _color)) => hevc_decoded += 1,
                 None => break,
             }
         }

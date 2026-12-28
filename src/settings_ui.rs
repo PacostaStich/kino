@@ -1,6 +1,6 @@
 use crate::settings::{
     encode_shortcut, format_shortcut_display, key_to_name, AppSettings, ResumePlaybackMode,
-    ShortcutAction, ShortcutBindings,
+    ShortcutAction, ShortcutBindings, ToneMappingMode,
 };
 use crate::ui::{
     draw_close_icon, font_medium, font_semibold, lerp, paint_frosted_glass_surface,
@@ -687,6 +687,25 @@ fn render_playback_tab(
         "Use GPU video decoding when available, with automatic fallback",
         |ui| {
             if glass_toggle(ui, "hw_accel_toggle", &mut settings.hardware_acceleration) {
+                outcome.changed = true;
+            }
+        },
+    );
+
+    setting_row(
+        ui,
+        row_w,
+        212.0,
+        "HDR tone mapping",
+        "Automatically convert HDR video (PQ / HLG) to SDR",
+        |ui| {
+            let options = [
+                (ToneMappingMode::Auto, ToneMappingMode::Auto.label()),
+                (ToneMappingMode::Aces, ToneMappingMode::Aces.label()),
+                (ToneMappingMode::Reinhard, ToneMappingMode::Reinhard.label()),
+                (ToneMappingMode::Off, ToneMappingMode::Off.label()),
+            ];
+            if segmented_chips(ui, "hdr_tm_mode", &options, &mut settings.hdr_tone_mapping) {
                 outcome.changed = true;
             }
         },

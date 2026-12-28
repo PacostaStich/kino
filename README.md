@@ -44,6 +44,9 @@ Kino is a native desktop player written in Rust for local video and audio files.
 - Plays local video and audio files in a single dark, frameless window with no extra helper programs launched in the background, keeping startup quick and memory usage low.
 - Handles common formats through FFmpeg, including MP4, MKV, WebM, AVI, MOV, MP3, FLAC, and WAV, at native resolution (1440p, 4K, and ultrawide).
 - Uses hardware video decoding and direct graphics-card rendering on Windows, macOS, and Linux when supported by the graphics driver, falls back automatically when needed, and lets you turn it on or off under **Settings → Playback**.
+- Plays HDR videos (HDR10, HDR10+, HLG, and Dolby Vision) with automatic HDR-to-SDR tone mapping so colors and brightness look natural on standard screens, including in timeline previews and the blurred controls background. Shows an HDR badge in the top pill and lets you choose between **Auto**, **ACES**, **Soft**, and **Off** in the picture menu or under **Settings → Playback**.
+- Remembers where you left off for videos longer than 15 minutes, letting you choose **Ask**, **Auto**, or **Off** under **Settings → Playback**.
+- Lets you adjust audio and subtitle timing in real time to fix out-of-sync tracks, with on-screen feedback and quick reset from the menus or keyboard shortcuts.
 - Hover over the progress bar to preview a frame from that timestamp without interrupting playback.
 - Reads embedded chapters and shows them in the **Chapters** menu, with **Prev** / **Next** buttons and `[` / `]` shortcuts to jump between sections.
 - Lets you adjust **Brightness** (`-50%` to `+50%`), **Contrast** (`50%` to `150%`), and **Aspect ratio** (`Auto`, `16:9`, `4:3`, `21:9`, `1:1`, or `Stretch`) from the picture menu, and respects the display aspect ratio stored in the file.
@@ -52,10 +55,10 @@ Kino is a native desktop player written in Rust for local video and audio files.
 - Audio mode reads embedded title, artist, album, year, genre, track number, and cover art, then tints the animated background colors to match the cover.
 - Works with system media controls on Windows, macOS, and Linux, showing track info and cover art on media keys, lock screens, and notification widgets.
 - Controls playback speed from `0.5×` to `4.0×` while keeping pitch natural, and includes a 3-band equalizer for Bass, Mid, and Treble (`-12 dB` to `+12 dB`) with `Flat`, `Bass`, `Vocal`, and `Cinema` presets.
-- Lets you rebind all 16 keyboard shortcuts under **Settings → Shortcuts**, including `Ctrl`, `Alt`, and `Shift` combinations (`Cmd` and `Option` on macOS). Assigning a key that is already in use clears the previous binding automatically. Right-click a shortcut to reset it, or click **Reset shortcuts** to restore defaults.
+- Lets you rebind all 21 keyboard shortcuts under **Settings → Shortcuts**, including `Ctrl`, `Alt`, and `Shift` combinations (`Cmd` and `Option` on macOS). Assigning a key that is already in use clears the previous binding automatically. Right-click a shortcut to reset it, or click **Reset shortcuts** to restore defaults.
 - Opens files, folders, playlists, and subtitles via drag and drop, the file picker, or command-line paths.
 - Keeps the interface out of your way with translucent controls that blur the video behind them and hide after a delay you choose (`1.5s`, `2s`, `3.5s`, or `Off`). You can also scroll over the mute button to adjust volume; the icon shows the percentage while scrolling and fades back afterward.
-- Saves preferences automatically: skip interval (`5s`, `10s`, `15s`, `30s`), loop, autoplay, default volume, frosted glass intensity, background blur, codec badges, center feedback icons, subtitle size, and shortcuts.
+- Saves preferences automatically: skip interval (`5s`, `10s`, `15s`, `30s`), loop, autoplay, resume playback, hardware acceleration, HDR tone mapping, default volume, frosted glass intensity, background blur, codec badges, center feedback icons, subtitle size, and shortcuts.
 - Shows an error card if decoding fails instead of silently restarting the video when loop is turned on.
 - Checks for new versions under **Settings → Credits**. On Windows and macOS it downloads and starts the installer; on Linux it opens the release page.
 - Ships with high-DPI scaling, an app icon, and packaging scripts for Windows, macOS, and Linux.
@@ -172,6 +175,9 @@ All shortcuts below are defaults and can be customized in **Settings → Shortcu
 | `↑` / `↓` | Volume up / down (`5%` step) |
 | `M` | Mute / Unmute |
 | `C` | Toggle subtitles on / off |
+| `-` / `+` | Decrease / increase audio delay (`50 ms` step) |
+| `Ctrl` + `-` / `Ctrl` + `+` | Decrease / increase subtitle delay (`50 ms` step) |
+| `Backspace` | Reset audio and subtitle delay |
 | `P` | Toggle playlist |
 | `[` / `]` | Previous / next chapter |
 | `A` | Cycle aspect ratio |

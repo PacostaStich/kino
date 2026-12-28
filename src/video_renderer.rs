@@ -1,9 +1,294 @@
 #[cfg(target_os = "windows")]
 use crate::ffmpeg_ffi::WinInterop;
 use crate::ffmpeg_ffi::{GpuPool, KINO_GPU_SLOTS};
+use crate::probe::{ColorPrimaries, ColorSpace, ColorTransfer, VideoColorInfo};
+use crate::settings::ToneMappingMode;
 use crate::video::{VideoFrame, VideoFrameData};
 use eframe::glow::{self, HasContext};
 use std::sync::Arc;
+
+const SDR_WHITE_NITS: f32 = 203.0;
+const PQ_M1: f32 = 0.159_301_76;
+const PQ_M2: f32 = 78.84375;
+const PQ_C1: f32 = 0.835_937_5;
+const PQ_C2: f32 = 18.851_563;
+const PQ_C3: f32 = 18.6875;
+
+pub(crate) fn pq_oetf(l_norm: f32) -> f32 {
+    if l_norm <= 1e-7 {
+        return 0.0;
+    }
+    let lp = l_norm.powf(PQ_M1);
+    let ratio = (PQ_C1 + PQ_C2 * lp) / (1.0 + PQ_C3 * lp);
+    ratio.max(1e-7).powf(PQ_M2)
+}
+
+pub(crate) fn pq_eotf(e: f32) -> f32 {
+    if e <= 1e-7 {
+        return 0.0;
+    }
+    let ep = e.powf(1.0 / PQ_M2);
+    let num = ep - PQ_C1;
+    if num <= 1e-7 {
+        return 0.0;
+    }
+    let den = (PQ_C2 - PQ_C3 * ep).max(1e-6);
+    (num / den).powf(1.0 / PQ_M1)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ColorShaderUniforms {
+    pub yuv_range: [f32; 4],
+    pub yuv_coeffs: [f32; 4],
+    pub hdr_params: [f32; 4],
+    pub bt2390: [f32; 4],
+    pub gamut_r: [f32; 3],
+    pub gamut_g: [f32; 3],
+    pub gamut_b: [f32; 3],
+    pub luma_w: [f32; 4],
+}
+
+impl ColorShaderUniforms {
+    pub fn from_color(color: &VideoColorInfo, tone_mapping: ToneMappingMode) -> Self {
+        let yuv_range = if color.is_10bit {
+            if color.is_full_range {
+                [
+                    0.0,
+                    65535.0 / 65472.0,
+                    32768.0 / 65535.0,
+                    65535.0 / 65472.0,
+                ]
+            } else {
+                [
+                    4096.0 / 65535.0,
+                    65535.0 / 56064.0,
+                    32768.0 / 65535.0,
+                    65535.0 / 57344.0,
+                ]
+            }
+        } else if color.is_full_range {
+            [0.0, 1.0, 128.0 / 255.0, 1.0]
+        } else {
+            [
+                16.0 / 255.0,
+                255.0 / 219.0,
+                128.0 / 255.0,
+                255.0 / 224.0,
+            ]
+        };
+
+        let yuv_coeffs = match color.colorspace {
+            ColorSpace::Bt601 => [1.4020, -0.344_136, -0.714_136, 1.7720],
+            ColorSpace::Bt2020 => [1.4746, -0.164_553, -0.571_353, 1.8814],
+            ColorSpace::Bt709 => [1.5748, -0.187_324, -0.468_124, 1.8556],
+        };
+
+        let transfer_id = match color.transfer {
+            ColorTransfer::Sdr => 0.0,
+            ColorTransfer::Pq => 1.0,
+            ColorTransfer::Hlg => 2.0,
+        };
+        let peak_nits = if color.peak_nits.is_finite() && color.peak_nits > SDR_WHITE_NITS {
+            color.peak_nits.min(10000.0)
+        } else {
+            1000.0
+        };
+        let hdr_params = [
+            transfer_id,
+            tone_mapping.to_shader_id() as f32,
+            peak_nits,
+            0.0,
+        ];
+
+        let e_src_max = pq_oetf(peak_nits / 10000.0).max(1e-4);
+        let e_dst_max = pq_oetf(SDR_WHITE_NITS / 10000.0);
+        let max_lum = (e_dst_max / e_src_max).min(1.0);
+        let ks = (1.5 * max_lum - 0.5).clamp(0.0, max_lum);
+        let bt2390 = [e_src_max, max_lum, ks, SDR_WHITE_NITS];
+
+        let (gamut_r, gamut_g, gamut_b, luma_w) = match color.primaries {
+            ColorPrimaries::Bt2020 => (
+                [1.660_491, -0.587_641_1, -0.072_849_9],
+                [-0.124_550_5, 1.132_899_9, -0.008_349_4],
+                [-0.018_150_8, -0.100_578_9, 1.118_729_7],
+                [0.2627, 0.6780, 0.0593, 1.0],
+            ),
+            ColorPrimaries::DisplayP3 => (
+                [1.224_940_1, -0.224_940_1, 0.0],
+                [-0.042_056_9, 1.042_056_9, 0.0],
+                [-0.019_637_6, -0.078_636_1, 1.098_273_7],
+                [0.228_97, 0.691_74, 0.079_29, 1.0],
+            ),
+            ColorPrimaries::Bt709 | ColorPrimaries::Bt601 => (
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.2126, 0.7152, 0.0722, 0.0],
+            ),
+        };
+
+        Self {
+            yuv_range,
+            yuv_coeffs,
+            hdr_params,
+            bt2390,
+            gamut_r,
+            gamut_g,
+            gamut_b,
+            luma_w,
+        }
+    }
+}
+
+/// CPU reference implementation matching the GLSL/HLSL HDR-to-SDR shader pipeline.
+/// Used for Frosted Glass backdrop generation and color-science unit tests.
+pub fn yuv_sample_to_srgb(
+    raw_y: f32,
+    raw_u: f32,
+    raw_v: f32,
+    color: &VideoColorInfo,
+    tone_mapping: ToneMappingMode,
+) -> [f32; 3] {
+    let u = ColorShaderUniforms::from_color(color, tone_mapping);
+    let y = (raw_y - u.yuv_range[0]) * u.yuv_range[1];
+    let cb = (raw_u - u.yuv_range[2]) * u.yuv_range[3];
+    let cr = (raw_v - u.yuv_range[2]) * u.yuv_range[3];
+    let rgb = [
+        (y + u.yuv_coeffs[0] * cr).clamp(0.0, 1.0),
+        (y + u.yuv_coeffs[1] * cb + u.yuv_coeffs[2] * cr).clamp(0.0, 1.0),
+        (y + u.yuv_coeffs[3] * cb).clamp(0.0, 1.0),
+    ];
+
+    let transfer = u.hdr_params[0];
+    let tone_map = u.hdr_params[1];
+    if transfer < 0.5 && u.luma_w[3] < 0.5 {
+        return rgb;
+    }
+
+    let srgb_to_lin = |c: f32| -> f32 {
+        let c = c.clamp(0.0, 1.0);
+        if c < 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let lin_to_srgb = |c: f32| -> f32 {
+        let c = c.clamp(0.0, 1.0);
+        if c < 0.003_130_8 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    let map_gamut = |lin: [f32; 3]| -> [f32; 3] {
+        let mut m = if u.luma_w[3] >= 0.5 {
+            [
+                lin[0] * u.gamut_r[0] + lin[1] * u.gamut_r[1] + lin[2] * u.gamut_r[2],
+                lin[0] * u.gamut_g[0] + lin[1] * u.gamut_g[1] + lin[2] * u.gamut_g[2],
+                lin[0] * u.gamut_b[0] + lin[1] * u.gamut_b[1] + lin[2] * u.gamut_b[2],
+            ]
+        } else {
+            lin
+        };
+        let luma = (m[0] * 0.2126 + m[1] * 0.7152 + m[2] * 0.0722).clamp(0.0, 1.0);
+        let min_c = m[0].min(m[1]).min(m[2]);
+        if min_c < 0.0 {
+            let t = (luma / (luma - min_c).max(1e-5)).clamp(0.0, 1.0);
+            for ch in &mut m {
+                *ch = luma + (*ch - luma) * t;
+            }
+        }
+        let max_c = m[0].max(m[1]).max(m[2]);
+        if max_c > 1.0 {
+            let t = ((1.0 - luma) / (max_c - luma).max(1e-5)).clamp(0.0, 1.0);
+            for ch in &mut m {
+                *ch = luma + (*ch - luma) * t;
+            }
+        }
+        [m[0].clamp(0.0, 1.0), m[1].clamp(0.0, 1.0), m[2].clamp(0.0, 1.0)]
+    };
+
+    if transfer < 0.5 {
+        let lin = map_gamut([srgb_to_lin(rgb[0]), srgb_to_lin(rgb[1]), srgb_to_lin(rgb[2])]);
+        return [lin_to_srgb(lin[0]), lin_to_srgb(lin[1]), lin_to_srgb(lin[2])];
+    }
+
+    if tone_map < 0.5 {
+        return rgb;
+    }
+
+    let lw = [u.luma_w[0], u.luma_w[1], u.luma_w[2]];
+    let rgb_nits = if transfer < 1.5 {
+        [
+            pq_eotf(rgb[0]) * 10000.0,
+            pq_eotf(rgb[1]) * 10000.0,
+            pq_eotf(rgb[2]) * 10000.0,
+        ]
+    } else {
+        let hlg_inv = |v: f32| -> f32 {
+            let v = v.clamp(0.0, 1.0);
+            if v <= 0.5 {
+                (v * v) / 3.0
+            } else {
+                (((v - 0.559_910_73) / 0.178_832_77).exp() + 0.284_668_92) / 12.0
+            }
+        };
+        let s = [hlg_inv(rgb[0]), hlg_inv(rgb[1]), hlg_inv(rgb[2])];
+        let ys = (s[0] * lw[0] + s[1] * lw[1] + s[2] * lw[2]).max(1e-6);
+        let gain = ys.powf(0.2) * 1000.0;
+        [s[0] * gain, s[1] * gain, s[2] * gain]
+    };
+
+    let sdr_white = u.bt2390[3];
+    let sdr_lin = if tone_map < 1.5 {
+        let y_nits = (rgb_nits[0] * lw[0] + rgb_nits[1] * lw[1] + rgb_nits[2] * lw[2]).max(0.0);
+        if y_nits <= 1e-5 {
+            [0.0, 0.0, 0.0]
+        } else {
+            let e_src_max = u.bt2390[0];
+            let max_lum = u.bt2390[1];
+            let ks = u.bt2390[2];
+            let e1 = (pq_oetf(y_nits / 10000.0) / e_src_max).clamp(0.0, 1.0);
+            let e2 = if e1 < ks {
+                e1
+            } else {
+                let denom = (1.0 - ks).max(1e-5);
+                let t = ((e1 - ks) / denom).clamp(0.0, 1.0);
+                let t2 = t * t;
+                let t3 = t2 * t;
+                (2.0 * t3 - 3.0 * t2 + 1.0) * ks
+                    + (t3 - 2.0 * t2 + t) * denom
+                    + (-2.0 * t3 + 3.0 * t2) * max_lum
+            };
+            let y_mapped = pq_eotf(e2 * e_src_max) * 10000.0;
+            let scale = (y_mapped / y_nits) / sdr_white;
+            [rgb_nits[0] * scale, rgb_nits[1] * scale, rgb_nits[2] * scale]
+        }
+    } else if tone_map < 2.5 {
+        let aces = |v: f32| -> f32 {
+            let x = v.max(0.0) * (0.75 / sdr_white);
+            let num = x * (2.51 * x + 0.03);
+            let den = (x * (2.43 * x + 0.59) + 0.14).max(1e-5);
+            (num / den).clamp(0.0, 1.0)
+        };
+        [aces(rgb_nits[0]), aces(rgb_nits[1]), aces(rgb_nits[2])]
+    } else {
+        let y_nits = (rgb_nits[0] * lw[0] + rgb_nits[1] * lw[1] + rgb_nits[2] * lw[2]).max(0.0);
+        if y_nits <= 1e-5 {
+            [0.0, 0.0, 0.0]
+        } else {
+            let l = y_nits / sdr_white;
+            let lw_peak = (u.hdr_params[2] / sdr_white).max(1.05);
+            let l_mapped = (l * (1.0 + l / (lw_peak * lw_peak))) / (1.0 + l);
+            let scale = (l_mapped / l) / sdr_white;
+            [rgb_nits[0] * scale, rgb_nits[1] * scale, rgb_nits[2] * scale]
+        }
+    };
+
+    let lin = map_gamut(sdr_lin);
+    [lin_to_srgb(lin[0]), lin_to_srgb(lin[1]), lin_to_srgb(lin[2])]
+}
 
 const VERT_SRC: &str = r#"#version 330 core
 out vec2 v_uv;
@@ -15,58 +300,162 @@ void main() {
 }
 "#;
 
-const FRAG_NV12_SRC: &str = r#"#version 330 core
-in vec2 v_uv;
-out vec4 frag_color;
-uniform sampler2D u_tex_y;
-uniform sampler2D u_tex_uv;
-uniform int u_full_range;
-uniform float u_brightness;
-uniform float u_contrast;
-void main() {
-    float raw_y = texture(u_tex_y, v_uv).r;
-    vec2 raw_uv = texture(u_tex_uv, v_uv).rg;
-    float y = (u_full_range != 0) ? raw_y : (raw_y - 16.0 / 255.0) * (255.0 / 219.0);
-    vec2 uv = (u_full_range != 0)
-        ? (raw_uv - vec2(128.0 / 255.0))
-        : (raw_uv - vec2(128.0 / 255.0)) * (255.0 / 224.0);
-    vec3 rgb = vec3(
-        y + 1.5748 * uv.y,
-        y - 0.1873 * uv.x - 0.4681 * uv.y,
-        y + 1.8556 * uv.x
-    );
-    rgb = (rgb - 0.5) * u_contrast + 0.5 + u_brightness;
-    frag_color = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+macro_rules! frag_yuv_shader {
+    ($sampler_decls:literal, $sample_code:literal) => {
+        concat!(
+            "#version 330 core\n",
+            "in vec2 v_uv;\n",
+            "out vec4 frag_color;\n",
+            $sampler_decls,
+            "uniform vec4 u_yuv_range;\n",
+            "uniform vec4 u_yuv_coeffs;\n",
+            "uniform vec4 u_hdr_params;\n",
+            "uniform vec4 u_bt2390;\n",
+            "uniform vec3 u_gamut_r;\n",
+            "uniform vec3 u_gamut_g;\n",
+            "uniform vec3 u_gamut_b;\n",
+            "uniform vec4 u_luma_w;\n",
+            "uniform float u_brightness;\n",
+            "uniform float u_contrast;\n",
+            "const float PQ_M1 = 0.1593017578125;\n",
+            "const float PQ_M2 = 78.84375;\n",
+            "const float PQ_C1 = 0.8359375;\n",
+            "const float PQ_C2 = 18.8515625;\n",
+            "const float PQ_C3 = 18.6875;\n",
+            "const float HLG_A = 0.17883277;\n",
+            "const float HLG_B = 0.28466892;\n",
+            "const float HLG_C = 0.55991073;\n",
+            "float pq_oetf(float l_norm) {\n",
+            "    if (l_norm <= 1e-7) return 0.0;\n",
+            "    float lp = pow(max(l_norm, 1e-7), PQ_M1);\n",
+            "    float ratio = (PQ_C1 + PQ_C2 * lp) / (1.0 + PQ_C3 * lp);\n",
+            "    return pow(max(ratio, 1e-7), PQ_M2);\n",
+            "}\n",
+            "float pq_eotf(float e) {\n",
+            "    if (e <= 1e-7) return 0.0;\n",
+            "    float ep = pow(max(e, 1e-7), 1.0 / PQ_M2);\n",
+            "    float num = max(ep - PQ_C1, 0.0);\n",
+            "    if (num <= 1e-7) return 0.0;\n",
+            "    float den = max(PQ_C2 - PQ_C3 * ep, 1e-6);\n",
+            "    return pow(max(num / den, 1e-7), 1.0 / PQ_M1);\n",
+            "}\n",
+            "float hlg_inv_oetf(float v) {\n",
+            "    v = clamp(v, 0.0, 1.0);\n",
+            "    if (v <= 0.5) return (v * v) / 3.0;\n",
+            "    return (exp((v - HLG_C) / HLG_A) + HLG_B) / 12.0;\n",
+            "}\n",
+            "vec3 srgb_to_linear(vec3 c) {\n",
+            "    c = clamp(c, 0.0, 1.0);\n",
+            "    vec3 lo = c / 12.92;\n",
+            "    vec3 hi = pow(max((c + 0.055) / 1.055, vec3(1e-6)), vec3(2.4));\n",
+            "    return mix(lo, hi, step(vec3(0.04045), c));\n",
+            "}\n",
+            "vec3 linear_to_srgb(vec3 c) {\n",
+            "    c = clamp(c, 0.0, 1.0);\n",
+            "    vec3 lo = c * 12.92;\n",
+            "    vec3 hi = 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;\n",
+            "    return mix(lo, hi, step(vec3(0.0031308), c));\n",
+            "}\n",
+            "vec3 map_gamut_to_709(vec3 rgb_lin) {\n",
+            "    vec3 m = rgb_lin;\n",
+            "    if (u_luma_w.w >= 0.5) {\n",
+            "        m = vec3(dot(rgb_lin, u_gamut_r), dot(rgb_lin, u_gamut_g), dot(rgb_lin, u_gamut_b));\n",
+            "    }\n",
+            "    float luma = clamp(dot(m, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);\n",
+            "    float min_c = min(m.r, min(m.g, m.b));\n",
+            "    if (min_c < 0.0) {\n",
+            "        float t = clamp(luma / max(luma - min_c, 1e-5), 0.0, 1.0);\n",
+            "        m = mix(vec3(luma), m, t);\n",
+            "    }\n",
+            "    float max_c = max(m.r, max(m.g, m.b));\n",
+            "    if (max_c > 1.0) {\n",
+            "        float t = clamp((1.0 - luma) / max(max_c - luma, 1e-5), 0.0, 1.0);\n",
+            "        m = mix(vec3(luma), m, t);\n",
+            "    }\n",
+            "    return clamp(m, 0.0, 1.0);\n",
+            "}\n",
+            "vec3 apply_hdr_pipeline(vec3 rgb) {\n",
+            "    float transfer = u_hdr_params.x;\n",
+            "    float tone_map = u_hdr_params.y;\n",
+            "    if (transfer < 0.5 && u_luma_w.w < 0.5) return rgb;\n",
+            "    if (transfer < 0.5) return linear_to_srgb(map_gamut_to_709(srgb_to_linear(rgb)));\n",
+            "    if (tone_map < 0.5) return rgb;\n",
+            "    vec3 lw = u_luma_w.xyz;\n",
+            "    vec3 rgb_nits;\n",
+            "    if (transfer < 1.5) {\n",
+            "        rgb_nits = vec3(pq_eotf(rgb.r), pq_eotf(rgb.g), pq_eotf(rgb.b)) * 10000.0;\n",
+            "    } else {\n",
+            "        vec3 scene = vec3(hlg_inv_oetf(rgb.r), hlg_inv_oetf(rgb.g), hlg_inv_oetf(rgb.b));\n",
+            "        float ys = max(dot(scene, lw), 1e-6);\n",
+            "        rgb_nits = scene * (pow(ys, 0.2) * 1000.0);\n",
+            "    }\n",
+            "    float sdr_white = max(u_bt2390.w, 1.0);\n",
+            "    vec3 sdr_lin;\n",
+            "    if (tone_map < 1.5) {\n",
+            "        float y_nits = max(dot(rgb_nits, lw), 0.0);\n",
+            "        if (y_nits <= 1e-5) {\n",
+            "            sdr_lin = vec3(0.0);\n",
+            "        } else {\n",
+            "            float e_src_max = max(u_bt2390.x, 1e-4);\n",
+            "            float max_lum = u_bt2390.y;\n",
+            "            float ks = u_bt2390.z;\n",
+            "            float e1 = clamp(pq_oetf(y_nits / 10000.0) / e_src_max, 0.0, 1.0);\n",
+            "            float e2 = e1;\n",
+            "            if (e1 >= ks) {\n",
+            "                float denom = max(1.0 - ks, 1e-5);\n",
+            "                float t = clamp((e1 - ks) / denom, 0.0, 1.0);\n",
+            "                float t2 = t * t;\n",
+            "                float t3 = t2 * t;\n",
+            "                e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks\n",
+            "                   + (t3 - 2.0 * t2 + t) * denom\n",
+            "                   + (-2.0 * t3 + 3.0 * t2) * max_lum;\n",
+            "            }\n",
+            "            float y_mapped = pq_eotf(e2 * e_src_max) * 10000.0;\n",
+            "            sdr_lin = (rgb_nits * (y_mapped / max(y_nits, 1e-5))) / sdr_white;\n",
+            "        }\n",
+            "    } else if (tone_map < 2.5) {\n",
+            "        vec3 x = max(rgb_nits, vec3(0.0)) * (0.75 / sdr_white);\n",
+            "        sdr_lin = clamp((x * (2.51 * x + 0.03)) / max(x * (2.43 * x + 0.59) + 0.14, vec3(1e-5)), 0.0, 1.0);\n",
+            "    } else {\n",
+            "        float y_nits = max(dot(rgb_nits, lw), 0.0);\n",
+            "        if (y_nits <= 1e-5) {\n",
+            "            sdr_lin = vec3(0.0);\n",
+            "        } else {\n",
+            "            float l = y_nits / sdr_white;\n",
+            "            float l_white = max(u_hdr_params.z / sdr_white, 1.05);\n",
+            "            float l_mapped = (l * (1.0 + l / (l_white * l_white))) / (1.0 + l);\n",
+            "            sdr_lin = (rgb_nits * (l_mapped / max(l, 1e-5))) / sdr_white;\n",
+            "        }\n",
+            "    }\n",
+            "    return linear_to_srgb(map_gamut_to_709(sdr_lin));\n",
+            "}\n",
+            "void main() {\n",
+            $sample_code,
+            "    float y = (raw_y - u_yuv_range.x) * u_yuv_range.y;\n",
+            "    vec2 uv = (raw_uv - u_yuv_range.z) * u_yuv_range.w;\n",
+            "    vec3 rgb = clamp(vec3(\n",
+            "        y + u_yuv_coeffs.x * uv.y,\n",
+            "        y + u_yuv_coeffs.y * uv.x + u_yuv_coeffs.z * uv.y,\n",
+            "        y + u_yuv_coeffs.w * uv.x\n",
+            "    ), 0.0, 1.0);\n",
+            "    rgb = apply_hdr_pipeline(rgb);\n",
+            "    rgb = (rgb - 0.5) * u_contrast + 0.5 + u_brightness;\n",
+            "    frag_color = vec4(clamp(rgb, 0.0, 1.0), 1.0);\n",
+            "}\n"
+        )
+    };
 }
-"#;
+
+const FRAG_NV12_SRC: &str = frag_yuv_shader!(
+    "uniform sampler2D u_tex_y;\nuniform sampler2D u_tex_uv;\n",
+    "    float raw_y = texture(u_tex_y, v_uv).r;\n    vec2 raw_uv = texture(u_tex_uv, v_uv).rg;\n"
+);
 
 #[cfg(target_os = "macos")]
-const FRAG_NV12_RECT_SRC: &str = r#"#version 330 core
-in vec2 v_uv;
-out vec4 frag_color;
-uniform sampler2DRect u_tex_y;
-uniform sampler2DRect u_tex_uv;
-uniform vec2 u_size_y;
-uniform vec2 u_size_uv;
-uniform int u_full_range;
-uniform float u_brightness;
-uniform float u_contrast;
-void main() {
-    float raw_y = texture(u_tex_y, v_uv * u_size_y).r;
-    vec2 raw_uv = texture(u_tex_uv, v_uv * u_size_uv).rg;
-    float y = (u_full_range != 0) ? raw_y : (raw_y - 16.0 / 255.0) * (255.0 / 219.0);
-    vec2 uv = (u_full_range != 0)
-        ? (raw_uv - vec2(128.0 / 255.0))
-        : (raw_uv - vec2(128.0 / 255.0)) * (255.0 / 224.0);
-    vec3 rgb = vec3(
-        y + 1.5748 * uv.y,
-        y - 0.1873 * uv.x - 0.4681 * uv.y,
-        y + 1.8556 * uv.x
-    );
-    rgb = (rgb - 0.5) * u_contrast + 0.5 + u_brightness;
-    frag_color = vec4(clamp(rgb, 0.0, 1.0), 1.0);
-}
-"#;
+const FRAG_NV12_RECT_SRC: &str = frag_yuv_shader!(
+    "uniform sampler2DRect u_tex_y;\nuniform sampler2DRect u_tex_uv;\nuniform vec2 u_size_y;\nuniform vec2 u_size_uv;\n",
+    "    float raw_y = texture(u_tex_y, v_uv * u_size_y).r;\n    vec2 raw_uv = texture(u_tex_uv, v_uv * u_size_uv).rg;\n"
+);
 
 const FRAG_RGBA_SRC: &str = r#"#version 330 core
 in vec2 v_uv;
@@ -491,6 +880,59 @@ impl GpuInteropState {
     }
 }
 
+struct YuvColorUniformLocs {
+    yuv_range: Option<glow::UniformLocation>,
+    yuv_coeffs: Option<glow::UniformLocation>,
+    hdr_params: Option<glow::UniformLocation>,
+    bt2390: Option<glow::UniformLocation>,
+    gamut_r: Option<glow::UniformLocation>,
+    gamut_g: Option<glow::UniformLocation>,
+    gamut_b: Option<glow::UniformLocation>,
+    luma_w: Option<glow::UniformLocation>,
+}
+
+impl YuvColorUniformLocs {
+    unsafe fn query(gl: &glow::Context, program: glow::Program) -> Self {
+        Self {
+            yuv_range: gl.get_uniform_location(program, "u_yuv_range"),
+            yuv_coeffs: gl.get_uniform_location(program, "u_yuv_coeffs"),
+            hdr_params: gl.get_uniform_location(program, "u_hdr_params"),
+            bt2390: gl.get_uniform_location(program, "u_bt2390"),
+            gamut_r: gl.get_uniform_location(program, "u_gamut_r"),
+            gamut_g: gl.get_uniform_location(program, "u_gamut_g"),
+            gamut_b: gl.get_uniform_location(program, "u_gamut_b"),
+            luma_w: gl.get_uniform_location(program, "u_luma_w"),
+        }
+    }
+
+    unsafe fn apply(&self, gl: &glow::Context, u: &ColorShaderUniforms) {
+        if let Some(loc) = &self.yuv_range {
+            gl.uniform_4_f32_slice(Some(loc), &u.yuv_range);
+        }
+        if let Some(loc) = &self.yuv_coeffs {
+            gl.uniform_4_f32_slice(Some(loc), &u.yuv_coeffs);
+        }
+        if let Some(loc) = &self.hdr_params {
+            gl.uniform_4_f32_slice(Some(loc), &u.hdr_params);
+        }
+        if let Some(loc) = &self.bt2390 {
+            gl.uniform_4_f32_slice(Some(loc), &u.bt2390);
+        }
+        if let Some(loc) = &self.gamut_r {
+            gl.uniform_3_f32_slice(Some(loc), &u.gamut_r);
+        }
+        if let Some(loc) = &self.gamut_g {
+            gl.uniform_3_f32_slice(Some(loc), &u.gamut_g);
+        }
+        if let Some(loc) = &self.gamut_b {
+            gl.uniform_3_f32_slice(Some(loc), &u.gamut_b);
+        }
+        if let Some(loc) = &self.luma_w {
+            gl.uniform_4_f32_slice(Some(loc), &u.luma_w);
+        }
+    }
+}
+
 struct GlResources {
     nv12_program: glow::Program,
     rgba_program: glow::Program,
@@ -499,7 +941,7 @@ struct GlResources {
     tex_uv: glow::Texture,
     loc_y: Option<glow::UniformLocation>,
     loc_uv: Option<glow::UniformLocation>,
-    loc_full_range: Option<glow::UniformLocation>,
+    loc_nv12_color: YuvColorUniformLocs,
     loc_nv12_brightness: Option<glow::UniformLocation>,
     loc_nv12_contrast: Option<glow::UniformLocation>,
     #[allow(dead_code)]
@@ -510,6 +952,7 @@ struct GlResources {
     loc_rgba_contrast: Option<glow::UniformLocation>,
     tex_width: usize,
     tex_height: usize,
+    tex_is_10bit: bool,
     #[cfg(target_os = "windows")]
     gpu_interop: Option<GpuInteropState>,
     #[cfg(target_os = "macos")]
@@ -523,7 +966,7 @@ struct GlResources {
     #[cfg(target_os = "macos")]
     loc_rect_size_uv: Option<glow::UniformLocation>,
     #[cfg(target_os = "macos")]
-    loc_rect_full_range: Option<glow::UniformLocation>,
+    loc_rect_color: Option<YuvColorUniformLocs>,
     #[cfg(target_os = "macos")]
     loc_rect_brightness: Option<glow::UniformLocation>,
     #[cfg(target_os = "macos")]
@@ -542,7 +985,7 @@ struct GlResources {
 
 enum ActiveMode {
     None,
-    Nv12,
+    Nv12(VideoColorInfo),
     Gpu(VideoFrame),
 }
 
@@ -553,6 +996,7 @@ pub struct Nv12GlRenderer {
     clear_requested: bool,
     brightness: f32,
     contrast: f32,
+    tone_mapping: ToneMappingMode,
 }
 
 impl Nv12GlRenderer {
@@ -564,12 +1008,17 @@ impl Nv12GlRenderer {
             clear_requested: false,
             brightness: 0.0,
             contrast: 1.0,
+            tone_mapping: ToneMappingMode::Auto,
         }
     }
 
     pub fn set_image_adjust(&mut self, brightness: f32, contrast: f32) {
         self.brightness = brightness.clamp(-0.5, 0.5);
         self.contrast = contrast.clamp(0.5, 1.5);
+    }
+
+    pub fn set_tone_mapping(&mut self, mode: ToneMappingMode) {
+        self.tone_mapping = mode;
     }
 
     pub fn upload_frame(&mut self, frame: VideoFrame) {
@@ -596,6 +1045,7 @@ impl Nv12GlRenderer {
                 unsafe {
                     res.tex_width = 0;
                     res.tex_height = 0;
+                    res.tex_is_10bit = false;
                     gl.bind_texture(glow::TEXTURE_2D, Some(res.tex_y));
                     gl.tex_image_2d(
                         glow::TEXTURE_2D,
@@ -640,30 +1090,38 @@ impl Nv12GlRenderer {
                     if let Some(mut interop) = res.gpu_interop.take() {
                         interop.teardown(gl);
                     }
-                    let y_len = frame.width * frame.height;
+                    let is_10bit = frame.color.is_10bit;
+                    let bytes_per_sample = if is_10bit { 2usize } else { 1usize };
+                    let y_len = frame.width * frame.height * bytes_per_sample;
                     let uv_w = frame.width / 2;
                     let uv_h = frame.height / 2;
-                    let uv_len = uv_w * uv_h * 2;
+                    let uv_len = uv_w * uv_h * 2 * bytes_per_sample;
                     if buf.len() >= y_len + uv_len && frame.width >= 2 && frame.height >= 2 {
                         let y_plane = &buf[..y_len];
                         let uv_plane = &buf[y_len..y_len + uv_len];
-                        let resized =
-                            res.tex_width != frame.width || res.tex_height != frame.height;
+                        let realloc = res.tex_width != frame.width
+                            || res.tex_height != frame.height
+                            || res.tex_is_10bit != is_10bit;
+                        let (y_internal, uv_internal, pixel_ty) = if is_10bit {
+                            (glow::R16 as i32, glow::RG16 as i32, glow::UNSIGNED_SHORT)
+                        } else {
+                            (glow::R8 as i32, glow::RG8 as i32, glow::UNSIGNED_BYTE)
+                        };
 
                         unsafe {
                             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
 
                             gl.bind_texture(glow::TEXTURE_2D, Some(res.tex_y));
-                            if resized {
+                            if realloc {
                                 gl.tex_image_2d(
                                     glow::TEXTURE_2D,
                                     0,
-                                    glow::R8 as i32,
+                                    y_internal,
                                     frame.width as i32,
                                     frame.height as i32,
                                     0,
                                     glow::RED,
-                                    glow::UNSIGNED_BYTE,
+                                    pixel_ty,
                                     glow::PixelUnpackData::Slice(Some(y_plane)),
                                 );
                             } else {
@@ -675,22 +1133,22 @@ impl Nv12GlRenderer {
                                     frame.width as i32,
                                     frame.height as i32,
                                     glow::RED,
-                                    glow::UNSIGNED_BYTE,
+                                    pixel_ty,
                                     glow::PixelUnpackData::Slice(Some(y_plane)),
                                 );
                             }
 
                             gl.bind_texture(glow::TEXTURE_2D, Some(res.tex_uv));
-                            if resized {
+                            if realloc {
                                 gl.tex_image_2d(
                                     glow::TEXTURE_2D,
                                     0,
-                                    glow::RG8 as i32,
+                                    uv_internal,
                                     uv_w as i32,
                                     uv_h as i32,
                                     0,
                                     glow::RG,
-                                    glow::UNSIGNED_BYTE,
+                                    pixel_ty,
                                     glow::PixelUnpackData::Slice(Some(uv_plane)),
                                 );
                             } else {
@@ -702,7 +1160,7 @@ impl Nv12GlRenderer {
                                     uv_w as i32,
                                     uv_h as i32,
                                     glow::RG,
-                                    glow::UNSIGNED_BYTE,
+                                    pixel_ty,
                                     glow::PixelUnpackData::Slice(Some(uv_plane)),
                                 );
                             }
@@ -712,7 +1170,8 @@ impl Nv12GlRenderer {
 
                         res.tex_width = frame.width;
                         res.tex_height = frame.height;
-                        self.active = ActiveMode::Nv12;
+                        res.tex_is_10bit = is_10bit;
+                        self.active = ActiveMode::Nv12(frame.color);
                     }
                 }
                 VideoFrameData::Gpu { .. } => {
@@ -723,7 +1182,8 @@ impl Nv12GlRenderer {
 
         match &self.active {
             ActiveMode::None => {}
-            ActiveMode::Nv12 => unsafe {
+            ActiveMode::Nv12(color) => unsafe {
+                let uniforms = ColorShaderUniforms::from_color(color, self.tone_mapping);
                 gl.use_program(Some(res.nv12_program));
                 gl.active_texture(glow::TEXTURE0);
                 gl.bind_texture(glow::TEXTURE_2D, Some(res.tex_y));
@@ -735,9 +1195,7 @@ impl Nv12GlRenderer {
                 if let Some(loc) = &res.loc_uv {
                     gl.uniform_1_i32(Some(loc), 1);
                 }
-                if let Some(loc) = &res.loc_full_range {
-                    gl.uniform_1_i32(Some(loc), 0);
-                }
+                res.loc_nv12_color.apply(gl, &uniforms);
                 if let Some(loc) = &res.loc_nv12_brightness {
                     gl.uniform_1_f32(Some(loc), self.brightness);
                 }
@@ -755,11 +1213,35 @@ impl Nv12GlRenderer {
             ActiveMode::Gpu(frame) => {
                 if let VideoFrameData::Gpu { pool, slot, .. } = &frame.data {
                     #[cfg(target_os = "windows")]
-                    paint_gpu_d3d11(gl, res, pool, *slot, self.brightness, self.contrast);
+                    paint_gpu_d3d11(
+                        gl,
+                        res,
+                        pool,
+                        *slot,
+                        self.brightness,
+                        self.contrast,
+                        self.tone_mapping,
+                    );
                     #[cfg(target_os = "macos")]
-                    paint_gpu_macos(gl, res, pool, *slot, self.brightness, self.contrast);
+                    paint_gpu_macos(
+                        gl,
+                        res,
+                        pool,
+                        *slot,
+                        self.brightness,
+                        self.contrast,
+                        self.tone_mapping,
+                    );
                     #[cfg(target_os = "linux")]
-                    paint_gpu_linux(gl, res, pool, *slot, self.brightness, self.contrast);
+                    paint_gpu_linux(
+                        gl,
+                        res,
+                        pool,
+                        *slot,
+                        self.brightness,
+                        self.contrast,
+                        self.tone_mapping,
+                    );
                     #[cfg(not(any(
                         target_os = "windows",
                         target_os = "macos",
@@ -825,6 +1307,7 @@ fn paint_gpu_d3d11(
     slot: usize,
     brightness: f32,
     contrast: f32,
+    tone_mapping: ToneMappingMode,
 ) {
     if slot >= KINO_GPU_SLOTS {
         return;
@@ -902,7 +1385,7 @@ fn paint_gpu_d3d11(
         st.tex_params_set = false;
     }
 
-    if !st.interop.convert(pool, slot) {
+    if !st.interop.convert(pool, slot, tone_mapping.to_shader_id()) {
         if let Some(mut bad) = res.gpu_interop.take() {
             bad.teardown(gl);
         }
@@ -968,6 +1451,7 @@ fn paint_gpu_macos(
     slot: usize,
     brightness: f32,
     contrast: f32,
+    tone_mapping: ToneMappingMode,
 ) {
     if slot >= KINO_GPU_SLOTS {
         return;
@@ -1033,6 +1517,11 @@ fn paint_gpu_macos(
             return;
         }
 
+        let mut color = desc.color.to_video_color_info();
+        color.is_10bit = desc.is_10bit != 0;
+        color.is_full_range = desc.is_full_range != 0;
+        let uniforms = ColorShaderUniforms::from_color(&color, tone_mapping);
+
         gl.use_program(Some(prog));
         if let Some(loc) = &res.loc_rect_y {
             gl.uniform_1_i32(Some(loc), 0);
@@ -1046,8 +1535,8 @@ fn paint_gpu_macos(
         if let Some(loc) = &res.loc_rect_size_uv {
             gl.uniform_2_f32(Some(loc), desc.uv_width as f32, desc.uv_height as f32);
         }
-        if let Some(loc) = &res.loc_rect_full_range {
-            gl.uniform_1_i32(Some(loc), desc.is_full_range);
+        if let Some(color_locs) = &res.loc_rect_color {
+            color_locs.apply(gl, &uniforms);
         }
         if let Some(loc) = &res.loc_rect_brightness {
             gl.uniform_1_f32(Some(loc), brightness);
@@ -1074,6 +1563,7 @@ fn paint_gpu_linux(
     slot: usize,
     brightness: f32,
     contrast: f32,
+    tone_mapping: ToneMappingMode,
 ) {
     if slot >= KINO_GPU_SLOTS {
         return;
@@ -1136,6 +1626,11 @@ fn paint_gpu_linux(
         gl.bind_texture(glow::TEXTURE_2D, Some(tex_uv));
         fns.bind_image_to_texture_2d(img_uv);
 
+        let mut color = desc.color.to_video_color_info();
+        color.is_10bit = desc.is_10bit != 0;
+        color.is_full_range = desc.is_full_range != 0;
+        let uniforms = ColorShaderUniforms::from_color(&color, tone_mapping);
+
         gl.use_program(Some(res.nv12_program));
         if let Some(loc) = &res.loc_y {
             gl.uniform_1_i32(Some(loc), 0);
@@ -1143,9 +1638,7 @@ fn paint_gpu_linux(
         if let Some(loc) = &res.loc_uv {
             gl.uniform_1_i32(Some(loc), 1);
         }
-        if let Some(loc) = &res.loc_full_range {
-            gl.uniform_1_i32(Some(loc), desc.is_full_range);
-        }
+        res.loc_nv12_color.apply(gl, &uniforms);
         if let Some(loc) = &res.loc_nv12_brightness {
             gl.uniform_1_f32(Some(loc), brightness);
         }
@@ -1179,7 +1672,7 @@ fn init_gl_resources(gl: &glow::Context) -> Option<GlResources> {
         let tex_uv = create_linear_texture(gl)?;
         let loc_y = gl.get_uniform_location(nv12_program, "u_tex_y");
         let loc_uv = gl.get_uniform_location(nv12_program, "u_tex_uv");
-        let loc_full_range = gl.get_uniform_location(nv12_program, "u_full_range");
+        let loc_nv12_color = YuvColorUniformLocs::query(gl, nv12_program);
         let loc_nv12_brightness = gl.get_uniform_location(nv12_program, "u_brightness");
         let loc_nv12_contrast = gl.get_uniform_location(nv12_program, "u_contrast");
         let loc_rgba = gl.get_uniform_location(rgba_program, "u_tex_rgba");
@@ -1193,7 +1686,7 @@ fn init_gl_resources(gl: &glow::Context) -> Option<GlResources> {
             loc_rect_uv,
             loc_rect_size_y,
             loc_rect_size_uv,
-            loc_rect_full_range,
+            loc_rect_color,
             loc_rect_brightness,
             loc_rect_contrast,
             macos_tex_y,
@@ -1204,13 +1697,13 @@ fn init_gl_resources(gl: &glow::Context) -> Option<GlResources> {
             let loc_ruv = prog.and_then(|p| gl.get_uniform_location(p, "u_tex_uv"));
             let loc_sy = prog.and_then(|p| gl.get_uniform_location(p, "u_size_y"));
             let loc_suv = prog.and_then(|p| gl.get_uniform_location(p, "u_size_uv"));
-            let loc_fr = prog.and_then(|p| gl.get_uniform_location(p, "u_full_range"));
+            let loc_col = prog.map(|p| YuvColorUniformLocs::query(gl, p));
             let loc_rb = prog.and_then(|p| gl.get_uniform_location(p, "u_brightness"));
             let loc_rc = prog.and_then(|p| gl.get_uniform_location(p, "u_contrast"));
             let ty = create_rect_linear_texture(gl);
             let tuv = create_rect_linear_texture(gl);
             (
-                prog, loc_ry, loc_ruv, loc_sy, loc_suv, loc_fr, loc_rb, loc_rc, ty, tuv,
+                prog, loc_ry, loc_ruv, loc_sy, loc_suv, loc_col, loc_rb, loc_rc, ty, tuv,
             )
         };
 
@@ -1232,7 +1725,7 @@ fn init_gl_resources(gl: &glow::Context) -> Option<GlResources> {
             tex_uv,
             loc_y,
             loc_uv,
-            loc_full_range,
+            loc_nv12_color,
             loc_nv12_brightness,
             loc_nv12_contrast,
             loc_rgba,
@@ -1240,6 +1733,7 @@ fn init_gl_resources(gl: &glow::Context) -> Option<GlResources> {
             loc_rgba_contrast,
             tex_width: 0,
             tex_height: 0,
+            tex_is_10bit: false,
             #[cfg(target_os = "windows")]
             gpu_interop: None,
             #[cfg(target_os = "macos")]
@@ -1253,7 +1747,7 @@ fn init_gl_resources(gl: &glow::Context) -> Option<GlResources> {
             #[cfg(target_os = "macos")]
             loc_rect_size_uv,
             #[cfg(target_os = "macos")]
-            loc_rect_full_range,
+            loc_rect_color,
             #[cfg(target_os = "macos")]
             loc_rect_brightness,
             #[cfg(target_os = "macos")]
@@ -1738,7 +2232,7 @@ mod windows_gpu_tests {
             for i in 0..8 {
                 let slot = i % KINO_GPU_SLOTS;
                 match ctx.read_gpu(slot, start_secs).expect("read_gpu 4K H.264 failed") {
-                    VideoReadOutcome::GpuFrame(pts) => {
+                    VideoReadOutcome::GpuFrame(pts, color) => {
                         renderer.upload_frame(VideoFrame {
                             width: out_w as usize,
                             height: out_h as usize,
@@ -1747,6 +2241,7 @@ mod windows_gpu_tests {
                                 slot,
                                 recycle: None,
                             },
+                            color,
                             pts_secs: pts,
                         });
                         renderer.paint(gl);
@@ -1801,7 +2296,7 @@ mod windows_gpu_tests {
                 for i in 0..6 {
                     let slot = i % KINO_GPU_SLOTS;
                     match ctx.read_gpu(slot, 0.0).expect("read_gpu 4K HEVC 10-bit failed") {
-                        VideoReadOutcome::GpuFrame(pts) => {
+                        VideoReadOutcome::GpuFrame(pts, color) => {
                             renderer.upload_frame(VideoFrame {
                                 width: 3840,
                                 height: 2160,
@@ -1810,6 +2305,7 @@ mod windows_gpu_tests {
                                     slot,
                                     recycle: None,
                                 },
+                                color,
                                 pts_secs: pts,
                             });
                             renderer.paint(gl);
@@ -1842,6 +2338,7 @@ mod windows_gpu_tests {
                 fps: 24.0,
                 codec_name: "h264".to_string(),
                 display_aspect: None,
+                color_info: VideoColorInfo::default(),
             };
             let mut concurrent_gpu_painted = 0usize;
             for &start_secs in &[0.0, 0.2, 0.35, 0.05, 0.3] {
@@ -1915,6 +2412,7 @@ mod windows_gpu_tests {
                     buf: nv12,
                     recycle: None,
                 },
+                color: VideoColorInfo::default(),
                 pts_secs: 0.0,
             });
             renderer.paint(gl);
@@ -1931,5 +2429,352 @@ mod windows_gpu_tests {
             gl.delete_framebuffer(fbo);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_hdr10_and_hlg_end_to_end_gpu_and_cpu_p010_tone_mapping() {
+        use crate::ffmpeg_ffi::{DemuxerContext, ThumbContext};
+        use crate::probe::{ColorPrimaries, ColorSpace, ColorTransfer, HdrFormat};
+
+        let Some(gl_ctx) = TestGlContext::create() else {
+            return;
+        };
+        let gl = &gl_ctx.gl;
+
+        let dir = std::env::temp_dir().join("kino_hdr_e2e_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let hdr10_1080 = dir.join("hdr10_1080p.mkv");
+        let hdr10_4k = dir.join("hdr10_4k.mkv");
+        let hlg_1080 = dir.join("hlg_1080p.mkv");
+
+        // Mid-bright PQ neutral gray (#949494 ≈ 0.58 PQ ≈ 203 nits diffuse white!)
+        // In raw un-tone-mapped PQ this looks dim gray (~148/255); with BT.2390 HDR->SDR
+        // tone mapping it becomes crisp SDR white (>210/255).
+        let gen_hdr10 = |path: &std::path::Path, size: &str| {
+            let status = Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c=#949494:s={size}:r=24:d=0.4"),
+                    "-c:v",
+                    "libx265",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p10le",
+                    "-color_primaries",
+                    "bt2020",
+                    "-color_trc",
+                    "smpte2084",
+                    "-colorspace",
+                    "bt2020nc",
+                    "-x265-params",
+                    "hdr-opt=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400",
+                ])
+                .arg(path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("ffmpeg required for HDR10 test");
+            assert!(status.success(), "failed generating HDR10 video at {size}");
+        };
+
+        gen_hdr10(&hdr10_1080, "640x360");
+        gen_hdr10(&hdr10_4k, "3840x2160");
+
+        let s_hlg = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=#bfbfbf:s=640x360:r=24:d=0.4",
+                "-c:v",
+                "libx265",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-color_primaries",
+                "bt2020",
+                "-color_trc",
+                "arib-std-b67",
+                "-colorspace",
+                "bt2020nc",
+                "-x265-params",
+                "repeat-headers=1:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc",
+            ])
+            .arg(&hlg_1080)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("ffmpeg required for HLG test");
+        assert!(s_hlg.success(), "failed generating HLG video");
+
+        // 1. Verify HDR10 & HLG metadata probing
+        let (demux_hdr10, info_hdr10) =
+            DemuxerContext::open_and_probe(&hdr10_1080, 0.0).expect("probe HDR10");
+        let v_hdr10 = info_hdr10.video.as_ref().expect("HDR10 video info");
+        assert!(v_hdr10.is_hdr());
+        assert_eq!(v_hdr10.hdr_badge(), Some("HDR10"));
+        assert_eq!(v_hdr10.color_info.hdr_format, HdrFormat::Hdr10);
+        assert_eq!(v_hdr10.color_info.transfer, ColorTransfer::Pq);
+        assert_eq!(v_hdr10.color_info.primaries, ColorPrimaries::Bt2020);
+        assert_eq!(v_hdr10.color_info.colorspace, ColorSpace::Bt2020);
+        assert_eq!(v_hdr10.color_info.bit_depth, 10);
+        assert!((v_hdr10.color_info.peak_nits - 1000.0).abs() < 1.0);
+
+        let (_demux_hlg, info_hlg) =
+            DemuxerContext::open_and_probe(&hlg_1080, 0.0).expect("probe HLG");
+        let v_hlg = info_hlg.video.as_ref().expect("HLG video info");
+        assert!(v_hlg.is_hdr());
+        assert_eq!(v_hlg.hdr_badge(), Some("HLG"));
+        assert_eq!(v_hlg.color_info.transfer, ColorTransfer::Hlg);
+
+        // 2. Verify HDR thumbnail tone mapping (should lift 203-nit PQ gray to crisp bright SDR)
+        let mut thumb = ThumbContext::open(&hdr10_1080, 160, 90).expect("thumb open HDR10");
+        let (tw, th) = thumb.size();
+        let (rgba, _pts) = thumb.grab(0.0).expect("thumb grab HDR10");
+        let mid = ((th as usize / 2) * (tw as usize) + (tw as usize / 2)) * 4;
+        assert!(
+            rgba[mid] > 205 && rgba[mid + 1] > 205 && rgba[mid + 2] > 205,
+            "expected tone-mapped HDR10 thumbnail diffuse white > 205, got {:?}",
+            &rgba[mid..mid + 4]
+        );
+
+        // Offscreen FBO for OpenGL verification
+        let fbo_w = 64i32;
+        let fbo_h = 64i32;
+        let (fbo, fbo_tex) = unsafe {
+            let fbo = gl.create_framebuffer().unwrap();
+            let tex = gl.create_texture().unwrap();
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                fbo_w,
+                fbo_h,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(None),
+            );
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(tex),
+                0,
+            );
+            gl.viewport(0, 0, fbo_w, fbo_h);
+            (fbo, tex)
+        };
+
+        let mut renderer = Nv12GlRenderer::new();
+
+        // 3. CPU 10-bit P010 -> OpenGL GL_R16/GL_RG16 HDR10 tone mapping
+        {
+            let mut dec = crate::video::VideoDecoder::start_shared(
+                &demux_hdr10,
+                v_hdr10,
+                0.0,
+                1.0,
+                Some(8192),
+                false,
+                false,
+            )
+            .expect("start CPU HDR10 decoder");
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let frame = loop {
+                match dec.try_recv() {
+                    Ok(f) => break f,
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                        if std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    other => panic!("failed receiving CPU HDR10 frame: {:?}", other.err()),
+                }
+            };
+            assert!(frame.color.is_10bit, "expected 10-bit P010 CPU frame for HDR10");
+            assert_eq!(frame.color.transfer, ColorTransfer::Pq);
+            assert_eq!(
+                frame.nv12_slice().unwrap().len(),
+                frame.width * frame.height * 3
+            );
+
+            renderer.set_tone_mapping(ToneMappingMode::Auto);
+            renderer.upload_frame(frame);
+            renderer.paint(gl);
+            let px_auto = read_fbo_pixel(gl, fbo_w / 2, fbo_h / 2);
+
+            renderer.set_tone_mapping(ToneMappingMode::Aces);
+            renderer.paint(gl);
+            let px_aces = read_fbo_pixel(gl, fbo_w / 2, fbo_h / 2);
+
+            renderer.set_tone_mapping(ToneMappingMode::Reinhard);
+            renderer.paint(gl);
+            let px_reinhard = read_fbo_pixel(gl, fbo_w / 2, fbo_h / 2);
+
+            renderer.set_tone_mapping(ToneMappingMode::Off);
+            renderer.paint(gl);
+            let px_off = read_fbo_pixel(gl, fbo_w / 2, fbo_h / 2);
+
+            assert!(
+                px_auto[0] > 205 && px_auto[1] > 205 && px_auto[2] > 205,
+                "expected BT.2390 Auto HDR->SDR diffuse white > 205, got {px_auto:?}"
+            );
+            assert!(
+                px_off[0] < 175 && px_off[0] > 120,
+                "expected un-tone-mapped PQ gray ~148, got {px_off:?}"
+            );
+            assert!(
+                px_auto[0] > px_off[0] + 45,
+                "Auto tone mapping ({px_auto:?}) should be substantially brighter than Off ({px_off:?})"
+            );
+            assert!(px_aces[0] > 180, "expected ACES diffuse white > 180, got {px_aces:?}");
+            assert!(px_reinhard[0] > 170, "expected Reinhard diffuse white > 170, got {px_reinhard:?}");
+
+            dec.stop();
+        }
+
+        // 4. Windows 4K HDR10 D3D11VA direct GPU HLSL tone mapping + live mode switch on paused frame
+        if gpu_interop_supported(gl) {
+            let mut ctx = VideoContext::open(&hdr10_4k, 0.0, 3840, 2160, true, true)
+                .expect("open 4K HDR10 D3D11VA");
+            if let Some(pool) = ctx.gpu_pool() {
+                if let VideoReadOutcome::GpuFrame(pts, color) =
+                    ctx.read_gpu(0, 0.0).expect("read_gpu 4K HDR10")
+                {
+                    assert_eq!(color.transfer, ColorTransfer::Pq);
+                    renderer.set_tone_mapping(ToneMappingMode::Auto);
+                    renderer.upload_frame(VideoFrame {
+                        width: 3840,
+                        height: 2160,
+                        data: VideoFrameData::Gpu {
+                            pool: Arc::clone(&pool),
+                            slot: 0,
+                            recycle: None,
+                        },
+                        color,
+                        pts_secs: pts,
+                    });
+                    renderer.paint(gl);
+                    assert!(!pool.is_interop_failed(), "4K HDR10 D3D11 interop failed");
+                    let gpu_auto = read_fbo_pixel(gl, fbo_w / 2, fbo_h / 2);
+
+                    // Toggle tone mapping Off while paused -> cache must invalidate & re-render
+                    renderer.set_tone_mapping(ToneMappingMode::Off);
+                    renderer.paint(gl);
+                    assert!(!pool.is_interop_failed());
+                    let gpu_off = read_fbo_pixel(gl, fbo_w / 2, fbo_h / 2);
+
+                    assert!(
+                        gpu_auto[0] > 205 && gpu_auto[1] > 205 && gpu_auto[2] > 205,
+                        "expected 4K D3D11VA Auto HDR->SDR > 205, got {gpu_auto:?}"
+                    );
+                    assert!(
+                        gpu_auto[0] > gpu_off[0] + 45,
+                        "D3D11VA Auto ({gpu_auto:?}) should be substantially brighter than Off ({gpu_off:?})"
+                    );
+                }
+            }
+        }
+
+        assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR, "unexpected GL error");
+
+        renderer.destroy(gl);
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.delete_texture(fbo_tex);
+            gl.delete_framebuffer(fbo);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod hdr_color_math_tests {
+    use super::*;
+    use crate::probe::{ColorPrimaries, ColorSpace, ColorTransfer, HdrFormat, VideoColorInfo};
+
+    #[test]
+    fn pq_eotf_oetf_roundtrip_and_zero_black() {
+        assert_eq!(pq_eotf(0.0), 0.0);
+        assert_eq!(pq_oetf(0.0), 0.0);
+        for &nits in &[10.0_f32, 100.0, 203.0, 1000.0, 4000.0, 10000.0] {
+            let e = pq_oetf(nits / 10000.0);
+            let back = pq_eotf(e) * 10000.0;
+            assert!(
+                (back - nits).abs() < nits * 0.002 + 0.05,
+                "PQ roundtrip mismatch at {nits} nits: e={e}, back={back}"
+            );
+        }
+    }
+
+    #[test]
+    fn hdr10_bt2390_aces_reinhard_and_gamut_mapping() {
+        let hdr10 = VideoColorInfo {
+            colorspace: ColorSpace::Bt2020,
+            primaries: ColorPrimaries::Bt2020,
+            transfer: ColorTransfer::Pq,
+            is_full_range: true,
+            is_10bit: true,
+            hdr_format: HdrFormat::Hdr10,
+            bit_depth: 10,
+            peak_nits: 1000.0,
+        };
+
+        // Pure black stays pure black
+        let black = yuv_sample_to_srgb(0.0, 0.5, 0.5, &hdr10, ToneMappingMode::Auto);
+        assert!(black.iter().all(|&c| c < 1e-4), "expected black, got {black:?}");
+
+        // 203-nit diffuse white (PQ ≈ 0.5807) in 10-bit full range
+        let y_203 = pq_oetf(203.0 / 10000.0) * (65472.0 / 65535.0);
+        let uv_mid = 32768.0 / 65535.0;
+        let auto_203 = yuv_sample_to_srgb(y_203, uv_mid, uv_mid, &hdr10, ToneMappingMode::Auto);
+        let aces_203 = yuv_sample_to_srgb(y_203, uv_mid, uv_mid, &hdr10, ToneMappingMode::Aces);
+        let reinhard_203 = yuv_sample_to_srgb(y_203, uv_mid, uv_mid, &hdr10, ToneMappingMode::Reinhard);
+        let off_203 = yuv_sample_to_srgb(y_203, uv_mid, uv_mid, &hdr10, ToneMappingMode::Off);
+
+        // D65 white remains neutral across BT.2020 -> BT.709 conversion
+        assert!((auto_203[0] - auto_203[1]).abs() < 0.005 && (auto_203[1] - auto_203[2]).abs() < 0.005);
+        assert!(auto_203[0] > 0.85, "BT.2390 diffuse white should be bright: {auto_203:?}");
+        assert!(auto_203[0] > off_203[0] + 0.25);
+        assert!(aces_203[0] > 0.75);
+        assert!(reinhard_203[0] > 0.70);
+
+        // 1000-nit peak maps smoothly to SDR peak without NaN or overflow
+        let y_1000 = pq_oetf(1000.0 / 10000.0) * (65472.0 / 65535.0);
+        let peak = yuv_sample_to_srgb(y_1000, uv_mid, uv_mid, &hdr10, ToneMappingMode::Auto);
+        assert!(peak[0] > 0.98 && peak[0] <= 1.0, "1000-nit peak should map to ~1.0: {peak:?}");
+    }
+
+    #[test]
+    fn hlg_diffuse_white_and_wide_gamut_clipping() {
+        let hlg = VideoColorInfo {
+            colorspace: ColorSpace::Bt2020,
+            primaries: ColorPrimaries::Bt2020,
+            transfer: ColorTransfer::Hlg,
+            is_full_range: true,
+            is_10bit: false,
+            hdr_format: HdrFormat::Hlg,
+            bit_depth: 10,
+            peak_nits: 1000.0,
+        };
+        let uv_mid = 128.0 / 255.0;
+        let white_75 = yuv_sample_to_srgb(0.75, uv_mid, uv_mid, &hlg, ToneMappingMode::Auto);
+        assert!(white_75[0] > 0.85, "HLG diffuse white (0.75) should map bright: {white_75:?}");
+        assert!((white_75[0] - white_75[1]).abs() < 0.01);
+
+        // Highly saturated BT.2020 red stays finite and valid in [0, 1] after gamut clipping
+        let sat_red = yuv_sample_to_srgb(0.55, 0.2, 0.9, &hlg, ToneMappingMode::Auto);
+        assert!(sat_red.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)));
+        assert!(sat_red[0] > sat_red[1] && sat_red[0] > sat_red[2]);
     }
 }

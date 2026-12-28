@@ -220,6 +220,129 @@ pub fn extract_cover_palette(rgba: &[u8], width: u32, height: u32) -> [[f32; 3];
     [colors[0], colors[1], colors[2]]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorSpace {
+    #[default]
+    Bt709,
+    Bt601,
+    Bt2020,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorPrimaries {
+    #[default]
+    Bt709,
+    Bt601,
+    Bt2020,
+    DisplayP3,
+}
+
+impl ColorPrimaries {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bt709 => "BT.709",
+            Self::Bt601 => "BT.601",
+            Self::Bt2020 => "BT.2020",
+            Self::DisplayP3 => "Display P3",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorTransfer {
+    #[default]
+    Sdr,
+    Pq,
+    Hlg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HdrFormat {
+    #[default]
+    None,
+    Hdr10,
+    Hdr10Plus,
+    Hlg,
+    DolbyVision,
+}
+
+impl HdrFormat {
+    pub fn is_hdr(self) -> bool {
+        self != Self::None
+    }
+
+    pub fn badge_label(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Hdr10 => Some("HDR10"),
+            Self::Hdr10Plus => Some("HDR10+"),
+            Self::Hlg => Some("HLG"),
+            Self::DolbyVision => Some("DV"),
+        }
+    }
+
+    pub fn full_name(self) -> &'static str {
+        match self {
+            Self::None => "SDR",
+            Self::Hdr10 => "HDR10 (PQ)",
+            Self::Hdr10Plus => "HDR10+",
+            Self::Hlg => "HLG",
+            Self::DolbyVision => "Dolby Vision",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoColorInfo {
+    pub colorspace: ColorSpace,
+    pub primaries: ColorPrimaries,
+    pub transfer: ColorTransfer,
+    pub is_full_range: bool,
+    pub is_10bit: bool,
+    pub hdr_format: HdrFormat,
+    pub bit_depth: u8,
+    pub peak_nits: f32,
+}
+
+impl Default for VideoColorInfo {
+    fn default() -> Self {
+        Self {
+            colorspace: ColorSpace::Bt709,
+            primaries: ColorPrimaries::Bt709,
+            transfer: ColorTransfer::Sdr,
+            is_full_range: false,
+            is_10bit: false,
+            hdr_format: HdrFormat::None,
+            bit_depth: 8,
+            peak_nits: 203.0,
+        }
+    }
+}
+
+impl VideoColorInfo {
+    pub fn is_hdr(&self) -> bool {
+        self.transfer != ColorTransfer::Sdr || self.hdr_format.is_hdr()
+    }
+
+    pub fn hdr_detail_label(&self) -> String {
+        if !self.is_hdr() {
+            return format!("{} · {}-bit", self.primaries.label(), self.bit_depth);
+        }
+        let peak = if self.peak_nits > 203.0 {
+            format!(" · {} nits", self.peak_nits.round() as u32)
+        } else {
+            String::new()
+        };
+        format!(
+            "{} · {} · {}-bit{}",
+            self.hdr_format.full_name(),
+            self.primaries.label(),
+            self.bit_depth,
+            peak
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VideoInfo {
     pub width: u32,
@@ -228,6 +351,24 @@ pub struct VideoInfo {
     pub codec_name: String,
     /// Rapporto d'aspetto di visualizzazione dichiarato dal file (tiene conto dei pixel non quadrati).
     pub display_aspect: Option<f64>,
+    /// Spazio colore, profondità in bit e metadati HDR rilevati dallo stream video.
+    pub color_info: VideoColorInfo,
+}
+
+impl VideoInfo {
+    pub fn is_hdr(&self) -> bool {
+        self.color_info.is_hdr()
+    }
+
+    pub fn hdr_badge(&self) -> Option<&'static str> {
+        self.color_info.hdr_format.badge_label().or_else(|| {
+            match self.color_info.transfer {
+                ColorTransfer::Pq => Some("HDR10"),
+                ColorTransfer::Hlg => Some("HLG"),
+                ColorTransfer::Sdr => None,
+            }
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -457,6 +598,7 @@ pub fn parse_ffprobe_json(path: &Path, json: &str) -> Result<MediaInfo, String> 
                     fps,
                     codec_name: s.codec_name.unwrap_or_else(|| "unknown".into()),
                     display_aspect: None,
+                    color_info: VideoColorInfo::default(),
                 });
             }
             Some("audio") if audio.is_none() => {

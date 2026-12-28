@@ -4,17 +4,17 @@ use crate::player::{
     format_delay_ms, format_time, Player, PlayerState, AUDIO_DELAY_STEP_SECS,
 };
 use crate::playlist::{expand_paths, save_m3u8, Playlist, RemoveOutcome, RepeatMode};
-use crate::probe::Chapter;
+use crate::probe::{Chapter, VideoColorInfo};
 use crate::resume::{ResumeStore, MIN_RESUME_DURATION_SECS};
 use souvlaki::{MediaControlEvent, MediaPosition, SeekDirection};
-use crate::settings::{shortcut_pressed, AppSettings, ResumePlaybackMode};
+use crate::settings::{shortcut_pressed, AppSettings, ResumePlaybackMode, ToneMappingMode};
 use crate::settings_ui::{
     is_capturing_shortcut, render_settings_modal, SettingsTab, UpdateAction,
 };
 use crate::subtitles::{is_subtitle_file, SubtitleManager, SUBTITLE_DELAY_STEP_SECS};
 use crate::thumbnails::ThumbnailCache;
 use crate::updater::{UpdateManager, UpdateState};
-use crate::video_renderer::Nv12GlRenderer;
+use crate::video_renderer::{yuv_sample_to_srgb, Nv12GlRenderer};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Id, Layout, Pos2, Rect, Sense, Shadow, Stroke, StrokeKind,
     Vec2,
@@ -267,31 +267,49 @@ fn show_frosted_glass_pill<R>(
     inner
 }
 
-/// Genera una versione compatta e molto sfocata (64x36) dal frame NV12 per il Frosted Glass.
-fn make_frosted_backdrop_image(nv12: &[u8], src_w: usize, src_h: usize) -> egui::ColorImage {
+/// Genera una versione compatta e molto sfocata (64x36) dal frame NV12/P010 per il Frosted Glass.
+fn make_frosted_backdrop_image(
+    nv12: &[u8],
+    src_w: usize,
+    src_h: usize,
+    color: &VideoColorInfo,
+    tone_mapping: ToneMappingMode,
+) -> egui::ColorImage {
     const W: usize = 64;
     const H: usize = 36;
     let mut buf = vec![[0.0_f32; 3]; W * H];
 
-    let y_len = src_w * src_h;
+    let is_10bit = color.is_10bit;
+    let bps = if is_10bit { 2usize } else { 1usize };
+    let y_len = src_w * src_h * bps;
     let uv_w = src_w / 2;
     let uv_h = src_h / 2;
-    if src_w >= 2 && src_h >= 2 && nv12.len() >= y_len + uv_w * uv_h * 2 {
+    let uv_len = uv_w * uv_h * 2 * bps;
+    if src_w >= 2 && src_h >= 2 && nv12.len() >= y_len + uv_len {
         for y in 0..H {
             let sy = (y * src_h / H).min(src_h - 1);
             let uvy = (sy / 2).min(uv_h - 1);
             for x in 0..W {
                 let sx = (x * src_w / W).min(src_w - 1);
                 let uvx = (sx / 2).min(uv_w - 1);
-                let yv = (nv12[sy * src_w + sx] as f32 - 16.0) * (255.0 / 219.0);
-                let uv_idx = y_len + (uvy * uv_w + uvx) * 2;
-                let u = (nv12[uv_idx] as f32 - 128.0) * (255.0 / 224.0);
-                let v = (nv12[uv_idx + 1] as f32 - 128.0) * (255.0 / 224.0);
-                buf[y * W + x] = [
-                    (yv + 1.5748 * v).clamp(0.0, 255.0),
-                    (yv - 0.1873 * u - 0.4681 * v).clamp(0.0, 255.0),
-                    (yv + 1.8556 * u).clamp(0.0, 255.0),
-                ];
+                let (raw_y, raw_u, raw_v) = if is_10bit {
+                    let yi = (sy * src_w + sx) * 2;
+                    let uvi = y_len + (uvy * uv_w + uvx) * 4;
+                    let y16 = u16::from_le_bytes([nv12[yi], nv12[yi + 1]]) as f32 / 65535.0;
+                    let u16v = u16::from_le_bytes([nv12[uvi], nv12[uvi + 1]]) as f32 / 65535.0;
+                    let v16v = u16::from_le_bytes([nv12[uvi + 2], nv12[uvi + 3]]) as f32 / 65535.0;
+                    (y16, u16v, v16v)
+                } else {
+                    let yi = sy * src_w + sx;
+                    let uvi = y_len + (uvy * uv_w + uvx) * 2;
+                    (
+                        nv12[yi] as f32 / 255.0,
+                        nv12[uvi] as f32 / 255.0,
+                        nv12[uvi + 1] as f32 / 255.0,
+                    )
+                };
+                let srgb = yuv_sample_to_srgb(raw_y, raw_u, raw_v, color, tone_mapping);
+                buf[y * W + x] = [srgb[0] * 255.0, srgb[1] * 255.0, srgb[2] * 255.0];
             }
         }
     }
@@ -611,6 +629,8 @@ impl MediaPlayerApp {
         } else {
             RepeatMode::Off
         };
+        let mut video_renderer = Nv12GlRenderer::new();
+        video_renderer.set_tone_mapping(settings.hdr_tone_mapping);
         let mut app = Self {
             player,
             media_controls,
@@ -632,7 +652,7 @@ impl MediaPlayerApp {
             last_hud_popover: HudPopover::None,
             speed_drag: None,
             image_controls: ImageControls::default(),
-            video_renderer: Arc::new(Mutex::new(Nv12GlRenderer::new())),
+            video_renderer: Arc::new(Mutex::new(video_renderer)),
             video_size: None,
             video_blur_texture: None,
             ambient_texture: None,
@@ -2198,7 +2218,11 @@ impl MediaPlayerApp {
 
                         let pl_reserve = if pl_len > 1 { 52.0 } else { 0.0 };
                         let badge_reserve = if show_badges {
-                            let v_w = if info.video.is_some() { 108.0 } else { 0.0 };
+                            let v_w = if let Some(v) = &info.video {
+                                108.0 + if v.hdr_badge().is_some() { 58.0 } else { 0.0 }
+                            } else {
+                                0.0
+                            };
                             let a_w = if info.audio.is_some() { 54.0 } else { 0.0 };
                             v_w + a_w
                         } else {
@@ -2281,6 +2305,15 @@ impl MediaPlayerApp {
 
                         if show_badges {
                             if let Some(v) = &info.video {
+                                if let Some(hdr_label) = v.hdr_badge() {
+                                    hdr_badge_pill(
+                                        ui,
+                                        hdr_label,
+                                        &v.color_info,
+                                        self.settings.hdr_tone_mapping,
+                                        alpha,
+                                    );
+                                }
                                 badge_pill(
                                     ui,
                                     &format!(
@@ -2874,6 +2907,83 @@ impl MediaPlayerApp {
             self.image_controls = img;
             self.apply_image_controls();
             self.last_activity = Instant::now();
+        }
+
+        let hdr_color = self
+            .player
+            .media()
+            .and_then(|m| m.video.as_ref())
+            .filter(|v| v.is_hdr())
+            .map(|v| (v.hdr_badge().unwrap_or("HDR"), v.color_info));
+
+        if let Some((hdr_label, hdr_info)) = hdr_color {
+            ui.add_space(5.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(card_w, 20.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    let (lbl_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(140.0, 20.0), Sense::hover());
+                    paint_cap_centered_text(
+                        ui.painter(),
+                        lbl_rect,
+                        egui::Align2::LEFT_CENTER,
+                        "HDR tone mapping".to_owned(),
+                        font_medium(12.0),
+                        with_alpha(TEXT_PRIMARY, alpha),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let meta = if hdr_info.peak_nits > 203.0 {
+                            format!("{hdr_label} · {} nits", hdr_info.peak_nits.round() as u32)
+                        } else {
+                            hdr_label.to_owned()
+                        };
+                        let (meta_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(124.0, 20.0), Sense::hover());
+                        paint_cap_centered_text(
+                            ui.painter(),
+                            meta_rect,
+                            egui::Align2::RIGHT_CENTER,
+                            meta,
+                            font_medium(11.0),
+                            with_alpha(ACCENT_GLOW, alpha * 0.9),
+                        );
+                    });
+                },
+            );
+            ui.add_space(5.0);
+            let tm_chip_w = (card_w - 18.0) / 4.0;
+            let mut tm_changed = false;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for mode in ToneMappingMode::ALL {
+                    if compact_chip(
+                        ui,
+                        Id::new(("img_hdr_tm", mode.label())),
+                        mode.label(),
+                        self.settings.hdr_tone_mapping == mode,
+                        alpha,
+                        tm_chip_w,
+                    )
+                    .on_hover_text(mode.description())
+                    .clicked()
+                    {
+                        if self.settings.hdr_tone_mapping != mode {
+                            self.settings.hdr_tone_mapping = mode;
+                            tm_changed = true;
+                        }
+                    }
+                }
+            });
+            if tm_changed {
+                self.video_renderer
+                    .lock()
+                    .unwrap()
+                    .set_tone_mapping(self.settings.hdr_tone_mapping);
+                self.settings.save();
+                self.last_activity = Instant::now();
+                ui.ctx().request_repaint();
+            }
         }
     }
 
@@ -4784,7 +4894,13 @@ impl eframe::App for MediaPlayerApp {
                     || self.video_blur_texture.is_none());
             if need_blur {
                 if let Some(nv12) = frame.nv12_slice() {
-                    let blur_img = make_frosted_backdrop_image(nv12, frame.width, frame.height);
+                    let blur_img = make_frosted_backdrop_image(
+                        nv12,
+                        frame.width,
+                        frame.height,
+                        &frame.color,
+                        self.settings.hdr_tone_mapping,
+                    );
                     match &mut self.video_blur_texture {
                         Some(tex) => tex.set(blur_img, egui::TextureOptions::LINEAR),
                         None => {
@@ -4852,10 +4968,15 @@ impl eframe::App for MediaPlayerApp {
                 self.sync_loop_playback();
                 self.player
                     .set_hardware_acceleration(self.settings.hardware_acceleration);
+                self.video_renderer
+                    .lock()
+                    .unwrap()
+                    .set_tone_mapping(self.settings.hdr_tone_mapping);
                 if outcome.default_volume_changed {
                     self.player.set_volume(self.settings.default_volume);
                 }
                 self.settings.save();
+                ctx.request_repaint();
             }
             match outcome.update_action {
                 UpdateAction::None => {}
@@ -4926,6 +5047,65 @@ fn badge_pill(ui: &mut egui::Ui, text: &str, alpha: f32) {
         font,
         with_alpha(TEXT_MUTED, alpha),
     );
+}
+
+fn hdr_badge_pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    color: &VideoColorInfo,
+    tone_mapping: ToneMappingMode,
+    alpha: f32,
+) {
+    let font = font_semibold(10.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), with_alpha(ACCENT_GLOW, alpha));
+    let w = (galley.size().x + 16.0).ceil();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(
+        rect,
+        CornerRadius::same(11),
+        with_alpha(
+            Color32::from_rgba_unmultiplied(
+                ACCENT_ORANGE.r(),
+                ACCENT_ORANGE.g(),
+                ACCENT_ORANGE.b(),
+                48,
+            ),
+            alpha,
+        ),
+    );
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(11),
+        Stroke::new(
+            1.0_f32,
+            with_alpha(
+                Color32::from_rgba_unmultiplied(
+                    ACCENT_GLOW.r(),
+                    ACCENT_GLOW.g(),
+                    ACCENT_GLOW.b(),
+                    95,
+                ),
+                alpha,
+            ),
+        ),
+        StrokeKind::Inside,
+    );
+    paint_ink_centered_text(
+        p,
+        rect,
+        egui::Align2::CENTER_CENTER,
+        text.to_owned(),
+        font,
+        with_alpha(ACCENT_GLOW, alpha),
+    );
+    resp.on_hover_text(format!(
+        "{}\nTone mapping: {}",
+        color.hdr_detail_label(),
+        tone_mapping.description()
+    ));
 }
 
 fn pill_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {

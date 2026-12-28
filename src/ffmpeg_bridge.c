@@ -14,6 +14,7 @@
 #include <IOSurface/IOSurface.h>
 #endif
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,7 @@
 #include <libavutil/hwcontext_drm.h>
 #endif
 #include <libavutil/imgutils.h>
+#include <libavutil/mastering_display_metadata.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/pixfmt.h>
 #include <libswresample/swresample.h>
@@ -94,6 +96,17 @@ typedef pthread_mutex_t KinoMutex;
 #endif
 
 typedef struct {
+    int colorspace;      /* 0 = BT.709, 1 = BT.601, 2 = BT.2020 */
+    int color_primaries; /* 0 = BT.709, 1 = BT.601, 2 = BT.2020, 3 = Display P3 */
+    int color_trc;       /* 0 = SDR, 1 = PQ (ST 2084), 2 = HLG */
+    int is_full_range;   /* 0 = limited, 1 = full */
+    int is_10bit;        /* 0 = 8-bit, 1 = 10-bit P010 */
+    int hdr_format;      /* 0 = SDR, 1 = HDR10, 2 = HDR10+, 3 = HLG, 4 = Dolby Vision */
+    int bit_depth;       /* 8, 10, 12, ... */
+    float peak_nits;     /* Content peak luminance in nits (203.0 for SDR) */
+} KinoColorInfo;
+
+typedef struct {
     int subtitle_index;
     int is_default;
     int is_bitmap;
@@ -112,6 +125,7 @@ typedef struct {
     int video_height;
     double video_fps;
     char video_codec[64];
+    KinoColorInfo video_color;
 
     int has_audio;
     int audio_sample_rate;
@@ -203,6 +217,310 @@ static const char *find_meta_tag(
     return NULL;
 }
 
+static int kino_classify_transfer(enum AVColorTransferCharacteristic trc) {
+    if (trc == AVCOL_TRC_SMPTE2084) return 1; /* PQ / ST 2084 */
+    if (trc == AVCOL_TRC_ARIB_STD_B67) return 2; /* HLG */
+    return 0; /* SDR */
+}
+
+static int kino_classify_primaries(enum AVColorPrimaries pri, int trc) {
+    if (pri == AVCOL_PRI_BT2020) return 2; /* BT.2020 */
+    if (pri == AVCOL_PRI_SMPTE431 || pri == AVCOL_PRI_SMPTE432) return 3; /* Display P3 / DCI-P3 */
+    if (pri == AVCOL_PRI_BT470BG || pri == AVCOL_PRI_SMPTE170M || pri == AVCOL_PRI_SMPTE240M) return 1; /* BT.601 */
+    if (pri == AVCOL_PRI_UNSPECIFIED && trc != 0) return 2; /* HDR defaults to BT.2020 */
+    return 0; /* BT.709 */
+}
+
+static int kino_classify_colorspace_ex(enum AVColorSpace cs, int trc, int primaries) {
+    if (cs == AVCOL_SPC_BT470BG || cs == AVCOL_SPC_SMPTE170M || cs == AVCOL_SPC_SMPTE240M) return 1; /* BT.601 */
+    if (cs == AVCOL_SPC_BT2020_NCL || cs == AVCOL_SPC_BT2020_CL) return 2; /* BT.2020 */
+    if (cs == AVCOL_SPC_UNSPECIFIED && (trc != 0 || primaries == 2)) return 2; /* HDR/BT.2020 default */
+    return 0; /* BT.709 */
+}
+
+static int kino_pix_fmt_bit_depth(enum AVPixelFormat fmt) {
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(fmt);
+    if (desc && desc->nb_components > 0 && desc->comp[0].depth > 0) {
+        return desc->comp[0].depth;
+    }
+    return 8;
+}
+
+static void kino_default_color_info(KinoColorInfo *out) {
+    memset(out, 0, sizeof(*out));
+    out->bit_depth = 8;
+    out->peak_nits = 203.0f;
+}
+
+static void kino_extract_stream_color(const AVStream *st, KinoColorInfo *out) {
+    kino_default_color_info(out);
+    if (!st || !st->codecpar) return;
+    const AVCodecParameters *par = st->codecpar;
+
+    int trc = kino_classify_transfer(par->color_trc);
+    int pri = kino_classify_primaries(par->color_primaries, trc);
+    int cs = kino_classify_colorspace_ex(par->color_space, trc, pri);
+    int depth = kino_pix_fmt_bit_depth((enum AVPixelFormat)par->format);
+
+    out->color_trc = trc;
+    out->color_primaries = pri;
+    out->colorspace = cs;
+    out->is_full_range = (par->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
+    out->bit_depth = depth;
+    out->is_10bit = (depth > 8) ? 1 : 0;
+    out->hdr_format = (trc == 1) ? 1 : ((trc == 2) ? 3 : 0);
+    out->peak_nits = (trc != 0) ? 1000.0f : 203.0f;
+
+    float max_cll = 0.0f;
+    float mdm_max = 0.0f;
+    int has_dovi = 0;
+    int has_hdr10_plus = 0;
+
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(60, 29, 100)
+    if (par->coded_side_data && par->nb_coded_side_data > 0) {
+        const AVPacketSideData *sd;
+        sd = av_packet_side_data_get(
+            par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_CONTENT_LIGHT_LEVEL
+        );
+        if (sd && sd->size >= sizeof(AVContentLightMetadata)) {
+            const AVContentLightMetadata *cll = (const AVContentLightMetadata *)sd->data;
+            if (cll->MaxCLL > 203 && cll->MaxCLL <= 10000) {
+                max_cll = (float)cll->MaxCLL;
+            }
+        }
+        sd = av_packet_side_data_get(
+            par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_MASTERING_DISPLAY_METADATA
+        );
+        if (sd && sd->size >= sizeof(AVMasteringDisplayMetadata)) {
+            const AVMasteringDisplayMetadata *mdm = (const AVMasteringDisplayMetadata *)sd->data;
+            if (mdm->has_luminance && mdm->max_luminance.den > 0) {
+                double nits = av_q2d(mdm->max_luminance);
+                if (nits > 203.0 && nits <= 10000.0) {
+                    mdm_max = (float)nits;
+                }
+            }
+        }
+        if (av_packet_side_data_get(
+                par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF)) {
+            has_dovi = 1;
+        }
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(58, 130, 100)
+        if (av_packet_side_data_get(
+                par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_DYNAMIC_HDR10_PLUS)) {
+            has_hdr10_plus = 1;
+        }
+#endif
+    }
+#else
+    {
+        size_t sz = 0;
+        const uint8_t *d = av_stream_get_side_data(st, AV_PKT_DATA_CONTENT_LIGHT_LEVEL, &sz);
+        if (d && sz >= sizeof(AVContentLightMetadata)) {
+            const AVContentLightMetadata *cll = (const AVContentLightMetadata *)d;
+            if (cll->MaxCLL > 203 && cll->MaxCLL <= 10000) max_cll = (float)cll->MaxCLL;
+        }
+        d = av_stream_get_side_data(st, AV_PKT_DATA_MASTERING_DISPLAY_METADATA, &sz);
+        if (d && sz >= sizeof(AVMasteringDisplayMetadata)) {
+            const AVMasteringDisplayMetadata *mdm = (const AVMasteringDisplayMetadata *)d;
+            if (mdm->has_luminance && mdm->max_luminance.den > 0) {
+                double nits = av_q2d(mdm->max_luminance);
+                if (nits > 203.0 && nits <= 10000.0) mdm_max = (float)nits;
+            }
+        }
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(58, 78, 100)
+        if (av_stream_get_side_data(st, AV_PKT_DATA_DOVI_CONF, &sz)) has_dovi = 1;
+#endif
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(58, 130, 100)
+        if (av_stream_get_side_data(st, AV_PKT_DATA_DYNAMIC_HDR10_PLUS, &sz)) has_hdr10_plus = 1;
+#endif
+    }
+#endif
+
+    if (trc != 0) {
+        if (max_cll > 203.0f) {
+            out->peak_nits = max_cll;
+        } else if (mdm_max > 203.0f) {
+            out->peak_nits = mdm_max;
+        }
+    }
+    if (has_dovi) {
+        out->hdr_format = 4; /* Dolby Vision */
+        if (out->color_trc == 0) {
+            out->color_trc = 1;
+            out->color_primaries = 2;
+            out->colorspace = 2;
+            out->peak_nits = (max_cll > 203.0f) ? max_cll : ((mdm_max > 203.0f) ? mdm_max : 1000.0f);
+        }
+    } else if (has_hdr10_plus && out->color_trc == 1) {
+        out->hdr_format = 2; /* HDR10+ */
+    }
+}
+
+static void kino_extract_frame_color(
+    const AVFrame *frame,
+    const KinoColorInfo *fallback,
+    int is_10bit_override,
+    KinoColorInfo *out
+) {
+    if (fallback) {
+        *out = *fallback;
+    } else {
+        kino_default_color_info(out);
+    }
+    if (!frame) return;
+
+    if (frame->color_trc != AVCOL_TRC_UNSPECIFIED) {
+        out->color_trc = kino_classify_transfer(frame->color_trc);
+    }
+    if (frame->color_primaries != AVCOL_PRI_UNSPECIFIED) {
+        out->color_primaries = kino_classify_primaries(frame->color_primaries, out->color_trc);
+    } else if (out->color_trc != 0 && out->color_primaries == 0) {
+        out->color_primaries = 2;
+    }
+    if (frame->colorspace != AVCOL_SPC_UNSPECIFIED) {
+        out->colorspace = kino_classify_colorspace_ex(frame->colorspace, out->color_trc, out->color_primaries);
+    } else if ((out->color_trc != 0 || out->color_primaries == 2) && out->colorspace == 0) {
+        out->colorspace = 2;
+    }
+    if (frame->color_range != AVCOL_RANGE_UNSPECIFIED) {
+        out->is_full_range = (frame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
+    }
+
+    int depth = kino_pix_fmt_bit_depth((enum AVPixelFormat)frame->format);
+    if (depth > 8) {
+        out->bit_depth = depth;
+    } else if (is_10bit_override > 0 && out->bit_depth < 10) {
+        out->bit_depth = 10;
+    }
+    if (is_10bit_override >= 0) {
+        out->is_10bit = is_10bit_override ? 1 : 0;
+    } else {
+        out->is_10bit = (out->bit_depth > 8) ? 1 : 0;
+    }
+
+    float max_cll = 0.0f;
+    float mdm_max = 0.0f;
+    const AVFrameSideData *sd_cll = av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
+    if (sd_cll && sd_cll->size >= sizeof(AVContentLightMetadata)) {
+        const AVContentLightMetadata *cll = (const AVContentLightMetadata *)sd_cll->data;
+        if (cll->MaxCLL > 203 && cll->MaxCLL <= 10000) max_cll = (float)cll->MaxCLL;
+    }
+    const AVFrameSideData *sd_mdm = av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+    if (sd_mdm && sd_mdm->size >= sizeof(AVMasteringDisplayMetadata)) {
+        const AVMasteringDisplayMetadata *mdm = (const AVMasteringDisplayMetadata *)sd_mdm->data;
+        if (mdm->has_luminance && mdm->max_luminance.den > 0) {
+            double nits = av_q2d(mdm->max_luminance);
+            if (nits > 203.0 && nits <= 10000.0) mdm_max = (float)nits;
+        }
+    }
+    if (out->color_trc != 0) {
+        if (max_cll > 203.0f) {
+            out->peak_nits = max_cll;
+        } else if (mdm_max > 203.0f) {
+            out->peak_nits = mdm_max;
+        } else if (out->peak_nits <= 203.0f) {
+            out->peak_nits = 1000.0f;
+        }
+    } else {
+        out->peak_nits = 203.0f;
+    }
+
+    int has_hdr10_plus = 0;
+    int has_dovi = (out->hdr_format == 4);
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(56, 25, 100)
+    if (av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS)) has_hdr10_plus = 1;
+#endif
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(56, 60, 100)
+    if (av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_RPU_BUFFER)) has_dovi = 1;
+#endif
+
+    if (has_dovi) {
+        out->hdr_format = 4;
+    } else if (has_hdr10_plus && out->color_trc == 1) {
+        out->hdr_format = 2;
+    } else if (out->color_trc == 1) {
+        out->hdr_format = (out->hdr_format == 2) ? 2 : 1;
+    } else if (out->color_trc == 2) {
+        out->hdr_format = 3;
+    } else {
+        out->hdr_format = 0;
+    }
+}
+
+static float kino_pq_oetf_f(float l_norm) {
+    const float m1 = 0.1593017578125f;
+    const float m2 = 78.84375f;
+    const float c1 = 0.8359375f;
+    const float c2 = 18.8515625f;
+    const float c3 = 18.6875f;
+    if (l_norm <= 1e-7f) return 0.0f;
+    float lp = powf(l_norm, m1);
+    float ratio = (c1 + c2 * lp) / (1.0f + c3 * lp);
+    return powf(ratio > 1e-7f ? ratio : 1e-7f, m2);
+}
+
+static float kino_pq_eotf_f(float e) {
+    const float m1 = 0.1593017578125f;
+    const float m2 = 78.84375f;
+    const float c1 = 0.8359375f;
+    const float c2 = 18.8515625f;
+    const float c3 = 18.6875f;
+    if (e <= 1e-7f) return 0.0f;
+    float ep = powf(e, 1.0f / m2);
+    float num = ep - c1;
+    if (num <= 1e-7f) return 0.0f;
+    float den = c2 - c3 * ep;
+    if (den < 1e-6f) den = 1e-6f;
+    return powf(num / den, 1.0f / m1);
+}
+
+static void kino_compute_bt2390(float peak_nits, float out_bt2390[4]) {
+    const float sdr_white = 203.0f;
+    float p = peak_nits;
+    if (p < sdr_white) p = sdr_white;
+    if (p > 10000.0f) p = 10000.0f;
+    float e_src_max = kino_pq_oetf_f(p / 10000.0f);
+    float e_dst_max = kino_pq_oetf_f(sdr_white / 10000.0f);
+    if (e_src_max < 1e-4f) e_src_max = 1e-4f;
+    float max_lum = e_dst_max / e_src_max;
+    if (max_lum > 1.0f) max_lum = 1.0f;
+    float ks = 1.5f * max_lum - 0.5f;
+    if (ks < 0.0f) ks = 0.0f;
+    if (ks > max_lum) ks = max_lum;
+    out_bt2390[0] = e_src_max;
+    out_bt2390[1] = max_lum;
+    out_bt2390[2] = ks;
+    out_bt2390[3] = sdr_white;
+}
+
+static void kino_fill_gamut_and_luma(
+    int primaries,
+    float gamut_r[4],
+    float gamut_g[4],
+    float gamut_b[4],
+    float luma_w[4]
+) {
+    if (primaries == 2) {
+        /* BT.2020 -> BT.709 (D65, ITU-R BT.2087) */
+        gamut_r[0] =  1.6604910f; gamut_r[1] = -0.5876411f; gamut_r[2] = -0.0728499f; gamut_r[3] = 0.0f;
+        gamut_g[0] = -0.1245505f; gamut_g[1] =  1.1328999f; gamut_g[2] = -0.0083494f; gamut_g[3] = 0.0f;
+        gamut_b[0] = -0.0181508f; gamut_b[1] = -0.1005789f; gamut_b[2] =  1.1187297f; gamut_b[3] = 0.0f;
+        luma_w[0] = 0.2627f; luma_w[1] = 0.6780f; luma_w[2] = 0.0593f; luma_w[3] = 1.0f;
+    } else if (primaries == 3) {
+        /* Display P3 -> BT.709 (D65) */
+        gamut_r[0] =  1.2249401f; gamut_r[1] = -0.2249401f; gamut_r[2] =  0.0000000f; gamut_r[3] = 0.0f;
+        gamut_g[0] = -0.0420569f; gamut_g[1] =  1.0420569f; gamut_g[2] =  0.0000000f; gamut_g[3] = 0.0f;
+        gamut_b[0] = -0.0196376f; gamut_b[1] = -0.0786361f; gamut_b[2] =  1.0982737f; gamut_b[3] = 0.0f;
+        luma_w[0] = 0.22897f; luma_w[1] = 0.69174f; luma_w[2] = 0.07929f; luma_w[3] = 1.0f;
+    } else {
+        /* Identity (BT.709 / BT.601) */
+        gamut_r[0] = 1.0f; gamut_r[1] = 0.0f; gamut_r[2] = 0.0f; gamut_r[3] = 0.0f;
+        gamut_g[0] = 0.0f; gamut_g[1] = 1.0f; gamut_g[2] = 0.0f; gamut_g[3] = 0.0f;
+        gamut_b[0] = 0.0f; gamut_b[1] = 0.0f; gamut_b[2] = 1.0f; gamut_b[3] = 0.0f;
+        luma_w[0] = 0.2126f; luma_w[1] = 0.7152f; luma_w[2] = 0.0722f; luma_w[3] = 0.0f;
+    }
+}
+
 static int fill_probe_result(AVFormatContext *fmt, KinoProbeResult *out, char *err_buf, int err_len) {
     memset(out, 0, sizeof(*out));
 
@@ -240,6 +558,7 @@ static int fill_probe_result(AVFormatContext *fmt, KinoProbeResult *out, char *e
             out->video_height = par->height;
             out->video_fps = fps;
             copy_str(out->video_codec, sizeof(out->video_codec), avcodec_get_name(par->codec_id));
+            kino_extract_stream_color(st, &out->video_color);
         } else if (par->codec_type == AVMEDIA_TYPE_AUDIO && !out->has_audio) {
             first_audio_st = st;
             out->has_audio = 1;
@@ -798,71 +1117,9 @@ static const uint8_t KINO_D3D11_VS_BC[] = {
       0,   0,   0,   0,   0,   0, 128,  63,  62,   0,   0,   1
 };
 
-/* Precompiled ps_4_0 NV12/P010 -> RGBA8 shader with sub-pixel crop clamp, scaling, range, and color matrix. */
-static const uint8_t KINO_D3D11_PS_BC[] = {
-     68,  88,  66,  67, 193,  51,  49, 168, 164,  63, 240,  77,  81,  79, 252, 165,
-     69, 241,  47, 200,   1,   0,   0,   0, 220,   3,   0,   0,   3,   0,   0,   0,
-     44,   0,   0,   0, 132,   0,   0,   0, 184,   0,   0,   0,  73,  83,  71,  78,
-     80,   0,   0,   0,   2,   0,   0,   0,   8,   0,   0,   0,  56,   0,   0,   0,
-      0,   0,   0,   0,   1,   0,   0,   0,   3,   0,   0,   0,   0,   0,   0,   0,
-     15,   0,   0,   0,  68,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-      3,   0,   0,   0,   1,   0,   0,   0,   3,   3,   0,   0,  83,  86,  95,  80,
-    111, 115, 105, 116, 105, 111, 110,   0,  84,  69,  88,  67,  79,  79,  82,  68,
-      0, 171, 171, 171,  79,  83,  71,  78,  44,   0,   0,   0,   1,   0,   0,   0,
-      8,   0,   0,   0,  32,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-      3,   0,   0,   0,   0,   0,   0,   0,  15,   0,   0,   0,  83,  86,  95,  84,
-     97, 114, 103, 101, 116,   0, 171, 171,  83,  72,  68,  82,  28,   3,   0,   0,
-     64,   0,   0,   0, 199,   0,   0,   0,  89,   0,   0,   4,  70, 142,  32,   0,
-      0,   0,   0,   0,   7,   0,   0,   0,  90,   0,   0,   3,   0,  96,  16,   0,
-      0,   0,   0,   0,  88,  24,   0,   4,   0, 112,  16,   0,   0,   0,   0,   0,
-     85,  85,   0,   0,  88,  24,   0,   4,   0, 112,  16,   0,   1,   0,   0,   0,
-     85,  85,   0,   0,  98,  16,   0,   3,  50,  16,  16,   0,   1,   0,   0,   0,
-    101,   0,   0,   3, 242,  32,  16,   0,   0,   0,   0,   0, 104,   0,   0,   2,
-      2,   0,   0,   0,  56,   0,   0,   8,  50,   0,  16,   0,   0,   0,   0,   0,
-     70,  16,  16,   0,   1,   0,   0,   0,  70, 128,  32,   0,   0,   0,   0,   0,
-      2,   0,   0,   0,  52,   0,   0,   8, 194,   0,  16,   0,   0,   0,   0,   0,
-      6,   4,  16,   0,   0,   0,   0,   0,   6, 132,  32,   0,   0,   0,   0,   0,
-      0,   0,   0,   0,  52,   0,   0,   8,  50,   0,  16,   0,   0,   0,   0,   0,
-     70,   0,  16,   0,   0,   0,   0,   0,  70, 128,  32,   0,   0,   0,   0,   0,
-      1,   0,   0,   0,  51,   0,   0,   8,  50,   0,  16,   0,   0,   0,   0,   0,
-     70,   0,  16,   0,   0,   0,   0,   0, 230, 138,  32,   0,   0,   0,   0,   0,
-      1,   0,   0,   0,  69,   0,   0,   9, 242,   0,  16,   0,   1,   0,   0,   0,
-     70,   0,  16,   0,   0,   0,   0,   0,  70, 126,  16,   0,   1,   0,   0,   0,
-      0,  96,  16,   0,   0,   0,   0,   0,   0,   0,   0,   9,  50,   0,  16,   0,
-      0,   0,   0,   0,  70,   0,  16,   0,   1,   0,   0,   0, 166, 138,  32, 128,
-     65,   0,   0,   0,   0,   0,   0,   0,   3,   0,   0,   0,  56,   0,   0,   8,
-     50,   0,  16,   0,   0,   0,   0,   0,  70,   0,  16,   0,   0,   0,   0,   0,
-    246, 143,  32,   0,   0,   0,   0,   0,   3,   0,   0,   0,  51,   0,   0,   8,
-    194,   0,  16,   0,   0,   0,   0,   0, 166,  14,  16,   0,   0,   0,   0,   0,
-    166, 142,  32,   0,   0,   0,   0,   0,   0,   0,   0,   0,  69,   0,   0,   9,
-    242,   0,  16,   0,   1,   0,   0,   0, 230,  10,  16,   0,   0,   0,   0,   0,
-     70, 126,  16,   0,   0,   0,   0,   0,   0,  96,  16,   0,   0,   0,   0,   0,
-      0,   0,   0,   9,  66,   0,  16,   0,   0,   0,   0,   0,  10,   0,  16,   0,
-      1,   0,   0,   0,  10, 128,  32, 128,  65,   0,   0,   0,   0,   0,   0,   0,
-      3,   0,   0,   0,  56,   0,   0,   8, 130,   0,  16,   0,   0,   0,   0,   0,
-     10,   0,  16,   0,   0,   0,   0,   0,  26, 128,  32,   0,   0,   0,   0,   0,
-      4,   0,   0,   0,  50,   0,   0,  10, 130,   0,  16,   0,   0,   0,   0,   0,
-     42,   0,  16,   0,   0,   0,   0,   0,  26, 128,  32,   0,   0,   0,   0,   0,
-      3,   0,   0,   0,  58,   0,  16,   0,   0,   0,   0,   0,  50,  32,   0,  10,
-     18,  32,  16,   0,   0,   0,   0,   0,  42, 128,  32,   0,   0,   0,   0,   0,
-      4,   0,   0,   0,  26,   0,  16,   0,   0,   0,   0,   0,  58,   0,  16,   0,
-      0,   0,   0,   0,  56,   0,   0,   8, 130,   0,  16,   0,   0,   0,   0,   0,
-     10,   0,  16,   0,   0,   0,   0,   0,  26, 128,  32,   0,   0,   0,   0,   0,
-      5,   0,   0,   0,  50,   0,   0,  10, 130,   0,  16,   0,   0,   0,   0,   0,
-     42,   0,  16,   0,   0,   0,   0,   0,  26, 128,  32,   0,   0,   0,   0,   0,
-      3,   0,   0,   0,  58,   0,  16,   0,   0,   0,   0,   0,  50,  32,   0,  10,
-     34,  32,  16,   0,   0,   0,   0,   0,  42, 128,  32,   0,   0,   0,   0,   0,
-      5,   0,   0,   0,  26,   0,  16,   0,   0,   0,   0,   0,  58,   0,  16,   0,
-      0,   0,   0,   0,  56,   0,   0,   8,  18,   0,  16,   0,   0,   0,   0,   0,
-     10,   0,  16,   0,   0,   0,   0,   0,  26, 128,  32,   0,   0,   0,   0,   0,
-      6,   0,   0,   0,  50,   0,   0,  10,  18,   0,  16,   0,   0,   0,   0,   0,
-     42,   0,  16,   0,   0,   0,   0,   0,  26, 128,  32,   0,   0,   0,   0,   0,
-      3,   0,   0,   0,  10,   0,  16,   0,   0,   0,   0,   0,  50,  32,   0,  10,
-     66,  32,  16,   0,   0,   0,   0,   0,  42, 128,  32,   0,   0,   0,   0,   0,
-      6,   0,   0,   0,  26,   0,  16,   0,   0,   0,   0,   0,  10,   0,  16,   0,
-      0,   0,   0,   0,  54,   0,   0,   5, 130,  32,  16,   0,   0,   0,   0,   0,
-      1,  64,   0,   0,   0,   0, 128,  63,  62,   0,   0,   1
-};
+/* Precompiled ps_4_0 NV12/P010 -> RGBA8 shader with sub-pixel crop clamp, scaling,
+ * range, color matrix, and automatic HDR-to-SDR tone mapping (PQ/HLG, BT.2390/ACES/Reinhard). */
+#include "shaders/d3d11_yuv_hdr_ps.h"
 
 typedef HRESULT (WINAPI *KinoFnD3D11CreateDevice)(
     IDXGIAdapter *pAdapter,
@@ -923,8 +1180,7 @@ typedef struct {
     uint64_t slot_seq[KINO_GPU_SLOTS];
     int slot_vis_w[KINO_GPU_SLOTS];
     int slot_vis_h[KINO_GPU_SLOTS];
-    int slot_full_range[KINO_GPU_SLOTS];
-    int slot_colorspace[KINO_GPU_SLOTS];
+    KinoColorInfo slot_color[KINO_GPU_SLOTS];
 
     int refcount;
     KinoMutex lock;
@@ -978,15 +1234,15 @@ static KinoGpuPool *kino_gpu_pool_create(AVBufferRef *hw_device_ctx, int out_w, 
     return p;
 }
 
-static int kino_classify_colorspace(enum AVColorSpace cs) {
-    if (cs == AVCOL_SPC_BT470BG || cs == AVCOL_SPC_SMPTE170M) return 1; /* BT.601 */
-    if (cs == AVCOL_SPC_BT2020_NCL || cs == AVCOL_SPC_BT2020_CL) return 2; /* BT.2020 */
-    return 0; /* BT.709 default */
-}
-
 /* Copies one decoded D3D11VA texture-array slice (NV12 or P010) on the GPU into a
  * cross-device shared texture synchronized with IDXGIKeyedMutex (no VideoProcessorBlt). */
-static int kino_gpu_pool_store_win(KinoGpuPool *p, AVFrame *frame, int slot) {
+static int kino_gpu_pool_store_win(
+    KinoGpuPool *p,
+    AVFrame *frame,
+    int slot,
+    const KinoColorInfo *fallback_color,
+    KinoColorInfo *out_color
+) {
     if (!p || !frame || slot < 0 || slot >= KINO_GPU_SLOTS) return -1;
     ID3D11Texture2D *src_tex = (ID3D11Texture2D *)frame->data[0];
     UINT src_slice = (UINT)(intptr_t)frame->data[1];
@@ -1088,6 +1344,9 @@ static int kino_gpu_pool_store_win(KinoGpuPool *p, AVFrame *frame, int slot) {
 
     if (d3d_ctx->unlock) d3d_ctx->unlock(d3d_ctx->lock_ctx);
 
+    KinoColorInfo frame_color;
+    kino_extract_frame_color(frame, fallback_color, src_desc.Format == DXGI_FORMAT_P010 ? 1 : 0, &frame_color);
+
     kino_mutex_lock(&p->lock);
     if (need_alloc) {
         old_tex = p->slot_tex[slot];
@@ -1103,10 +1362,10 @@ static int kino_gpu_pool_store_win(KinoGpuPool *p, AVFrame *frame, int slot) {
     }
     p->slot_vis_w[slot] = frame->width;
     p->slot_vis_h[slot] = frame->height;
-    p->slot_full_range[slot] = (frame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
-    p->slot_colorspace[slot] = kino_classify_colorspace(frame->colorspace);
+    p->slot_color[slot] = frame_color;
     p->slot_seq[slot]++;
     kino_mutex_unlock(&p->lock);
+    if (out_color) *out_color = frame_color;
 
     if (old_handle) CloseHandle(old_handle);
     if (old_km) IDXGIKeyedMutex_Release(old_km);
@@ -1169,6 +1428,7 @@ typedef struct {
     int uv_height;
     int is_10bit;
     int is_full_range;
+    KinoColorInfo color;
 } KinoMacSurfaceDesc;
 
 typedef struct {
@@ -1186,6 +1446,7 @@ typedef struct {
     uint32_t uv_offset;
     uint32_t uv_pitch;
     uint64_t uv_modifier;
+    KinoColorInfo color;
 } KinoLinuxDmabufDesc;
 
 int64_t kino_gpu_pool_adapter_luid(KinoGpuPool *p) {
@@ -1222,6 +1483,12 @@ typedef struct {
     float coeff_r[4];
     float coeff_g[4];
     float coeff_b[4];
+    float hdr_params[4];
+    float bt2390[4];
+    float gamut_r[4];
+    float gamut_g[4];
+    float gamut_b[4];
+    float luma_w[4];
 } KinoWinShaderParams;
 
 typedef struct {
@@ -1253,6 +1520,7 @@ typedef struct {
     uint64_t last_gen;
     uint64_t last_seq;
     int last_slot;
+    int last_tone_map;
 } KinoWinInterop;
 
 static void kino_win_interop_release_slot_cache(KinoWinInterop *w, int i) {
@@ -1273,6 +1541,7 @@ void kino_win_interop_release_slots(KinoWinInterop *w) {
     w->last_gen = 0;
     w->last_seq = 0;
     w->last_slot = -1;
+    w->last_tone_map = -1;
 }
 
 void kino_win_interop_destroy(KinoWinInterop *w) {
@@ -1369,6 +1638,7 @@ KinoWinInterop *kino_win_interop_create(int64_t adapter_luid) {
     w->ctx = ctx;
     w->adapter_luid = adapter_luid ? adapter_luid : kino_query_device_luid(dev);
     w->last_slot = -1;
+    w->last_tone_map = -1;
 
     hr = ID3D11Device_QueryInterface(dev, &KINO_IID_ID3D11Device1, (void **)&w->dev1);
     if (FAILED(hr) || !w->dev1) goto fail;
@@ -1485,7 +1755,7 @@ int kino_win_interop_ensure_output(KinoWinInterop *w, int out_w, int out_h) {
     return 0;
 }
 
-int kino_win_interop_convert(KinoWinInterop *w, KinoGpuPool *pool, int slot) {
+int kino_win_interop_convert(KinoWinInterop *w, KinoGpuPool *pool, int slot, int tone_map_mode) {
     if (!w || !pool || !w->out_rtv || slot < 0 || slot >= KINO_GPU_SLOTS) return -1;
 
     kino_mutex_lock(&pool->lock);
@@ -1498,8 +1768,7 @@ int kino_win_interop_convert(KinoWinInterop *w, KinoGpuPool *pool, int slot) {
     DXGI_FORMAT fmt = pool->slot_fmt[slot];
     int vis_w = pool->slot_vis_w[slot];
     int vis_h = pool->slot_vis_h[slot];
-    int full_range = pool->slot_full_range[slot];
-    int colorspace = pool->slot_colorspace[slot];
+    KinoColorInfo color = pool->slot_color[slot];
 
     if (!nt_handle || tex_w < 2 || tex_h < 2 || vis_w < 2 || vis_h < 2 ||
         (fmt != DXGI_FORMAT_NV12 && fmt != DXGI_FORMAT_P010)) {
@@ -1508,7 +1777,8 @@ int kino_win_interop_convert(KinoWinInterop *w, KinoGpuPool *pool, int slot) {
     }
 
     if (w->last_pool_id == pool_id && w->last_slot == slot &&
-        w->last_gen == slot_gen && w->last_seq == slot_seq) {
+        w->last_gen == slot_gen && w->last_seq == slot_seq &&
+        w->last_tone_map == tone_map_mode) {
         kino_mutex_unlock(&pool->lock);
         return 0;
     }
@@ -1593,6 +1863,8 @@ int kino_win_interop_convert(KinoWinInterop *w, KinoGpuPool *pool, int slot) {
     params.scale_uv[0] = f_vw / f_tw;
     params.scale_uv[1] = f_vh / f_th;
 
+    int full_range = color.is_full_range;
+    int colorspace = color.colorspace;
     if (fmt == DXGI_FORMAT_P010) {
         if (full_range) {
             params.yuv_range[0] = 0.0f;
@@ -1634,10 +1906,23 @@ int kino_win_interop_convert(KinoWinInterop *w, KinoGpuPool *pool, int slot) {
     } else {
         /* BT.709 */
         params.coeff_r[2] = 1.5748f;
-        params.coeff_g[1] = -0.1873f;
-        params.coeff_g[2] = -0.4681f;
+        params.coeff_g[1] = -0.187324f;
+        params.coeff_g[2] = -0.468124f;
         params.coeff_b[1] = 1.8556f;
     }
+
+    params.hdr_params[0] = (float)color.color_trc;
+    params.hdr_params[1] = (float)tone_map_mode;
+    params.hdr_params[2] = (color.peak_nits > 203.0f) ? color.peak_nits : 1000.0f;
+    params.hdr_params[3] = 0.0f;
+    kino_compute_bt2390(params.hdr_params[2], params.bt2390);
+    kino_fill_gamut_and_luma(
+        color.color_primaries,
+        params.gamut_r,
+        params.gamut_g,
+        params.gamut_b,
+        params.luma_w
+    );
 
     HRESULT acq_hr = IDXGIKeyedMutex_AcquireSync(w->opened_km[slot], 0, 500);
     if (acq_hr != S_OK) {
@@ -1682,6 +1967,7 @@ int kino_win_interop_convert(KinoWinInterop *w, KinoGpuPool *pool, int slot) {
     w->last_slot = slot;
     w->last_gen = slot_gen;
     w->last_seq = slot_seq;
+    w->last_tone_map = tone_map_mode;
     return 0;
 }
 #elif defined(__APPLE__)
@@ -1693,6 +1979,7 @@ typedef struct {
     int uv_height;
     int is_10bit;
     int is_full_range;
+    KinoColorInfo color;
 } KinoMacSurfaceDesc;
 
 typedef struct {
@@ -1710,6 +1997,7 @@ typedef struct {
     uint32_t uv_offset;
     uint32_t uv_pitch;
     uint64_t uv_modifier;
+    KinoColorInfo color;
 } KinoLinuxDmabufDesc;
 
 typedef struct {
@@ -1735,7 +2023,13 @@ static KinoGpuPool *kino_gpu_pool_create_macos(void) {
     return p;
 }
 
-static int kino_gpu_pool_store_macos(KinoGpuPool *p, AVFrame *frame, int slot) {
+static int kino_gpu_pool_store_macos(
+    KinoGpuPool *p,
+    AVFrame *frame,
+    int slot,
+    const KinoColorInfo *fallback_color,
+    KinoColorInfo *out_color
+) {
     if (!p || !frame || slot < 0 || slot >= KINO_GPU_SLOTS) return -1;
     CVPixelBufferRef pixbuf = (CVPixelBufferRef)frame->data[3];
     if (!pixbuf) return -1;
@@ -1768,6 +2062,10 @@ static int kino_gpu_pool_store_macos(KinoGpuPool *p, AVFrame *frame, int slot) {
     int uv_h = (int)IOSurfaceGetHeightOfPlane(surface, 1);
     if (y_w < 2 || y_h < 2 || uv_w < 1 || uv_h < 1) return -1;
 
+    KinoColorInfo frame_color;
+    kino_extract_frame_color(frame, fallback_color, is_10bit, &frame_color);
+    frame_color.is_full_range = is_full_range;
+
     kino_mutex_lock(&p->lock);
     av_frame_unref(p->slot_frames[slot]);
     av_frame_move_ref(p->slot_frames[slot], frame);
@@ -1778,7 +2076,9 @@ static int kino_gpu_pool_store_macos(KinoGpuPool *p, AVFrame *frame, int slot) {
     p->slot_desc[slot].uv_height = uv_h;
     p->slot_desc[slot].is_10bit = is_10bit;
     p->slot_desc[slot].is_full_range = is_full_range;
+    p->slot_desc[slot].color = frame_color;
     kino_mutex_unlock(&p->lock);
+    if (out_color) *out_color = frame_color;
     return 0;
 }
 
@@ -1846,6 +2146,7 @@ typedef struct {
     int uv_height;
     int is_10bit;
     int is_full_range;
+    KinoColorInfo color;
 } KinoMacSurfaceDesc;
 
 typedef struct {
@@ -1863,6 +2164,7 @@ typedef struct {
     uint32_t uv_offset;
     uint32_t uv_pitch;
     uint64_t uv_modifier;
+    KinoColorInfo color;
 } KinoLinuxDmabufDesc;
 
 typedef struct {
@@ -1985,10 +2287,18 @@ static int extract_drm_dmabuf_desc(
     return -1;
 }
 
-static int kino_gpu_pool_store_linux(KinoGpuPool *p, AVFrame *frame, int slot) {
+static int kino_gpu_pool_store_linux(
+    KinoGpuPool *p,
+    AVFrame *frame,
+    int slot,
+    const KinoColorInfo *fallback_color,
+    KinoColorInfo *out_color
+) {
     if (!p || !frame || slot < 0 || slot >= KINO_GPU_SLOTS) return -1;
 
-    int is_full_range = (frame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
+    KinoColorInfo frame_color;
+    kino_extract_frame_color(frame, fallback_color, -1, &frame_color);
+    int is_full_range = frame_color.is_full_range;
     AVFrame *drm_frame = av_frame_alloc();
     if (!drm_frame) return -1;
 
@@ -2025,6 +2335,12 @@ static int kino_gpu_pool_store_linux(KinoGpuPool *p, AVFrame *frame, int slot) {
         return -1;
     }
 
+    frame_color.is_10bit = parsed.is_10bit;
+    if (parsed.is_10bit && frame_color.bit_depth < 10) {
+        frame_color.bit_depth = 10;
+    }
+    parsed.color = frame_color;
+
     kino_mutex_lock(&p->lock);
     av_frame_unref(p->slot_frames[slot]);
     av_frame_move_ref(p->slot_frames[slot], drm_frame);
@@ -2033,6 +2349,7 @@ static int kino_gpu_pool_store_linux(KinoGpuPool *p, AVFrame *frame, int slot) {
 
     av_frame_free(&drm_frame);
     av_frame_unref(frame);
+    if (out_color) *out_color = frame_color;
     return 0;
 }
 
@@ -2110,6 +2427,7 @@ typedef struct {
     double start_secs;
     double last_pts;
     double fallback_frame_dur;
+    KinoColorInfo stream_color;
 } KinoVideoCtx;
 
 static int find_hw_pix_fmt(
@@ -2299,6 +2617,7 @@ KinoVideoCtx *kino_video_open_shared(
 #endif
 
     v->time_base = av_q2d(st->time_base);
+    kino_extract_stream_color(st, &v->stream_color);
     double fps = pick_fps(st->avg_frame_rate);
     if (fps <= 0.0) fps = pick_fps(st->r_frame_rate);
     if (fps <= 0.0) fps = 30.0;
@@ -2415,10 +2734,93 @@ static int copy_or_convert_to_nv12(KinoVideoCtx *v, AVFrame *src, uint8_t *dst_n
     return h > 0 ? 0 : -1;
 }
 
-static int finish_cpu_frame(KinoVideoCtx *v, uint8_t *dst_nv12, int dst_len, double pts, double *out_pts) {
+static int copy_or_convert_to_p010(KinoVideoCtx *v, AVFrame *src, uint8_t *dst_p010, int dst_len) {
+    int y_row_bytes = v->out_w * 2;
+    int y_size = y_row_bytes * v->out_h;
+    int uv_h = v->out_h / 2;
+    int uv_size = y_row_bytes * uv_h;
+    if (dst_len < y_size + uv_size) return -1;
+
+    uint8_t *dst_y = dst_p010;
+    uint8_t *dst_uv = dst_p010 + y_size;
+
+    if (src->format == AV_PIX_FMT_P010LE && src->width == v->out_w && src->height == v->out_h) {
+        for (int row = 0; row < v->out_h; row++) {
+            memcpy(dst_y + (size_t)row * (size_t)y_row_bytes, src->data[0] + row * src->linesize[0], (size_t)y_row_bytes);
+        }
+        for (int row = 0; row < uv_h; row++) {
+            memcpy(dst_uv + (size_t)row * (size_t)y_row_bytes, src->data[1] + row * src->linesize[1], (size_t)y_row_bytes);
+        }
+        return 0;
+    }
+
+    if (src->format == AV_PIX_FMT_YUV420P10LE && src->width == v->out_w && src->height == v->out_h) {
+        int uv_w = v->out_w / 2;
+        for (int row = 0; row < v->out_h; row++) {
+            const uint16_t *sy = (const uint16_t *)(src->data[0] + row * src->linesize[0]);
+            uint16_t *dy = (uint16_t *)(dst_y + (size_t)row * (size_t)y_row_bytes);
+            for (int x = 0; x < v->out_w; x++) {
+                dy[x] = (uint16_t)(sy[x] << 6);
+            }
+        }
+        for (int row = 0; row < uv_h; row++) {
+            const uint16_t *su = (const uint16_t *)(src->data[1] + row * src->linesize[1]);
+            const uint16_t *sv = (const uint16_t *)(src->data[2] + row * src->linesize[2]);
+            uint16_t *duv = (uint16_t *)(dst_uv + (size_t)row * (size_t)y_row_bytes);
+            for (int x = 0; x < uv_w; x++) {
+                duv[x * 2]     = (uint16_t)(su[x] << 6);
+                duv[x * 2 + 1] = (uint16_t)(sv[x] << 6);
+            }
+        }
+        return 0;
+    }
+
+    v->sws = sws_getCachedContext(
+        v->sws,
+        src->width,
+        src->height,
+        (enum AVPixelFormat)src->format,
+        v->out_w,
+        v->out_h,
+        AV_PIX_FMT_P010LE,
+        SWS_BILINEAR,
+        NULL,
+        NULL,
+        NULL
+    );
+    if (!v->sws) return -1;
+
+    uint8_t *dst_planes[4] = { dst_y, dst_uv, NULL, NULL };
+    int dst_linesizes[4] = { y_row_bytes, y_row_bytes, 0, 0 };
+    int h = sws_scale(
+        v->sws,
+        (const uint8_t *const *)src->data,
+        src->linesize,
+        0,
+        src->height,
+        dst_planes,
+        dst_linesizes
+    );
+    return h > 0 ? 0 : -1;
+}
+
+static int finish_cpu_frame(
+    KinoVideoCtx *v,
+    uint8_t *dst_buf,
+    int dst_len,
+    double pts,
+    double *out_pts,
+    KinoColorInfo *out_color
+) {
+    KinoColorInfo frame_color;
+    kino_extract_frame_color(v->frame, &v->stream_color, -1, &frame_color);
+
     AVFrame *src = v->frame;
     int is_hw_frame = (v->frame->hw_frames_ctx != NULL) ||
         (v->hw_pix_fmt != AV_PIX_FMT_NONE && v->frame->format == v->hw_pix_fmt);
+    int p010_bytes = v->out_w * v->out_h * 3;
+    int want_p010 = (frame_color.bit_depth > 8 || frame_color.color_trc != 0) && (dst_len >= p010_bytes);
+
     if (is_hw_frame) {
         if (!v->sw_frame) {
             v->sw_frame = av_frame_alloc();
@@ -2428,7 +2830,7 @@ static int finish_cpu_frame(KinoVideoCtx *v, uint8_t *dst_nv12, int dst_len, dou
             }
         }
         av_frame_unref(v->sw_frame);
-        v->sw_frame->format = AV_PIX_FMT_NV12;
+        v->sw_frame->format = want_p010 ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
         if (av_hwframe_transfer_data(v->sw_frame, v->frame, 0) < 0) {
             av_frame_unref(v->sw_frame);
             if (av_hwframe_transfer_data(v->sw_frame, v->frame, 0) < 0) {
@@ -2437,12 +2839,32 @@ static int finish_cpu_frame(KinoVideoCtx *v, uint8_t *dst_nv12, int dst_len, dou
             }
         }
         src = v->sw_frame;
+        int sw_depth = kino_pix_fmt_bit_depth((enum AVPixelFormat)src->format);
+        if (sw_depth > frame_color.bit_depth) frame_color.bit_depth = sw_depth;
+        want_p010 = (frame_color.bit_depth > 8 || frame_color.color_trc != 0) && (dst_len >= p010_bytes);
     }
-    int conv = copy_or_convert_to_nv12(v, src, dst_nv12, dst_len);
+
+    int conv;
+    if (want_p010) {
+        conv = copy_or_convert_to_p010(v, src, dst_buf, dst_len);
+        frame_color.is_10bit = 1;
+    } else {
+        conv = copy_or_convert_to_nv12(v, src, dst_buf, dst_len);
+        frame_color.is_10bit = 0;
+    }
+    /* Remember peak luminance / HDR tags across frames in case later frames omit static side data */
+    if (frame_color.color_trc != 0 && frame_color.peak_nits > 203.0f) {
+        v->stream_color.peak_nits = frame_color.peak_nits;
+    }
+    if (frame_color.hdr_format > v->stream_color.hdr_format) {
+        v->stream_color.hdr_format = frame_color.hdr_format;
+    }
+
     av_frame_unref(v->frame);
     if (src == v->sw_frame && v->sw_frame) av_frame_unref(v->sw_frame);
     if (conv < 0) return -1;
     if (out_pts) *out_pts = pts;
+    if (out_color) *out_color = frame_color;
     return 1;
 }
 
@@ -2452,14 +2874,15 @@ int kino_video_read_frame(
     uint8_t *dst_nv12,
     int dst_len,
     double min_pts,
-    double *out_pts
+    double *out_pts,
+    KinoColorInfo *out_color
 ) {
     if (!v) return -1;
 
     if (v->has_pending_sw) {
         if (!dst_nv12) return KINO_NEED_CPU_BUF;
         v->has_pending_sw = 0;
-        return finish_cpu_frame(v, dst_nv12, dst_len, v->pending_sw_pts, out_pts);
+        return finish_cpu_frame(v, dst_nv12, dst_len, v->pending_sw_pts, out_pts, out_color);
     }
 
     for (;;) {
@@ -2479,10 +2902,15 @@ int kino_video_read_frame(
 
 #ifdef _WIN32
             if (gpu_slot >= 0 && v->gpu_out_enabled && v->gpu_pool) {
+                KinoColorInfo gpu_color;
                 if (v->frame->format == AV_PIX_FMT_D3D11 &&
-                    kino_gpu_pool_store_win(v->gpu_pool, v->frame, gpu_slot) == 0) {
+                    kino_gpu_pool_store_win(v->gpu_pool, v->frame, gpu_slot, &v->stream_color, &gpu_color) == 0) {
+                    if (gpu_color.color_trc != 0 && gpu_color.peak_nits > 203.0f) {
+                        v->stream_color.peak_nits = gpu_color.peak_nits;
+                    }
                     av_frame_unref(v->frame);
                     if (out_pts) *out_pts = pts;
+                    if (out_color) *out_color = gpu_color;
                     return 2;
                 }
                 /* Fallback automatico a CPU NV12 senza perdere il frame corrente */
@@ -2495,9 +2923,14 @@ int kino_video_read_frame(
             }
 #elif defined(__APPLE__)
             if (gpu_slot >= 0 && v->gpu_out_enabled && v->gpu_pool) {
+                KinoColorInfo gpu_color;
                 if (v->frame->format == AV_PIX_FMT_VIDEOTOOLBOX &&
-                    kino_gpu_pool_store_macos(v->gpu_pool, v->frame, gpu_slot) == 0) {
+                    kino_gpu_pool_store_macos(v->gpu_pool, v->frame, gpu_slot, &v->stream_color, &gpu_color) == 0) {
+                    if (gpu_color.color_trc != 0 && gpu_color.peak_nits > 203.0f) {
+                        v->stream_color.peak_nits = gpu_color.peak_nits;
+                    }
                     if (out_pts) *out_pts = pts;
+                    if (out_color) *out_color = gpu_color;
                     return 2;
                 }
                 /* Fallback automatico a CPU NV12 senza perdere il frame corrente */
@@ -2510,10 +2943,15 @@ int kino_video_read_frame(
             }
 #else
             if (gpu_slot >= 0 && v->gpu_out_enabled && v->gpu_pool) {
+                KinoColorInfo gpu_color;
                 if ((v->frame->format == AV_PIX_FMT_VAAPI ||
                      v->frame->format == AV_PIX_FMT_DRM_PRIME) &&
-                    kino_gpu_pool_store_linux(v->gpu_pool, v->frame, gpu_slot) == 0) {
+                    kino_gpu_pool_store_linux(v->gpu_pool, v->frame, gpu_slot, &v->stream_color, &gpu_color) == 0) {
+                    if (gpu_color.color_trc != 0 && gpu_color.peak_nits > 203.0f) {
+                        v->stream_color.peak_nits = gpu_color.peak_nits;
+                    }
                     if (out_pts) *out_pts = pts;
+                    if (out_color) *out_color = gpu_color;
                     return 2;
                 }
                 /* Fallback automatico a CPU NV12 senza perdere il frame corrente */
@@ -2531,7 +2969,7 @@ int kino_video_read_frame(
                 v->pending_sw_pts = pts;
                 return KINO_NEED_CPU_BUF;
             }
-            return finish_cpu_frame(v, dst_nv12, dst_len, pts, out_pts);
+            return finish_cpu_frame(v, dst_nv12, dst_len, pts, out_pts, out_color);
         } else if (ret == AVERROR_EOF) {
             return 0;
         } else if (ret != AVERROR(EAGAIN)) {
@@ -2583,14 +3021,18 @@ typedef struct {
     AVPacket *pkt;
     AVFrame *frame;
     struct SwsContext *sws;
+    uint16_t *hdr_rgba16;
+    int hdr_rgba16_cap;
     int stream_idx;
     double time_base;
     int out_w;
     int out_h;
+    KinoColorInfo stream_color;
 } KinoThumbCtx;
 
 void kino_thumb_close(KinoThumbCtx *t) {
     if (!t) return;
+    free(t->hdr_rgba16);
     if (t->sws) sws_freeContext(t->sws);
     if (t->pkt) av_packet_free(&t->pkt);
     if (t->frame) av_frame_free(&t->frame);
@@ -2669,6 +3111,7 @@ KinoThumbCtx *kino_thumb_open(const char *path, int max_w, int max_h, char *err_
         return NULL;
     }
     t->time_base = av_q2d(st->time_base);
+    kino_extract_stream_color(st, &t->stream_color);
 
     double dar = stream_display_aspect(t->fmt, st);
     if (dar <= 0.0) dar = (double)st->codecpar->width / (double)st->codecpar->height;
@@ -2690,9 +3133,131 @@ void kino_thumb_size(KinoThumbCtx *t, int *out_w, int *out_h) {
     if (out_h) *out_h = t ? t->out_h : 0;
 }
 
+static float kino_clamp01_f(float x) {
+    return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x);
+}
+
+static float kino_hlg_inv_oetf_f(float v) {
+    v = kino_clamp01_f(v);
+    if (v <= 0.5f) return (v * v) / 3.0f;
+    return (expf((v - 0.55991073f) / 0.17883277f) + 0.28466892f) / 12.0f;
+}
+
+static uint8_t kino_linear_to_srgb_u8(float c) {
+    c = kino_clamp01_f(c);
+    float s = (c < 0.0031308f) ? (12.92f * c) : (1.055f * powf(c, 1.0f / 2.4f) - 0.055f);
+    int v = (int)(kino_clamp01_f(s) * 255.0f + 0.5f);
+    return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+static void kino_tonemap_rgba16_to_rgba8(
+    const uint16_t *src_rgba16,
+    uint8_t *dst_rgba8,
+    int num_pixels,
+    const KinoColorInfo *color
+) {
+    float bt2390[4];
+    float gamut_r[4], gamut_g[4], gamut_b[4], luma_w[4];
+    float peak = (color->peak_nits > 203.0f) ? color->peak_nits : 1000.0f;
+    kino_compute_bt2390(peak, bt2390);
+    kino_fill_gamut_and_luma(color->color_primaries, gamut_r, gamut_g, gamut_b, luma_w);
+
+    float e_src_max = bt2390[0];
+    float max_lum = bt2390[1];
+    float ks = bt2390[2];
+    float sdr_white = bt2390[3];
+    float inv_65535 = 1.0f / 65535.0f;
+
+    for (int i = 0; i < num_pixels; i++) {
+        float r = (float)src_rgba16[i * 4 + 0] * inv_65535;
+        float g = (float)src_rgba16[i * 4 + 1] * inv_65535;
+        float b = (float)src_rgba16[i * 4 + 2] * inv_65535;
+
+        float rn, gn, bn;
+        if (color->color_trc == 1) {
+            rn = kino_pq_eotf_f(r) * 10000.0f;
+            gn = kino_pq_eotf_f(g) * 10000.0f;
+            bn = kino_pq_eotf_f(b) * 10000.0f;
+        } else {
+            float sr = kino_hlg_inv_oetf_f(r);
+            float sg = kino_hlg_inv_oetf_f(g);
+            float sb = kino_hlg_inv_oetf_f(b);
+            float ys = sr * luma_w[0] + sg * luma_w[1] + sb * luma_w[2];
+            if (ys < 1e-6f) ys = 1e-6f;
+            float gain = powf(ys, 0.2f) * 1000.0f;
+            rn = sr * gain;
+            gn = sg * gain;
+            bn = sb * gain;
+        }
+
+        float y_nits = rn * luma_w[0] + gn * luma_w[1] + bn * luma_w[2];
+        float lr = 0.0f, lg = 0.0f, lb = 0.0f;
+        if (y_nits > 1e-5f) {
+            float y_pq = kino_pq_oetf_f(y_nits / 10000.0f);
+            float e1 = kino_clamp01_f(y_pq / e_src_max);
+            float e2 = e1;
+            if (e1 >= ks) {
+                float denom = 1.0f - ks;
+                if (denom < 1e-5f) denom = 1e-5f;
+                float t = kino_clamp01_f((e1 - ks) / denom);
+                float t2 = t * t;
+                float t3 = t2 * t;
+                e2 = (2.0f * t3 - 3.0f * t2 + 1.0f) * ks
+                   + (t3 - 2.0f * t2 + t) * denom
+                   + (-2.0f * t3 + 3.0f * t2) * max_lum;
+            }
+            float y_mapped = kino_pq_eotf_f(e2 * e_src_max) * 10000.0f;
+            float scale = (y_mapped / y_nits) / sdr_white;
+            lr = rn * scale;
+            lg = gn * scale;
+            lb = bn * scale;
+        }
+
+        if (luma_w[3] >= 0.5f) {
+            float mr = lr * gamut_r[0] + lg * gamut_r[1] + lb * gamut_r[2];
+            float mg = lr * gamut_g[0] + lg * gamut_g[1] + lb * gamut_g[2];
+            float mb = lr * gamut_b[0] + lg * gamut_b[1] + lb * gamut_b[2];
+            lr = mr; lg = mg; lb = mb;
+        }
+
+        float luma = kino_clamp01_f(lr * 0.2126f + lg * 0.7152f + lb * 0.0722f);
+        float min_c = lr < lg ? (lr < lb ? lr : lb) : (lg < lb ? lg : lb);
+        if (min_c < 0.0f) {
+            float t = kino_clamp01_f(luma / ((luma - min_c) > 1e-5f ? (luma - min_c) : 1e-5f));
+            lr = luma + (lr - luma) * t;
+            lg = luma + (lg - luma) * t;
+            lb = luma + (lb - luma) * t;
+        }
+        float max_c = lr > lg ? (lr > lb ? lr : lb) : (lg > lb ? lg : lb);
+        if (max_c > 1.0f) {
+            float t = kino_clamp01_f((1.0f - luma) / ((max_c - luma) > 1e-5f ? (max_c - luma) : 1e-5f));
+            lr = luma + (lr - luma) * t;
+            lg = luma + (lg - luma) * t;
+            lb = luma + (lb - luma) * t;
+        }
+
+        dst_rgba8[i * 4 + 0] = kino_linear_to_srgb_u8(lr);
+        dst_rgba8[i * 4 + 1] = kino_linear_to_srgb_u8(lg);
+        dst_rgba8[i * 4 + 2] = kino_linear_to_srgb_u8(lb);
+        dst_rgba8[i * 4 + 3] = 255;
+    }
+}
+
+static int kino_sws_cs_from_color(int colorspace) {
+    if (colorspace == 1) return SWS_CS_ITU601;
+    if (colorspace == 2) return SWS_CS_BT2020;
+    return SWS_CS_ITU709;
+}
+
 static int thumb_convert(KinoThumbCtx *t, uint8_t *dst_rgba, int dst_len) {
-    int need = t->out_w * t->out_h * 4;
+    int num_pixels = t->out_w * t->out_h;
+    int need = num_pixels * 4;
     if (dst_len < need || t->frame->width <= 0 || t->frame->height <= 0) return -1;
+
+    KinoColorInfo color;
+    kino_extract_frame_color(t->frame, &t->stream_color, -1, &color);
+    enum AVPixelFormat dst_fmt = (color.color_trc != 0) ? AV_PIX_FMT_RGBA64LE : AV_PIX_FMT_RGBA;
+
     t->sws = sws_getCachedContext(
         t->sws,
         t->frame->width,
@@ -2700,13 +3265,51 @@ static int thumb_convert(KinoThumbCtx *t, uint8_t *dst_rgba, int dst_len) {
         (enum AVPixelFormat)t->frame->format,
         t->out_w,
         t->out_h,
-        AV_PIX_FMT_RGBA,
+        dst_fmt,
         SWS_BILINEAR,
         NULL,
         NULL,
         NULL
     );
     if (!t->sws) return -1;
+
+    const int *in_coeffs = sws_getCoefficients(kino_sws_cs_from_color(color.colorspace));
+    const int *out_coeffs = sws_getCoefficients(SWS_CS_ITU709);
+    sws_setColorspaceDetails(
+        t->sws,
+        in_coeffs,
+        color.is_full_range ? 1 : 0,
+        out_coeffs,
+        1,
+        0,
+        1 << 16,
+        1 << 16
+    );
+
+    if (color.color_trc != 0) {
+        int needed_u16 = num_pixels * 4;
+        if (needed_u16 > t->hdr_rgba16_cap) {
+            uint16_t *nb = (uint16_t *)realloc(t->hdr_rgba16, (size_t)needed_u16 * sizeof(uint16_t));
+            if (!nb) return -1;
+            t->hdr_rgba16 = nb;
+            t->hdr_rgba16_cap = needed_u16;
+        }
+        uint8_t *dst_planes[4] = { (uint8_t *)t->hdr_rgba16, NULL, NULL, NULL };
+        int dst_linesizes[4] = { t->out_w * 8, 0, 0, 0 };
+        int h = sws_scale(
+            t->sws,
+            (const uint8_t *const *)t->frame->data,
+            t->frame->linesize,
+            0,
+            t->frame->height,
+            dst_planes,
+            dst_linesizes
+        );
+        if (h <= 0) return -1;
+        kino_tonemap_rgba16_to_rgba8(t->hdr_rgba16, dst_rgba, num_pixels, &color);
+        return 0;
+    }
+
     uint8_t *dst_planes[4] = { dst_rgba, NULL, NULL, NULL };
     int dst_linesizes[4] = { t->out_w * 4, 0, 0, 0 };
     int h = sws_scale(

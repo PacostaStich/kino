@@ -244,6 +244,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/kino-icon.ico");
     println!("cargo:rerun-if-changed=assets/kino.manifest");
     println!("cargo:rerun-if-changed=src/ffmpeg_bridge.c");
+    println!("cargo:rerun-if-changed=src/shaders/d3d11_yuv_hdr_ps.h");
     println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
@@ -329,6 +330,7 @@ fn main() {
     } else if target_os == "linux" {
         println!("cargo:rustc-link-lib=pthread");
         println!("cargo:rustc-link-lib=dl");
+        println!("cargo:rustc-link-lib=m");
     }
 
     if target_os != "windows" {
