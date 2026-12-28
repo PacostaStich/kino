@@ -4,6 +4,20 @@ Notable changes to Kino are listed here.
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2026-12-28
+
+### Added
+- HDR video support for HDR10, HDR10+, HLG, and Dolby Vision, with automatic tone mapping to SDR so colors and brightness look natural on standard screens. Tone mapping also applies to timeline previews and the blurred controls background. An HDR badge appears in the top pill, and you can choose **Auto**, **ACES**, **Soft**, or **Off** from the picture menu or **Settings → Playback**.
+- Resume playback for videos longer than 15 minutes. Choose **Ask**, **Auto**, or **Off** under **Settings → Playback**.
+- Real-time audio and subtitle sync controls. Adjust audio delay in `50 ms` steps with `-` and `+`, subtitle delay with `Ctrl` + `-` and `Ctrl` + `+`, and press `Backspace` to reset both. Changes show on-screen feedback and are also available in the menus.
+- Direct GPU video rendering on Windows to cut extra memory copies during hardware playback, with automatic fallback if the graphics driver does not support it.
+
+### Changed
+- **Settings → Shortcuts** now covers all 21 actions (up from 16), including audio and subtitle delay controls.
+
+### Fixed
+- The Linux AppImage now bundles the X11, Wayland, and keyboard libraries it loads at runtime, builds against FFmpeg 4.4 for wider compatibility with older distributions, includes a proper PNG icon, and uses the shorter filename `Kino-0.1.6-x86_64.AppImage`.
+
 ## [0.1.5] - 2026-12-27
 
 ### Added

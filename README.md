@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/PacostaStich/kino/releases/tag/v0.1.5"><img alt="Release" src="https://img.shields.io/badge/release-v0.1.5-f2622a?style=flat-square" /></a>
+  <a href="https://github.com/PacostaStich/kino/releases/tag/v0.1.6"><img alt="Release" src="https://img.shields.io/badge/release-v0.1.6-f2622a?style=flat-square" /></a>
   <a href="https://github.com/PacostaStich/kino/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/PacostaStich/kino/actions/workflows/ci.yml/badge.svg?branch=main" /></a>
   <a href="https://www.rust-lang.org/"><img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square&logo=rust&logoColor=white" /></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" /></a>
@@ -103,9 +103,9 @@ sudo apt install pkg-config libavformat-dev libavcodec-dev libavutil-dev libswre
 
 ### Windows Installer (Recommended)
 
-Download `Kino-0.1.5-setup.exe` (~40 MB) from the [latest release](https://github.com/PacostaStich/kino/releases/latest) and run it. It bundles everything required for playback, does not ask for administrator rights, and leaves your system `PATH` untouched.
+Download `Kino-0.1.6-setup.exe` (~40 MB) from the [latest release](https://github.com/PacostaStich/kino/releases/latest) and run it. It bundles everything required for playback, does not ask for administrator rights, and leaves your system `PATH` untouched.
 
-> Starting with v0.1.2, Kino can check for updates under **Settings → Credits**. If you are on v0.1.1 or earlier, install `Kino-0.1.5-setup.exe` manually once; later updates can be installed from inside the app.
+> Starting with v0.1.2, Kino can check for updates under **Settings → Credits**. If you are on v0.1.1 or earlier, install `Kino-0.1.6-setup.exe` manually once; later updates can be installed from inside the app.
 
 ### Build from Source
 
@@ -133,7 +133,7 @@ kino path/to/playlist.m3u8
 
 ### Desktop Installation (macOS & Linux)
 
-On macOS (Apple Silicon), download `Kino-0.1.5-macos-arm64.dmg` from the [latest release](https://github.com/PacostaStich/kino/releases/latest), open it, and drag Kino into your Applications folder. It includes FFmpeg, so no extra setup is needed.
+On macOS (Apple Silicon), download `Kino-0.1.6-macos-arm64.dmg` from the [latest release](https://github.com/PacostaStich/kino/releases/latest), open it, and drag Kino into your Applications folder. It includes FFmpeg, so no extra setup is needed.
 
 To build from source on macOS (Intel or Apple Silicon) and package a standalone `Kino.app` and `.dmg`:
 ```bash
@@ -141,18 +141,18 @@ cargo build --release
 bash packaging/macos/package.sh
 ```
 
-On Linux, download `Kino-0.1.5-x86_64.AppImage` from the [latest release](https://github.com/PacostaStich/kino/releases/latest), make it executable, and run it:
+On Linux, download `Kino-0.1.6-x86_64.AppImage` from the [latest release](https://github.com/PacostaStich/kino/releases/latest), make it executable, and run it:
 ```bash
-chmod +x Kino-0.1.5-x86_64.AppImage
-./Kino-0.1.5-x86_64.AppImage
+chmod +x Kino-0.1.6-x86_64.AppImage
+./Kino-0.1.6-x86_64.AppImage
 ```
 
 To add Kino to your app menu and set it as your default media player (so you can open video and audio files directly instead of launching Kino first and picking them inside the app), integrate the AppImage with [AppImageLauncher](https://github.com/TheAssassin/AppImageLauncher).
 
 You can also grab the `.tar.gz` archive from the same release, extract it, and install the binary, desktop entry, and icon into `~/.local`:
 ```bash
-tar -xzf Kino-0.1.5-linux-x86_64.tar.gz
-cd Kino-0.1.5
+tar -xzf Kino-0.1.6-linux-x86_64.tar.gz
+cd Kino-0.1.6
 sh packaging/linux/install.sh ./kino
 ```
 

@@ -481,40 +481,40 @@
   // --------------------------------------------------------------------------
   var RELEASE_API = 'https://api.github.com/repos/PacostaStich/kino/releases/latest';
   var releaseData = {
-    version: '0.1.5',
+    version: '0.1.6',
     assets: {
       win: {
         label: 'Download for Windows',
         shortPlatform: 'Windows x64',
         others: 'macOS & Linux available',
-        file: 'Kino-0.1.5-setup.exe',
+        file: 'Kino-0.1.6-setup.exe',
         size: '36.8 MB',
-        url: 'https://github.com/PacostaStich/kino/releases/download/v0.1.5/Kino-0.1.5-setup.exe'
+        url: 'https://github.com/PacostaStich/kino/releases/download/v0.1.6/Kino-0.1.6-setup.exe'
       },
       mac: {
         label: 'Download for macOS',
         shortPlatform: 'macOS Apple Silicon',
         others: 'Windows & Linux available',
-        file: 'Kino-0.1.5-macos-arm64.dmg',
+        file: 'Kino-0.1.6-macos-arm64.dmg',
         size: '18.4 MB',
-        url: 'https://github.com/PacostaStich/kino/releases/download/v0.1.5/Kino-0.1.5-macos-arm64.dmg'
+        url: 'https://github.com/PacostaStich/kino/releases/download/v0.1.6/Kino-0.1.6-macos-arm64.dmg'
       },
       linux: {
         label: 'Download for Linux',
         shortPlatform: 'Linux x86_64',
         others: 'Windows & macOS available',
-        file: 'Kino-0.1.5-linux-x86_64.tar.gz',
+        file: 'Kino-0.1.6-linux-x86_64.tar.gz',
         size: '4.4 MB',
-        url: 'https://github.com/PacostaStich/kino/releases/download/v0.1.5/Kino-0.1.5-linux-x86_64.tar.gz'
+        url: 'https://github.com/PacostaStich/kino/releases/download/v0.1.6/Kino-0.1.6-linux-x86_64.tar.gz'
       },
       linuxAppImage: {
         available: true,
         label: 'Download AppImage',
         shortPlatform: 'Linux x86_64 AppImage',
         others: 'Windows & macOS available',
-        file: 'Kino-0.1.5-x86_64.AppImage',
+        file: 'Kino-0.1.6-x86_64.AppImage',
         size: 'Portable',
-        url: 'https://github.com/PacostaStich/kino/releases/download/v0.1.5/Kino-0.1.5-x86_64.AppImage'
+        url: 'https://github.com/PacostaStich/kino/releases/download/v0.1.6/Kino-0.1.6-x86_64.AppImage'
       }
     }
   };
@@ -686,7 +686,7 @@
           renderDownloads();
         }
       })
-      .catch(function () { /* keep static v0.1.5 fallback */ });
+      .catch(function () { /* keep static v0.1.6 fallback */ });
   }
 
   Array.prototype.slice.call(document.querySelectorAll('.copy-btn')).forEach(function (btn) {
