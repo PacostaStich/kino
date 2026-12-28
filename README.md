@@ -188,6 +188,16 @@ Kino stores preferences as a JSON file at:
 
 See [SECURITY.md](SECURITY.md) for supported versions and how to report a vulnerability.
 
+## Contributors
+
+Thanks to everyone who has helped improve Kino.
+
+<a href="https://github.com/PacostaStich/kino/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=PacostaStich/kino" alt="Kino contributors" />
+</a>
+
+Want to contribute? You can open an [issue](https://github.com/PacostaStich/kino/issues) to report a bug or suggest a feature, or submit a pull request.
+
 ## License
 
 Released under the [MIT License](LICENSE), © 2026 [PacostaStich](https://github.com/PacostaStich).
