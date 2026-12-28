@@ -23,7 +23,7 @@ jobs:
           - os: ubuntu-22.04
             name: Linux (x86_64)
             platform: linux
-          - os: macos-latest
+          - os: macos-15
             name: macOS (arm64)
             platform: macos
           - os: windows-latest

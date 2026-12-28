@@ -33,7 +33,7 @@ jobs:
         include:
           - os: ubuntu-latest
             name: Linux
-          - os: macos-latest
+          - os: macos-15
             name: macOS
           - os: windows-latest
             name: Windows
