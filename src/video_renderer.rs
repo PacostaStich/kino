@@ -2544,6 +2544,12 @@ mod windows_gpu_tests {
             &rgba[mid..mid + 4]
         );
 
+        if gl.version().major < 3 {
+            // Headless / software GL 1.1 runner (e.g. GitHub Actions Windows VM)
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
         // Offscreen FBO for OpenGL verification
         let fbo_w = 64i32;
         let fbo_h = 64i32;
