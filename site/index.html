@@ -105,7 +105,7 @@
             </div>
             <div class="spec-ledger__row">
               <dt>Decoding</dt>
-              <dd>Direct FFmpeg integration with hardware decoding on Windows, macOS, and Linux, zero-copy GPU rendering on macOS and Linux when supported, and automatic software fallback.</dd>
+              <dd>Direct FFmpeg integration with hardware decoding and direct GPU rendering on Windows, macOS, and Linux when supported, with automatic fallback when needed.</dd>
             </div>
             <div class="spec-ledger__row">
               <dt>Window chrome</dt>
@@ -566,11 +566,11 @@ bash packaging/linux/appimage.sh</code></pre>
         <aside class="install__limits" aria-labelledby="limits-heading" data-sc-in data-sc-stagger="90">
           <h3 class="install__limits-title" id="limits-heading">Known limitations</h3>
           <p class="sc-body">
-            Kino 0.1.5 is an early release with two current limits:
+            Kino handles hardware playback automatically, with two practical fallbacks:
           </p>
           <ul class="limits-list" data-sc-in data-sc-stagger="95">
             <li>
-              <strong>Windows uses memory transfer for hardware-decoded video.</strong> Direct GPU rendering is enabled on macOS and Linux (with automatic fallback when unsupported). On Windows, frames pass through memory first for driver stability.
+              <strong>Automatic memory-transfer fallback.</strong> Direct GPU rendering runs on Windows, macOS, and Linux when supported, and falls back to memory transfer if the graphics driver does not support it or the video exceeds the GPU size limit. On Windows, hardware decoding activates above 1440p to keep memory usage low on smaller videos.
             </li>
             <li>
               <strong>Software fallback on older hardware.</strong> Hardware decoding runs on Windows, macOS, and Linux, and drops back to software automatically if your GPU or driver does not support a file.

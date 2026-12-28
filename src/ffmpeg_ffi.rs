@@ -187,11 +187,38 @@ extern "C" {
 
     fn kino_video_close(ctx: *mut c_void);
 
+    #[allow(dead_code)]
     fn kino_gpu_pool_lock(p: *mut c_void);
+    #[allow(dead_code)]
     fn kino_gpu_pool_unlock(p: *mut c_void);
     fn kino_gpu_pool_release(p: *mut c_void);
     fn kino_gpu_pool_device(p: *mut c_void) -> *mut c_void;
     fn kino_gpu_pool_texture(p: *mut c_void, slot: c_int) -> *mut c_void;
+    #[cfg(target_os = "windows")]
+    fn kino_gpu_pool_adapter_luid(p: *mut c_void) -> i64;
+    #[cfg(target_os = "windows")]
+    fn kino_win_interop_create(adapter_luid: i64) -> *mut c_void;
+    #[cfg(target_os = "windows")]
+    fn kino_win_interop_destroy(w: *mut c_void);
+    #[cfg(target_os = "windows")]
+    fn kino_win_interop_release_slots(w: *mut c_void);
+    #[cfg(target_os = "windows")]
+    fn kino_win_interop_device(w: *mut c_void) -> *mut c_void;
+    #[cfg(target_os = "windows")]
+    fn kino_win_interop_luid(w: *mut c_void) -> i64;
+    #[cfg(target_os = "windows")]
+    fn kino_win_interop_output_texture(w: *mut c_void) -> *mut c_void;
+    #[cfg(target_os = "windows")]
+    fn kino_win_interop_needs_resize(
+        w: *mut c_void,
+        pool: *mut c_void,
+        out_w: *mut c_int,
+        out_h: *mut c_int,
+    ) -> c_int;
+    #[cfg(target_os = "windows")]
+    fn kino_win_interop_ensure_output(w: *mut c_void, out_w: c_int, out_h: c_int) -> c_int;
+    #[cfg(target_os = "windows")]
+    fn kino_win_interop_convert(w: *mut c_void, pool: *mut c_void, slot: c_int) -> c_int;
     fn kino_gpu_pool_get_macos_surface(
         p: *mut c_void,
         slot: c_int,
@@ -630,6 +657,7 @@ pub struct GpuPool {
 unsafe impl Send for GpuPool {}
 unsafe impl Sync for GpuPool {}
 
+#[allow(dead_code)]
 pub struct GpuPoolGuard<'a>(&'a GpuPool);
 
 impl Drop for GpuPoolGuard<'_> {
@@ -641,6 +669,7 @@ impl Drop for GpuPoolGuard<'_> {
 }
 
 impl GpuPool {
+    #[allow(dead_code)]
     pub fn lock(&self) -> GpuPoolGuard<'_> {
         if !self.ptr.is_null() {
             unsafe { kino_gpu_pool_lock(self.ptr) };
@@ -664,6 +693,16 @@ impl GpuPool {
     #[allow(dead_code)]
     pub fn d3d_texture(&self, slot: usize) -> *mut c_void {
         unsafe { kino_gpu_pool_texture(self.ptr, slot as c_int) }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn adapter_luid(&self) -> i64 {
+        unsafe { kino_gpu_pool_adapter_luid(self.ptr) }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn raw_ptr(&self) -> *mut c_void {
+        self.ptr
     }
 
     #[allow(dead_code)]
@@ -693,6 +732,77 @@ impl Drop for GpuPool {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe { kino_gpu_pool_release(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Renderer D3D11 puro-3D isolato sul thread OpenGL per convertire i frame NV12/P010
+/// condivisi dal decoder D3D11VA in una singola texture RGBA8 registrabile via WGL.
+#[cfg(target_os = "windows")]
+pub struct WinInterop {
+    ptr: *mut c_void,
+}
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for WinInterop {}
+
+#[cfg(target_os = "windows")]
+impl WinInterop {
+    pub fn create(adapter_luid: i64) -> Option<Self> {
+        let ptr = unsafe { kino_win_interop_create(adapter_luid) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr })
+        }
+    }
+
+    pub fn device(&self) -> *mut c_void {
+        unsafe { kino_win_interop_device(self.ptr) }
+    }
+
+    pub fn adapter_luid(&self) -> i64 {
+        unsafe { kino_win_interop_luid(self.ptr) }
+    }
+
+    pub fn output_texture(&self) -> *mut c_void {
+        unsafe { kino_win_interop_output_texture(self.ptr) }
+    }
+
+    pub fn needs_resize(&self, pool: &GpuPool) -> Option<(i32, i32, bool)> {
+        let mut out_w: c_int = 0;
+        let mut out_h: c_int = 0;
+        let rc = unsafe {
+            kino_win_interop_needs_resize(self.ptr, pool.raw_ptr(), &mut out_w, &mut out_h)
+        };
+        if rc < 0 {
+            None
+        } else {
+            Some((out_w, out_h, rc != 0))
+        }
+    }
+
+    pub fn ensure_output(&mut self, out_w: i32, out_h: i32) -> bool {
+        unsafe { kino_win_interop_ensure_output(self.ptr, out_w as c_int, out_h as c_int) == 0 }
+    }
+
+    pub fn convert(&mut self, pool: &GpuPool, slot: usize) -> bool {
+        unsafe { kino_win_interop_convert(self.ptr, pool.raw_ptr(), slot as c_int) == 0 }
+    }
+
+    pub fn release_slots(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { kino_win_interop_release_slots(self.ptr) };
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WinInterop {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { kino_win_interop_destroy(self.ptr) };
             self.ptr = std::ptr::null_mut();
         }
     }

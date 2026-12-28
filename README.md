@@ -43,7 +43,7 @@ Kino is a native desktop player written in Rust for local video and audio files.
 
 - Plays local video and audio files in a single dark, frameless window with no extra helper programs launched in the background, keeping startup quick and memory usage low.
 - Handles common formats through FFmpeg, including MP4, MKV, WebM, AVI, MOV, MP3, FLAC, and WAV, at native resolution (1440p, 4K, and ultrawide).
-- Uses hardware video decoding on Windows, macOS, and Linux (rendering directly on the graphics card on macOS and Linux when the driver supports it), falls back automatically when needed, and lets you turn it on or off under **Settings → Playback**.
+- Uses hardware video decoding and direct graphics-card rendering on Windows, macOS, and Linux when supported by the graphics driver, falls back automatically when needed, and lets you turn it on or off under **Settings → Playback**.
 - Hover over the progress bar to preview a frame from that timestamp without interrupting playback.
 - Reads embedded chapters and shows them in the **Chapters** menu, with **Prev** / **Next** buttons and `[` / `]` shortcuts to jump between sections.
 - Lets you adjust **Brightness** (`-50%` to `+50%`), **Contrast** (`50%` to `150%`), and **Aspect ratio** (`Auto`, `16:9`, `4:3`, `21:9`, `1:1`, or `Stretch`) from the picture menu, and respects the display aspect ratio stored in the file.
@@ -182,7 +182,7 @@ Kino stores preferences as a JSON file at:
 
 ## Known Limitations
 
-- Direct GPU video rendering is enabled on macOS and Linux (falling back to memory transfer if the graphics driver does not support it or the video exceeds the GPU limit). On Windows, hardware-decoded frames pass through memory before display for driver stability.
+- Direct GPU video rendering falls back automatically to memory transfer if your graphics driver does not support it or if a video exceeds your graphics card's size limit. On Windows, hardware decoding activates automatically for videos above 1440p (such as 4K) to keep memory usage low on smaller files.
 
 ## Security
 

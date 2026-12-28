@@ -3,6 +3,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_1.h>
+#include <dxgi1_2.h>
 #else
 #include <pthread.h>
 #endif
@@ -48,14 +50,26 @@ typedef SRWLOCK KinoMutex;
 #define kino_mutex_unlock(m) ReleaseSRWLockExclusive(m)
 #define kino_mutex_destroy(m) ((void)(m))
 
-static const GUID KINO_IID_ID3D11VideoDevice = {
-    0x10EC4D5B, 0x975A, 0x4689, { 0xB9, 0xE4, 0xD0, 0xAA, 0xC3, 0x0F, 0xE3, 0x33 }
-};
-static const GUID KINO_IID_ID3D11VideoContext = {
-    0x61F21C45, 0x3C0E, 0x4a74, { 0x9C, 0xEA, 0x67, 0x10, 0x0D, 0x9A, 0xD5, 0xE4 }
-};
 static const GUID KINO_IID_ID3D10Multithread = {
     0x9B7E4E00, 0x342C, 0x4106, { 0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89, 0xF0 }
+};
+static const GUID KINO_IID_ID3D11Device1 = {
+    0xa04bfb29, 0x08ef, 0x43d6, { 0xa4, 0x9c, 0xa9, 0xbd, 0xbd, 0xcb, 0xe6, 0x86 }
+};
+static const GUID KINO_IID_ID3D11Texture2D = {
+    0x6f15aaf2, 0xd208, 0x4e89, { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c }
+};
+static const GUID KINO_IID_IDXGIResource1 = {
+    0x30961379, 0x4609, 0x4a41, { 0x99, 0x8e, 0x54, 0xfe, 0x56, 0x7e, 0xe0, 0xc1 }
+};
+static const GUID KINO_IID_IDXGIKeyedMutex = {
+    0x9d8e1289, 0xd7b3, 0x465f, { 0x81, 0x26, 0x25, 0x0e, 0x34, 0x9a, 0xf8, 0x5d }
+};
+static const GUID KINO_IID_IDXGIDevice = {
+    0x54ec77fa, 0x1377, 0x44e6, { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c }
+};
+static const GUID KINO_IID_IDXGIFactory1 = {
+    0x770aae78, 0xf26f, 0x4dba, { 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87 }
 };
 
 typedef struct KinoID3D10Multithread KinoID3D10Multithread;
@@ -748,43 +762,190 @@ static int kino_demuxer_read_packet(KinoDemuxer *d, int is_video, AVPacket *out_
 /* ==================== ZERO-COPY D3D11 GPU POOL (Windows) ==================== */
 
 #ifdef _WIN32
+/* Precompiled vs_4_0 fullscreen triangle shader (compiled with fxc /O3 /Qstrip_reflect /Qstrip_debug /Qstrip_priv). */
+static const uint8_t KINO_D3D11_VS_BC[] = {
+     68,  88,  66,  67,  96,  62, 222, 220,  25,  50,   8, 102,  56, 234,  16,  73,
+     86, 158, 198, 183,   1,   0,   0,   0, 252,   1,   0,   0,   3,   0,   0,   0,
+     44,   0,   0,   0,  96,   0,   0,   0, 184,   0,   0,   0,  73,  83,  71,  78,
+     44,   0,   0,   0,   1,   0,   0,   0,   8,   0,   0,   0,  32,   0,   0,   0,
+      0,   0,   0,   0,   6,   0,   0,   0,   1,   0,   0,   0,   0,   0,   0,   0,
+      1,   1,   0,   0,  83,  86,  95,  86, 101, 114, 116, 101, 120,  73,  68,   0,
+     79,  83,  71,  78,  80,   0,   0,   0,   2,   0,   0,   0,   8,   0,   0,   0,
+     56,   0,   0,   0,   0,   0,   0,   0,   1,   0,   0,   0,   3,   0,   0,   0,
+      0,   0,   0,   0,  15,   0,   0,   0,  68,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   3,   0,   0,   0,   1,   0,   0,   0,   3,  12,   0,   0,
+     83,  86,  95,  80, 111, 115, 105, 116, 105, 111, 110,   0,  84,  69,  88,  67,
+     79,  79,  82,  68,   0, 171, 171, 171,  83,  72,  68,  82,  60,   1,   0,   0,
+     64,   0,   1,   0,  79,   0,   0,   0,  96,   0,   0,   4,  18,  16,  16,   0,
+      0,   0,   0,   0,   6,   0,   0,   0, 103,   0,   0,   4, 242,  32,  16,   0,
+      0,   0,   0,   0,   1,   0,   0,   0, 101,   0,   0,   3,  50,  32,  16,   0,
+      1,   0,   0,   0, 104,   0,   0,   2,   1,   0,   0,   0,  41,   0,   0,   7,
+     18,   0,  16,   0,   0,   0,   0,   0,  10,  16,  16,   0,   0,   0,   0,   0,
+      1,  64,   0,   0,   1,   0,   0,   0,   1,   0,   0,   7,  18,   0,  16,   0,
+      0,   0,   0,   0,  10,   0,  16,   0,   0,   0,   0,   0,   1,  64,   0,   0,
+      2,   0,   0,   0,  86,   0,   0,   5,  18,   0,  16,   0,   0,   0,   0,   0,
+     10,   0,  16,   0,   0,   0,   0,   0,  50,   0,   0,   9,  18,  32,  16,   0,
+      0,   0,   0,   0,  10,   0,  16,   0,   0,   0,   0,   0,   1,  64,   0,   0,
+      0,   0,   0,  64,   1,  64,   0,   0,   0,   0, 128, 191,   1,   0,   0,   7,
+     66,   0,  16,   0,   0,   0,   0,   0,  10,  16,  16,   0,   0,   0,   0,   0,
+      1,  64,   0,   0,   2,   0,   0,   0,  86,   0,   0,   5,  34,   0,  16,   0,
+      0,   0,   0,   0,  42,   0,  16,   0,   0,   0,   0,   0,  50,   0,   0,  10,
+     34,  32,  16,   0,   0,   0,   0,   0,  26,   0,  16, 128,  65,   0,   0,   0,
+      0,   0,   0,   0,   1,  64,   0,   0,   0,   0,   0,  64,   1,  64,   0,   0,
+      0,   0, 128,  63,  54,   0,   0,   5,  50,  32,  16,   0,   1,   0,   0,   0,
+     70,   0,  16,   0,   0,   0,   0,   0,  54,   0,   0,   8, 194,  32,  16,   0,
+      0,   0,   0,   0,   2,  64,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0, 128,  63,  62,   0,   0,   1
+};
+
+/* Precompiled ps_4_0 NV12/P010 -> RGBA8 shader with sub-pixel crop clamp, scaling, range, and color matrix. */
+static const uint8_t KINO_D3D11_PS_BC[] = {
+     68,  88,  66,  67, 193,  51,  49, 168, 164,  63, 240,  77,  81,  79, 252, 165,
+     69, 241,  47, 200,   1,   0,   0,   0, 220,   3,   0,   0,   3,   0,   0,   0,
+     44,   0,   0,   0, 132,   0,   0,   0, 184,   0,   0,   0,  73,  83,  71,  78,
+     80,   0,   0,   0,   2,   0,   0,   0,   8,   0,   0,   0,  56,   0,   0,   0,
+      0,   0,   0,   0,   1,   0,   0,   0,   3,   0,   0,   0,   0,   0,   0,   0,
+     15,   0,   0,   0,  68,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      3,   0,   0,   0,   1,   0,   0,   0,   3,   3,   0,   0,  83,  86,  95,  80,
+    111, 115, 105, 116, 105, 111, 110,   0,  84,  69,  88,  67,  79,  79,  82,  68,
+      0, 171, 171, 171,  79,  83,  71,  78,  44,   0,   0,   0,   1,   0,   0,   0,
+      8,   0,   0,   0,  32,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      3,   0,   0,   0,   0,   0,   0,   0,  15,   0,   0,   0,  83,  86,  95,  84,
+     97, 114, 103, 101, 116,   0, 171, 171,  83,  72,  68,  82,  28,   3,   0,   0,
+     64,   0,   0,   0, 199,   0,   0,   0,  89,   0,   0,   4,  70, 142,  32,   0,
+      0,   0,   0,   0,   7,   0,   0,   0,  90,   0,   0,   3,   0,  96,  16,   0,
+      0,   0,   0,   0,  88,  24,   0,   4,   0, 112,  16,   0,   0,   0,   0,   0,
+     85,  85,   0,   0,  88,  24,   0,   4,   0, 112,  16,   0,   1,   0,   0,   0,
+     85,  85,   0,   0,  98,  16,   0,   3,  50,  16,  16,   0,   1,   0,   0,   0,
+    101,   0,   0,   3, 242,  32,  16,   0,   0,   0,   0,   0, 104,   0,   0,   2,
+      2,   0,   0,   0,  56,   0,   0,   8,  50,   0,  16,   0,   0,   0,   0,   0,
+     70,  16,  16,   0,   1,   0,   0,   0,  70, 128,  32,   0,   0,   0,   0,   0,
+      2,   0,   0,   0,  52,   0,   0,   8, 194,   0,  16,   0,   0,   0,   0,   0,
+      6,   4,  16,   0,   0,   0,   0,   0,   6, 132,  32,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,  52,   0,   0,   8,  50,   0,  16,   0,   0,   0,   0,   0,
+     70,   0,  16,   0,   0,   0,   0,   0,  70, 128,  32,   0,   0,   0,   0,   0,
+      1,   0,   0,   0,  51,   0,   0,   8,  50,   0,  16,   0,   0,   0,   0,   0,
+     70,   0,  16,   0,   0,   0,   0,   0, 230, 138,  32,   0,   0,   0,   0,   0,
+      1,   0,   0,   0,  69,   0,   0,   9, 242,   0,  16,   0,   1,   0,   0,   0,
+     70,   0,  16,   0,   0,   0,   0,   0,  70, 126,  16,   0,   1,   0,   0,   0,
+      0,  96,  16,   0,   0,   0,   0,   0,   0,   0,   0,   9,  50,   0,  16,   0,
+      0,   0,   0,   0,  70,   0,  16,   0,   1,   0,   0,   0, 166, 138,  32, 128,
+     65,   0,   0,   0,   0,   0,   0,   0,   3,   0,   0,   0,  56,   0,   0,   8,
+     50,   0,  16,   0,   0,   0,   0,   0,  70,   0,  16,   0,   0,   0,   0,   0,
+    246, 143,  32,   0,   0,   0,   0,   0,   3,   0,   0,   0,  51,   0,   0,   8,
+    194,   0,  16,   0,   0,   0,   0,   0, 166,  14,  16,   0,   0,   0,   0,   0,
+    166, 142,  32,   0,   0,   0,   0,   0,   0,   0,   0,   0,  69,   0,   0,   9,
+    242,   0,  16,   0,   1,   0,   0,   0, 230,  10,  16,   0,   0,   0,   0,   0,
+     70, 126,  16,   0,   0,   0,   0,   0,   0,  96,  16,   0,   0,   0,   0,   0,
+      0,   0,   0,   9,  66,   0,  16,   0,   0,   0,   0,   0,  10,   0,  16,   0,
+      1,   0,   0,   0,  10, 128,  32, 128,  65,   0,   0,   0,   0,   0,   0,   0,
+      3,   0,   0,   0,  56,   0,   0,   8, 130,   0,  16,   0,   0,   0,   0,   0,
+     10,   0,  16,   0,   0,   0,   0,   0,  26, 128,  32,   0,   0,   0,   0,   0,
+      4,   0,   0,   0,  50,   0,   0,  10, 130,   0,  16,   0,   0,   0,   0,   0,
+     42,   0,  16,   0,   0,   0,   0,   0,  26, 128,  32,   0,   0,   0,   0,   0,
+      3,   0,   0,   0,  58,   0,  16,   0,   0,   0,   0,   0,  50,  32,   0,  10,
+     18,  32,  16,   0,   0,   0,   0,   0,  42, 128,  32,   0,   0,   0,   0,   0,
+      4,   0,   0,   0,  26,   0,  16,   0,   0,   0,   0,   0,  58,   0,  16,   0,
+      0,   0,   0,   0,  56,   0,   0,   8, 130,   0,  16,   0,   0,   0,   0,   0,
+     10,   0,  16,   0,   0,   0,   0,   0,  26, 128,  32,   0,   0,   0,   0,   0,
+      5,   0,   0,   0,  50,   0,   0,  10, 130,   0,  16,   0,   0,   0,   0,   0,
+     42,   0,  16,   0,   0,   0,   0,   0,  26, 128,  32,   0,   0,   0,   0,   0,
+      3,   0,   0,   0,  58,   0,  16,   0,   0,   0,   0,   0,  50,  32,   0,  10,
+     34,  32,  16,   0,   0,   0,   0,   0,  42, 128,  32,   0,   0,   0,   0,   0,
+      5,   0,   0,   0,  26,   0,  16,   0,   0,   0,   0,   0,  58,   0,  16,   0,
+      0,   0,   0,   0,  56,   0,   0,   8,  18,   0,  16,   0,   0,   0,   0,   0,
+     10,   0,  16,   0,   0,   0,   0,   0,  26, 128,  32,   0,   0,   0,   0,   0,
+      6,   0,   0,   0,  50,   0,   0,  10,  18,   0,  16,   0,   0,   0,   0,   0,
+     42,   0,  16,   0,   0,   0,   0,   0,  26, 128,  32,   0,   0,   0,   0,   0,
+      3,   0,   0,   0,  10,   0,  16,   0,   0,   0,   0,   0,  50,  32,   0,  10,
+     66,  32,  16,   0,   0,   0,   0,   0,  42, 128,  32,   0,   0,   0,   0,   0,
+      6,   0,   0,   0,  26,   0,  16,   0,   0,   0,   0,   0,  10,   0,  16,   0,
+      0,   0,   0,   0,  54,   0,   0,   5, 130,  32,  16,   0,   0,   0,   0,   0,
+      1,  64,   0,   0,   0,   0, 128,  63,  62,   0,   0,   1
+};
+
+typedef HRESULT (WINAPI *KinoFnD3D11CreateDevice)(
+    IDXGIAdapter *pAdapter,
+    D3D_DRIVER_TYPE DriverType,
+    HMODULE Software,
+    UINT Flags,
+    const D3D_FEATURE_LEVEL *pFeatureLevels,
+    UINT FeatureLevels,
+    UINT SDKVersion,
+    ID3D11Device **ppDevice,
+    D3D_FEATURE_LEVEL *pFeatureLevel,
+    ID3D11DeviceContext **ppImmediateContext
+);
+typedef HRESULT (WINAPI *KinoFnCreateDXGIFactory1)(const GUID *riid, void **ppFactory);
+
+static volatile LONG g_kino_win_pool_seq = 0;
+
+static int64_t kino_pack_luid(LUID luid) {
+    return (int64_t)(((uint64_t)(uint32_t)luid.HighPart << 32) | (uint32_t)luid.LowPart);
+}
+
+static int64_t kino_query_device_luid(ID3D11Device *dev) {
+    if (!dev) return 0;
+    IDXGIDevice *dxgi_dev = NULL;
+    if (FAILED(ID3D11Device_QueryInterface(dev, &KINO_IID_IDXGIDevice, (void **)&dxgi_dev)) || !dxgi_dev) {
+        return 0;
+    }
+    IDXGIAdapter *adapter = NULL;
+    int64_t packed = 0;
+    if (SUCCEEDED(IDXGIDevice_GetAdapter(dxgi_dev, &adapter)) && adapter) {
+        DXGI_ADAPTER_DESC desc;
+        memset(&desc, 0, sizeof(desc));
+        if (SUCCEEDED(IDXGIAdapter_GetDesc(adapter, &desc))) {
+            packed = kino_pack_luid(desc.AdapterLuid);
+        }
+        IDXGIAdapter_Release(adapter);
+    }
+    IDXGIDevice_Release(dxgi_dev);
+    return packed;
+}
+
 typedef struct {
     AVBufferRef *hw_device_ctx;
     ID3D11Device *device;
     ID3D11DeviceContext *ctx;
-    ID3D11VideoDevice *video_dev;
-    ID3D11VideoContext *video_ctx;
-    ID3D11VideoProcessorEnumerator *vp_enum;
-    ID3D11VideoProcessor *vp;
-    ID3D11Texture2D *rgba_tex[KINO_GPU_SLOTS];
-    ID3D11VideoProcessorOutputView *out_view[KINO_GPU_SLOTS];
-    int src_w;
-    int src_h;
+    uint64_t pool_id;
+    int64_t adapter_luid;
     int out_w;
     int out_h;
+
+    ID3D11Texture2D *slot_tex[KINO_GPU_SLOTS];
+    IDXGIKeyedMutex *slot_km[KINO_GPU_SLOTS];
+    HANDLE slot_handle[KINO_GPU_SLOTS];
+    UINT slot_tex_w[KINO_GPU_SLOTS];
+    UINT slot_tex_h[KINO_GPU_SLOTS];
+    DXGI_FORMAT slot_fmt[KINO_GPU_SLOTS];
+    uint64_t slot_gen[KINO_GPU_SLOTS];
+    uint64_t slot_seq[KINO_GPU_SLOTS];
+    int slot_vis_w[KINO_GPU_SLOTS];
+    int slot_vis_h[KINO_GPU_SLOTS];
+    int slot_full_range[KINO_GPU_SLOTS];
+    int slot_colorspace[KINO_GPU_SLOTS];
+
     int refcount;
     KinoMutex lock;
 } KinoGpuPool;
 
-static void kino_gpu_pool_release_views(KinoGpuPool *p) {
-    for (int i = 0; i < KINO_GPU_SLOTS; i++) {
-        if (p->out_view[i]) {
-            ID3D11VideoProcessorOutputView_Release(p->out_view[i]);
-            p->out_view[i] = NULL;
-        }
-        if (p->rgba_tex[i]) {
-            ID3D11Texture2D_Release(p->rgba_tex[i]);
-            p->rgba_tex[i] = NULL;
-        }
+static void kino_gpu_pool_release_slot(KinoGpuPool *p, int i) {
+    if (p->slot_handle[i]) {
+        CloseHandle(p->slot_handle[i]);
+        p->slot_handle[i] = NULL;
     }
-    if (p->vp) {
-        ID3D11VideoProcessor_Release(p->vp);
-        p->vp = NULL;
+    if (p->slot_km[i]) {
+        IDXGIKeyedMutex_Release(p->slot_km[i]);
+        p->slot_km[i] = NULL;
     }
-    if (p->vp_enum) {
-        ID3D11VideoProcessorEnumerator_Release(p->vp_enum);
-        p->vp_enum = NULL;
+    if (p->slot_tex[i]) {
+        ID3D11Texture2D_Release(p->slot_tex[i]);
+        p->slot_tex[i] = NULL;
     }
+    p->slot_tex_w[i] = 0;
+    p->slot_tex_h[i] = 0;
+    p->slot_fmt[i] = DXGI_FORMAT_UNKNOWN;
 }
 
 static KinoGpuPool *kino_gpu_pool_create(AVBufferRef *hw_device_ctx, int out_w, int out_h) {
@@ -796,8 +957,14 @@ static KinoGpuPool *kino_gpu_pool_create(AVBufferRef *hw_device_ctx, int out_w, 
     KinoGpuPool *p = (KinoGpuPool *)calloc(1, sizeof(KinoGpuPool));
     if (!p) return NULL;
     p->hw_device_ctx = av_buffer_ref(hw_device_ctx);
+    if (!p->hw_device_ctx) {
+        free(p);
+        return NULL;
+    }
     p->device = d3d_ctx->device;
     p->ctx = d3d_ctx->device_context;
+    p->pool_id = (uint64_t)(uint32_t)InterlockedIncrement(&g_kino_win_pool_seq);
+    p->adapter_luid = kino_query_device_luid(p->device);
     p->out_w = out_w;
     p->out_h = out_h;
     p->refcount = 1;
@@ -808,150 +975,143 @@ static KinoGpuPool *kino_gpu_pool_create(AVBufferRef *hw_device_ctx, int out_w, 
         mt->lpVtbl->SetMultithreadProtected(mt, TRUE);
         mt->lpVtbl->Release(mt);
     }
-
-    HRESULT hr = ID3D11Device_QueryInterface(p->device, &KINO_IID_ID3D11VideoDevice, (void **)&p->video_dev);
-    if (FAILED(hr) || !p->video_dev) goto fail;
-
-    hr = ID3D11DeviceContext_QueryInterface(p->ctx, &KINO_IID_ID3D11VideoContext, (void **)&p->video_ctx);
-    if (FAILED(hr) || !p->video_ctx) goto fail;
-
-    D3D11_TEXTURE2D_DESC td;
-    memset(&td, 0, sizeof(td));
-    td.Width = (UINT)out_w;
-    td.Height = (UINT)out_h;
-    td.MipLevels = 1;
-    td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_DEFAULT;
-    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-
-    for (int i = 0; i < KINO_GPU_SLOTS; i++) {
-        hr = ID3D11Device_CreateTexture2D(p->device, &td, NULL, &p->rgba_tex[i]);
-        if (FAILED(hr) || !p->rgba_tex[i]) goto fail;
-    }
     return p;
-
-fail:
-    kino_gpu_pool_release_views(p);
-    if (p->video_ctx) ID3D11VideoContext_Release(p->video_ctx);
-    if (p->video_dev) ID3D11VideoDevice_Release(p->video_dev);
-    if (p->hw_device_ctx) av_buffer_unref(&p->hw_device_ctx);
-    kino_mutex_destroy(&p->lock);
-    free(p);
-    return NULL;
 }
 
-static int kino_gpu_pool_ensure_vp(KinoGpuPool *p, int src_w, int src_h) {
-    if (p->vp && p->src_w == src_w && p->src_h == src_h) return 0;
-
-    for (int i = 0; i < KINO_GPU_SLOTS; i++) {
-        if (p->out_view[i]) {
-            ID3D11VideoProcessorOutputView_Release(p->out_view[i]);
-            p->out_view[i] = NULL;
-        }
-    }
-    if (p->vp) {
-        ID3D11VideoProcessor_Release(p->vp);
-        p->vp = NULL;
-    }
-    if (p->vp_enum) {
-        ID3D11VideoProcessorEnumerator_Release(p->vp_enum);
-        p->vp_enum = NULL;
-    }
-
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc;
-    memset(&desc, 0, sizeof(desc));
-    desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-    desc.InputWidth = (UINT)src_w;
-    desc.InputHeight = (UINT)src_h;
-    desc.OutputWidth = (UINT)p->out_w;
-    desc.OutputHeight = (UINT)p->out_h;
-    desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
-
-    HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorEnumerator(p->video_dev, &desc, &p->vp_enum);
-    if (FAILED(hr) || !p->vp_enum) return -1;
-
-    hr = ID3D11VideoDevice_CreateVideoProcessor(p->video_dev, p->vp_enum, 0, &p->vp);
-    if (FAILED(hr) || !p->vp) return -1;
-
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd;
-    memset(&ovd, 0, sizeof(ovd));
-    ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-    ovd.Texture2D.MipSlice = 0;
-
-    for (int i = 0; i < KINO_GPU_SLOTS; i++) {
-        hr = ID3D11VideoDevice_CreateVideoProcessorOutputView(
-            p->video_dev,
-            (ID3D11Resource *)p->rgba_tex[i],
-            p->vp_enum,
-            &ovd,
-            &p->out_view[i]
-        );
-        if (FAILED(hr) || !p->out_view[i]) return -1;
-    }
-
-    p->src_w = src_w;
-    p->src_h = src_h;
-    return 0;
+static int kino_classify_colorspace(enum AVColorSpace cs) {
+    if (cs == AVCOL_SPC_BT470BG || cs == AVCOL_SPC_SMPTE170M) return 1; /* BT.601 */
+    if (cs == AVCOL_SPC_BT2020_NCL || cs == AVCOL_SPC_BT2020_CL) return 2; /* BT.2020 */
+    return 0; /* BT.709 default */
 }
 
-static int kino_gpu_pool_blit(KinoGpuPool *p, AVFrame *frame, int slot) {
+/* Copies one decoded D3D11VA texture-array slice (NV12 or P010) on the GPU into a
+ * cross-device shared texture synchronized with IDXGIKeyedMutex (no VideoProcessorBlt). */
+static int kino_gpu_pool_store_win(KinoGpuPool *p, AVFrame *frame, int slot) {
     if (!p || !frame || slot < 0 || slot >= KINO_GPU_SLOTS) return -1;
     ID3D11Texture2D *src_tex = (ID3D11Texture2D *)frame->data[0];
     UINT src_slice = (UINT)(intptr_t)frame->data[1];
-    if (!src_tex) return -1;
+    if (!src_tex || frame->width < 2 || frame->height < 2) return -1;
+
+    D3D11_TEXTURE2D_DESC src_desc;
+    memset(&src_desc, 0, sizeof(src_desc));
+    ID3D11Texture2D_GetDesc(src_tex, &src_desc);
+    if (src_desc.Format != DXGI_FORMAT_NV12 && src_desc.Format != DXGI_FORMAT_P010) {
+        return -1;
+    }
+    if (src_desc.Width < (UINT)frame->width || src_desc.Height < (UINT)frame->height) {
+        return -1;
+    }
+    if (src_slice >= src_desc.ArraySize) {
+        return -1;
+    }
 
     AVHWDeviceContext *dev_ctx = (AVHWDeviceContext *)p->hw_device_ctx->data;
     AVD3D11VADeviceContext *d3d_ctx = (AVD3D11VADeviceContext *)dev_ctx->hwctx;
 
+    int need_alloc = (p->slot_tex[slot] == NULL ||
+                      p->slot_tex_w[slot] != src_desc.Width ||
+                      p->slot_tex_h[slot] != src_desc.Height ||
+                      p->slot_fmt[slot] != src_desc.Format);
+
+    ID3D11Texture2D *new_tex = NULL;
+    IDXGIKeyedMutex *new_km = NULL;
+    HANDLE new_handle = NULL;
+    ID3D11Texture2D *old_tex = NULL;
+    IDXGIKeyedMutex *old_km = NULL;
+    HANDLE old_handle = NULL;
+
     if (d3d_ctx->lock) d3d_ctx->lock(d3d_ctx->lock_ctx);
 
-    int rc = -1;
-    if (kino_gpu_pool_ensure_vp(p, frame->width, frame->height) == 0) {
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd;
-        memset(&ivd, 0, sizeof(ivd));
-        ivd.FourCC = 0;
-        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-        ivd.Texture2D.MipSlice = 0;
-        ivd.Texture2D.ArraySlice = src_slice;
+    if (need_alloc) {
+        D3D11_TEXTURE2D_DESC td;
+        memset(&td, 0, sizeof(td));
+        td.Width = src_desc.Width;
+        td.Height = src_desc.Height;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = src_desc.Format;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
 
-        ID3D11VideoProcessorInputView *in_view = NULL;
-        HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorInputView(
-            p->video_dev,
-            (ID3D11Resource *)src_tex,
-            p->vp_enum,
-            &ivd,
-            &in_view
-        );
-        if (SUCCEEDED(hr) && in_view) {
-            RECT src_rect = { 0, 0, frame->width, frame->height };
-            RECT dst_rect = { 0, 0, p->out_w, p->out_h };
-            ID3D11VideoContext_VideoProcessorSetStreamFrameFormat(
-                p->video_ctx, p->vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE
+        HRESULT hr = ID3D11Device_CreateTexture2D(p->device, &td, NULL, &new_tex);
+        if (FAILED(hr) || !new_tex) {
+            if (d3d_ctx->unlock) d3d_ctx->unlock(d3d_ctx->lock_ctx);
+            return -1;
+        }
+        hr = ID3D11Texture2D_QueryInterface(new_tex, &KINO_IID_IDXGIKeyedMutex, (void **)&new_km);
+        IDXGIResource1 *res1 = NULL;
+        if (SUCCEEDED(hr) && new_km) {
+            hr = ID3D11Texture2D_QueryInterface(new_tex, &KINO_IID_IDXGIResource1, (void **)&res1);
+        }
+        if (SUCCEEDED(hr) && res1) {
+            hr = IDXGIResource1_CreateSharedHandle(
+                res1, NULL, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, NULL, &new_handle
             );
-            ID3D11VideoContext_VideoProcessorSetStreamSourceRect(p->video_ctx, p->vp, 0, TRUE, &src_rect);
-            ID3D11VideoContext_VideoProcessorSetStreamDestRect(p->video_ctx, p->vp, 0, TRUE, &dst_rect);
-            ID3D11VideoContext_VideoProcessorSetOutputTargetRect(p->video_ctx, p->vp, TRUE, &dst_rect);
-
-            D3D11_VIDEO_PROCESSOR_STREAM stream;
-            memset(&stream, 0, sizeof(stream));
-            stream.Enable = TRUE;
-            stream.pInputSurface = in_view;
-
-            hr = ID3D11VideoContext_VideoProcessorBlt(
-                p->video_ctx, p->vp, p->out_view[slot], 0, 1, &stream
-            );
-            ID3D11VideoProcessorInputView_Release(in_view);
-            if (SUCCEEDED(hr)) {
-                ID3D11DeviceContext_Flush(p->ctx);
-                rc = 0;
-            }
+            IDXGIResource1_Release(res1);
+        }
+        if (FAILED(hr) || !new_km || !new_handle) {
+            if (new_handle) CloseHandle(new_handle);
+            if (new_km) IDXGIKeyedMutex_Release(new_km);
+            ID3D11Texture2D_Release(new_tex);
+            if (d3d_ctx->unlock) d3d_ctx->unlock(d3d_ctx->lock_ctx);
+            return -1;
         }
     }
 
+    ID3D11Texture2D *dst_tex = need_alloc ? new_tex : p->slot_tex[slot];
+    IDXGIKeyedMutex *dst_km = need_alloc ? new_km : p->slot_km[slot];
+
+    HRESULT acq_hr = IDXGIKeyedMutex_AcquireSync(dst_km, 0, 500);
+    if (acq_hr != S_OK) {
+        if (d3d_ctx->unlock) d3d_ctx->unlock(d3d_ctx->lock_ctx);
+        if (need_alloc) {
+            CloseHandle(new_handle);
+            IDXGIKeyedMutex_Release(new_km);
+            ID3D11Texture2D_Release(new_tex);
+        }
+        return -1;
+    }
+
+    UINT src_sub = (src_desc.MipLevels > 0) ? (src_slice * src_desc.MipLevels) : src_slice;
+    ID3D11DeviceContext_CopySubresourceRegion(
+        p->ctx,
+        (ID3D11Resource *)dst_tex,
+        0, 0, 0, 0,
+        (ID3D11Resource *)src_tex,
+        src_sub,
+        NULL
+    );
+    ID3D11DeviceContext_Flush(p->ctx);
+    IDXGIKeyedMutex_ReleaseSync(dst_km, 0);
+
     if (d3d_ctx->unlock) d3d_ctx->unlock(d3d_ctx->lock_ctx);
-    return rc;
+
+    kino_mutex_lock(&p->lock);
+    if (need_alloc) {
+        old_tex = p->slot_tex[slot];
+        old_km = p->slot_km[slot];
+        old_handle = p->slot_handle[slot];
+        p->slot_tex[slot] = new_tex;
+        p->slot_km[slot] = new_km;
+        p->slot_handle[slot] = new_handle;
+        p->slot_tex_w[slot] = src_desc.Width;
+        p->slot_tex_h[slot] = src_desc.Height;
+        p->slot_fmt[slot] = src_desc.Format;
+        p->slot_gen[slot]++;
+    }
+    p->slot_vis_w[slot] = frame->width;
+    p->slot_vis_h[slot] = frame->height;
+    p->slot_full_range[slot] = (frame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
+    p->slot_colorspace[slot] = kino_classify_colorspace(frame->colorspace);
+    p->slot_seq[slot]++;
+    kino_mutex_unlock(&p->lock);
+
+    if (old_handle) CloseHandle(old_handle);
+    if (old_km) IDXGIKeyedMutex_Release(old_km);
+    if (old_tex) ID3D11Texture2D_Release(old_tex);
+    return 0;
 }
 
 void kino_gpu_pool_retain(KinoGpuPool *p) {
@@ -962,21 +1122,13 @@ void kino_gpu_pool_retain(KinoGpuPool *p) {
 }
 
 void kino_gpu_pool_lock(KinoGpuPool *p) {
-    if (!p || !p->hw_device_ctx) return;
-    AVHWDeviceContext *dev_ctx = (AVHWDeviceContext *)p->hw_device_ctx->data;
-    AVD3D11VADeviceContext *d3d_ctx = (AVD3D11VADeviceContext *)dev_ctx->hwctx;
-    if (d3d_ctx && d3d_ctx->lock) {
-        d3d_ctx->lock(d3d_ctx->lock_ctx);
-    }
+    if (!p) return;
+    kino_mutex_lock(&p->lock);
 }
 
 void kino_gpu_pool_unlock(KinoGpuPool *p) {
-    if (!p || !p->hw_device_ctx) return;
-    AVHWDeviceContext *dev_ctx = (AVHWDeviceContext *)p->hw_device_ctx->data;
-    AVD3D11VADeviceContext *d3d_ctx = (AVD3D11VADeviceContext *)dev_ctx->hwctx;
-    if (d3d_ctx && d3d_ctx->unlock) {
-        d3d_ctx->unlock(d3d_ctx->lock_ctx);
-    }
+    if (!p) return;
+    kino_mutex_unlock(&p->lock);
 }
 
 void kino_gpu_pool_release(KinoGpuPool *p) {
@@ -998,9 +1150,9 @@ void kino_gpu_pool_release(KinoGpuPool *p) {
     if (p->ctx) {
         ID3D11DeviceContext_Flush(p->ctx);
     }
-    kino_gpu_pool_release_views(p);
-    if (p->video_ctx) ID3D11VideoContext_Release(p->video_ctx);
-    if (p->video_dev) ID3D11VideoDevice_Release(p->video_dev);
+    for (int i = 0; i < KINO_GPU_SLOTS; i++) {
+        kino_gpu_pool_release_slot(p, i);
+    }
     if (d3d_ctx && d3d_ctx->unlock) {
         d3d_ctx->unlock(d3d_ctx->lock_ctx);
     }
@@ -1036,13 +1188,17 @@ typedef struct {
     uint64_t uv_modifier;
 } KinoLinuxDmabufDesc;
 
+int64_t kino_gpu_pool_adapter_luid(KinoGpuPool *p) {
+    return p ? p->adapter_luid : 0;
+}
+
 void *kino_gpu_pool_device(KinoGpuPool *p) {
     return p ? (void *)p->device : NULL;
 }
 
 void *kino_gpu_pool_texture(KinoGpuPool *p, int slot) {
     if (!p || slot < 0 || slot >= KINO_GPU_SLOTS) return NULL;
-    return (void *)p->rgba_tex[slot];
+    return (void *)p->slot_tex[slot];
 }
 
 int kino_gpu_pool_get_macos_surface(KinoGpuPool *p, int slot, KinoMacSurfaceDesc *out) {
@@ -1053,6 +1209,480 @@ int kino_gpu_pool_get_macos_surface(KinoGpuPool *p, int slot, KinoMacSurfaceDesc
 int kino_gpu_pool_get_linux_dmabuf(KinoGpuPool *p, int slot, KinoLinuxDmabufDesc *out) {
     (void)p; (void)slot; (void)out;
     return -1;
+}
+
+/* Dedicated, single-threaded pure-3D D3D11 interop renderer owned by the GL thread.
+ * Opens shared NV12/P010 slot textures from FFmpeg's decoder device and converts them
+ * via HLSL pixel shader into a single RGBA8 texture registered with WGL_NV_DX_interop2. */
+typedef struct {
+    float y_clamp[4];
+    float uv_clamp[4];
+    float scale_uv[4];
+    float yuv_range[4];
+    float coeff_r[4];
+    float coeff_g[4];
+    float coeff_b[4];
+} KinoWinShaderParams;
+
+typedef struct {
+    int64_t adapter_luid;
+    ID3D11Device *device;
+    ID3D11Device1 *dev1;
+    ID3D11DeviceContext *ctx;
+    ID3D11VertexShader *vs;
+    ID3D11PixelShader *ps;
+    ID3D11SamplerState *sampler;
+    ID3D11Buffer *cbuf;
+    ID3D11RasterizerState *rs_state;
+    ID3D11BlendState *blend_state;
+    ID3D11DepthStencilState *ds_state;
+
+    ID3D11Texture2D *out_tex;
+    ID3D11RenderTargetView *out_rtv;
+    int out_w;
+    int out_h;
+
+    ID3D11Texture2D *opened_tex[KINO_GPU_SLOTS];
+    IDXGIKeyedMutex *opened_km[KINO_GPU_SLOTS];
+    ID3D11ShaderResourceView *srv_y[KINO_GPU_SLOTS];
+    ID3D11ShaderResourceView *srv_uv[KINO_GPU_SLOTS];
+    uint64_t cached_pool_id[KINO_GPU_SLOTS];
+    uint64_t cached_gen[KINO_GPU_SLOTS];
+
+    uint64_t last_pool_id;
+    uint64_t last_gen;
+    uint64_t last_seq;
+    int last_slot;
+} KinoWinInterop;
+
+static void kino_win_interop_release_slot_cache(KinoWinInterop *w, int i) {
+    if (w->srv_uv[i]) { ID3D11ShaderResourceView_Release(w->srv_uv[i]); w->srv_uv[i] = NULL; }
+    if (w->srv_y[i]) { ID3D11ShaderResourceView_Release(w->srv_y[i]); w->srv_y[i] = NULL; }
+    if (w->opened_km[i]) { IDXGIKeyedMutex_Release(w->opened_km[i]); w->opened_km[i] = NULL; }
+    if (w->opened_tex[i]) { ID3D11Texture2D_Release(w->opened_tex[i]); w->opened_tex[i] = NULL; }
+    w->cached_pool_id[i] = 0;
+    w->cached_gen[i] = 0;
+}
+
+void kino_win_interop_release_slots(KinoWinInterop *w) {
+    if (!w) return;
+    for (int i = 0; i < KINO_GPU_SLOTS; i++) {
+        kino_win_interop_release_slot_cache(w, i);
+    }
+    w->last_pool_id = 0;
+    w->last_gen = 0;
+    w->last_seq = 0;
+    w->last_slot = -1;
+}
+
+void kino_win_interop_destroy(KinoWinInterop *w) {
+    if (!w) return;
+    if (w->ctx) ID3D11DeviceContext_Flush(w->ctx);
+    kino_win_interop_release_slots(w);
+    if (w->out_rtv) ID3D11RenderTargetView_Release(w->out_rtv);
+    if (w->out_tex) ID3D11Texture2D_Release(w->out_tex);
+    if (w->ds_state) ID3D11DepthStencilState_Release(w->ds_state);
+    if (w->blend_state) ID3D11BlendState_Release(w->blend_state);
+    if (w->rs_state) ID3D11RasterizerState_Release(w->rs_state);
+    if (w->cbuf) ID3D11Buffer_Release(w->cbuf);
+    if (w->sampler) ID3D11SamplerState_Release(w->sampler);
+    if (w->ps) ID3D11PixelShader_Release(w->ps);
+    if (w->vs) ID3D11VertexShader_Release(w->vs);
+    if (w->dev1) ID3D11Device1_Release(w->dev1);
+    if (w->ctx) ID3D11DeviceContext_Release(w->ctx);
+    if (w->device) ID3D11Device_Release(w->device);
+    free(w);
+}
+
+KinoWinInterop *kino_win_interop_create(int64_t adapter_luid) {
+    static HMODULE g_h_d3d11 = NULL;
+    static HMODULE g_h_dxgi = NULL;
+    if (!g_h_d3d11) g_h_d3d11 = LoadLibraryA("d3d11.dll");
+    if (!g_h_d3d11) return NULL;
+    KinoFnD3D11CreateDevice fn_create_dev =
+        (KinoFnD3D11CreateDevice)(void *)GetProcAddress(g_h_d3d11, "D3D11CreateDevice");
+    if (!fn_create_dev) return NULL;
+
+    IDXGIAdapter *matched_adapter = NULL;
+    if (adapter_luid != 0) {
+        if (!g_h_dxgi) g_h_dxgi = LoadLibraryA("dxgi.dll");
+        if (g_h_dxgi) {
+            KinoFnCreateDXGIFactory1 fn_factory =
+                (KinoFnCreateDXGIFactory1)(void *)GetProcAddress(g_h_dxgi, "CreateDXGIFactory1");
+            if (fn_factory) {
+                IDXGIFactory1 *factory = NULL;
+                if (SUCCEEDED(fn_factory(&KINO_IID_IDXGIFactory1, (void **)&factory)) && factory) {
+                    for (UINT idx = 0; ; idx++) {
+                        IDXGIAdapter *cand = NULL;
+                        if (IDXGIFactory1_EnumAdapters(factory, idx, &cand) != S_OK || !cand) {
+                            break;
+                        }
+                        DXGI_ADAPTER_DESC desc;
+                        memset(&desc, 0, sizeof(desc));
+                        if (SUCCEEDED(IDXGIAdapter_GetDesc(cand, &desc)) &&
+                            kino_pack_luid(desc.AdapterLuid) == adapter_luid) {
+                            matched_adapter = cand;
+                            break;
+                        }
+                        IDXGIAdapter_Release(cand);
+                    }
+                    IDXGIFactory1_Release(factory);
+                }
+            }
+        }
+    }
+
+    static const D3D_FEATURE_LEVEL levels[] = {
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0
+    };
+    ID3D11Device *dev = NULL;
+    ID3D11DeviceContext *ctx = NULL;
+    D3D_FEATURE_LEVEL out_fl = D3D_FEATURE_LEVEL_11_0;
+    D3D_DRIVER_TYPE drv_type = matched_adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
+
+    HRESULT hr = fn_create_dev(
+        matched_adapter, drv_type, NULL, 0, levels, 4, D3D11_SDK_VERSION, &dev, &out_fl, &ctx
+    );
+    if (FAILED(hr) || !dev || !ctx) {
+        /* Fallback to FL 11_0 list for environments that reject 11_1 */
+        hr = fn_create_dev(
+            matched_adapter, drv_type, NULL, 0, &levels[1], 3, D3D11_SDK_VERSION, &dev, &out_fl, &ctx
+        );
+    }
+    if (matched_adapter) IDXGIAdapter_Release(matched_adapter);
+    if (FAILED(hr) || !dev || !ctx) {
+        if (ctx) ID3D11DeviceContext_Release(ctx);
+        if (dev) ID3D11Device_Release(dev);
+        return NULL;
+    }
+
+    KinoWinInterop *w = (KinoWinInterop *)calloc(1, sizeof(KinoWinInterop));
+    if (!w) {
+        ID3D11DeviceContext_Release(ctx);
+        ID3D11Device_Release(dev);
+        return NULL;
+    }
+    w->device = dev;
+    w->ctx = ctx;
+    w->adapter_luid = adapter_luid ? adapter_luid : kino_query_device_luid(dev);
+    w->last_slot = -1;
+
+    hr = ID3D11Device_QueryInterface(dev, &KINO_IID_ID3D11Device1, (void **)&w->dev1);
+    if (FAILED(hr) || !w->dev1) goto fail;
+
+    hr = ID3D11Device_CreateVertexShader(dev, KINO_D3D11_VS_BC, sizeof(KINO_D3D11_VS_BC), NULL, &w->vs);
+    if (FAILED(hr) || !w->vs) goto fail;
+
+    hr = ID3D11Device_CreatePixelShader(dev, KINO_D3D11_PS_BC, sizeof(KINO_D3D11_PS_BC), NULL, &w->ps);
+    if (FAILED(hr) || !w->ps) goto fail;
+
+    D3D11_SAMPLER_DESC sd;
+    memset(&sd, 0, sizeof(sd));
+    sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+    sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    hr = ID3D11Device_CreateSamplerState(dev, &sd, &w->sampler);
+    if (FAILED(hr) || !w->sampler) goto fail;
+
+    D3D11_BUFFER_DESC bd;
+    memset(&bd, 0, sizeof(bd));
+    bd.ByteWidth = (UINT)sizeof(KinoWinShaderParams);
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    hr = ID3D11Device_CreateBuffer(dev, &bd, NULL, &w->cbuf);
+    if (FAILED(hr) || !w->cbuf) goto fail;
+
+    D3D11_RASTERIZER_DESC rd;
+    memset(&rd, 0, sizeof(rd));
+    rd.FillMode = D3D11_FILL_SOLID;
+    rd.CullMode = D3D11_CULL_NONE;
+    rd.DepthClipEnable = FALSE;
+    hr = ID3D11Device_CreateRasterizerState(dev, &rd, &w->rs_state);
+    if (FAILED(hr) || !w->rs_state) goto fail;
+
+    D3D11_BLEND_DESC bld;
+    memset(&bld, 0, sizeof(bld));
+    bld.RenderTarget[0].BlendEnable = FALSE;
+    bld.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    hr = ID3D11Device_CreateBlendState(dev, &bld, &w->blend_state);
+    if (FAILED(hr) || !w->blend_state) goto fail;
+
+    D3D11_DEPTH_STENCIL_DESC dsd;
+    memset(&dsd, 0, sizeof(dsd));
+    dsd.DepthEnable = FALSE;
+    dsd.StencilEnable = FALSE;
+    hr = ID3D11Device_CreateDepthStencilState(dev, &dsd, &w->ds_state);
+    if (FAILED(hr) || !w->ds_state) goto fail;
+
+    return w;
+
+fail:
+    kino_win_interop_destroy(w);
+    return NULL;
+}
+
+void *kino_win_interop_device(KinoWinInterop *w) {
+    return w ? (void *)w->device : NULL;
+}
+
+int64_t kino_win_interop_luid(KinoWinInterop *w) {
+    return w ? w->adapter_luid : 0;
+}
+
+void *kino_win_interop_output_texture(KinoWinInterop *w) {
+    return w ? (void *)w->out_tex : NULL;
+}
+
+int kino_win_interop_needs_resize(KinoWinInterop *w, KinoGpuPool *pool, int *out_w, int *out_h) {
+    if (!w || !pool) return -1;
+    if (out_w) *out_w = pool->out_w;
+    if (out_h) *out_h = pool->out_h;
+    if (!w->out_tex || w->out_w != pool->out_w || w->out_h != pool->out_h) {
+        return 1;
+    }
+    return 0;
+}
+
+int kino_win_interop_ensure_output(KinoWinInterop *w, int out_w, int out_h) {
+    if (!w || out_w < 2 || out_h < 2) return -1;
+    if (w->out_tex && w->out_w == out_w && w->out_h == out_h) return 0;
+
+    if (w->out_rtv) { ID3D11RenderTargetView_Release(w->out_rtv); w->out_rtv = NULL; }
+    if (w->out_tex) { ID3D11Texture2D_Release(w->out_tex); w->out_tex = NULL; }
+    w->out_w = 0;
+    w->out_h = 0;
+    w->last_pool_id = 0;
+
+    D3D11_TEXTURE2D_DESC td;
+    memset(&td, 0, sizeof(td));
+    td.Width = (UINT)out_w;
+    td.Height = (UINT)out_h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    HRESULT hr = ID3D11Device_CreateTexture2D(w->device, &td, NULL, &w->out_tex);
+    if (FAILED(hr) || !w->out_tex) return -1;
+
+    hr = ID3D11Device_CreateRenderTargetView(w->device, (ID3D11Resource *)w->out_tex, NULL, &w->out_rtv);
+    if (FAILED(hr) || !w->out_rtv) {
+        ID3D11Texture2D_Release(w->out_tex);
+        w->out_tex = NULL;
+        return -1;
+    }
+
+    w->out_w = out_w;
+    w->out_h = out_h;
+    return 0;
+}
+
+int kino_win_interop_convert(KinoWinInterop *w, KinoGpuPool *pool, int slot) {
+    if (!w || !pool || !w->out_rtv || slot < 0 || slot >= KINO_GPU_SLOTS) return -1;
+
+    kino_mutex_lock(&pool->lock);
+    uint64_t pool_id = pool->pool_id;
+    uint64_t slot_gen = pool->slot_gen[slot];
+    uint64_t slot_seq = pool->slot_seq[slot];
+    HANDLE nt_handle = pool->slot_handle[slot];
+    UINT tex_w = pool->slot_tex_w[slot];
+    UINT tex_h = pool->slot_tex_h[slot];
+    DXGI_FORMAT fmt = pool->slot_fmt[slot];
+    int vis_w = pool->slot_vis_w[slot];
+    int vis_h = pool->slot_vis_h[slot];
+    int full_range = pool->slot_full_range[slot];
+    int colorspace = pool->slot_colorspace[slot];
+
+    if (!nt_handle || tex_w < 2 || tex_h < 2 || vis_w < 2 || vis_h < 2 ||
+        (fmt != DXGI_FORMAT_NV12 && fmt != DXGI_FORMAT_P010)) {
+        kino_mutex_unlock(&pool->lock);
+        return -1;
+    }
+
+    if (w->last_pool_id == pool_id && w->last_slot == slot &&
+        w->last_gen == slot_gen && w->last_seq == slot_seq) {
+        kino_mutex_unlock(&pool->lock);
+        return 0;
+    }
+
+    if (w->cached_pool_id[slot] != pool_id || w->cached_gen[slot] != slot_gen ||
+        !w->opened_tex[slot] || !w->opened_km[slot] || !w->srv_y[slot] || !w->srv_uv[slot]) {
+        kino_win_interop_release_slot_cache(w, slot);
+
+        ID3D11Texture2D *tex = NULL;
+        HRESULT hr = ID3D11Device1_OpenSharedResource1(
+            w->dev1, nt_handle, &KINO_IID_ID3D11Texture2D, (void **)&tex
+        );
+        if (FAILED(hr) || !tex) {
+            kino_mutex_unlock(&pool->lock);
+            return -1;
+        }
+        IDXGIKeyedMutex *km = NULL;
+        hr = ID3D11Texture2D_QueryInterface(tex, &KINO_IID_IDXGIKeyedMutex, (void **)&km);
+        if (FAILED(hr) || !km) {
+            ID3D11Texture2D_Release(tex);
+            kino_mutex_unlock(&pool->lock);
+            return -1;
+        }
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC y_desc;
+        memset(&y_desc, 0, sizeof(y_desc));
+        y_desc.Format = (fmt == DXGI_FORMAT_P010) ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+        y_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        y_desc.Texture2D.MipLevels = 1;
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC uv_desc;
+        memset(&uv_desc, 0, sizeof(uv_desc));
+        uv_desc.Format = (fmt == DXGI_FORMAT_P010) ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
+        uv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        uv_desc.Texture2D.MipLevels = 1;
+
+        ID3D11ShaderResourceView *sy = NULL;
+        ID3D11ShaderResourceView *suv = NULL;
+        hr = ID3D11Device_CreateShaderResourceView(w->device, (ID3D11Resource *)tex, &y_desc, &sy);
+        if (SUCCEEDED(hr) && sy) {
+            hr = ID3D11Device_CreateShaderResourceView(w->device, (ID3D11Resource *)tex, &uv_desc, &suv);
+        }
+        if (FAILED(hr) || !sy || !suv) {
+            if (suv) ID3D11ShaderResourceView_Release(suv);
+            if (sy) ID3D11ShaderResourceView_Release(sy);
+            IDXGIKeyedMutex_Release(km);
+            ID3D11Texture2D_Release(tex);
+            kino_mutex_unlock(&pool->lock);
+            return -1;
+        }
+
+        w->opened_tex[slot] = tex;
+        w->opened_km[slot] = km;
+        w->srv_y[slot] = sy;
+        w->srv_uv[slot] = suv;
+        w->cached_pool_id[slot] = pool_id;
+        w->cached_gen[slot] = slot_gen;
+    }
+    kino_mutex_unlock(&pool->lock);
+
+    KinoWinShaderParams params;
+    memset(&params, 0, sizeof(params));
+    float f_tw = (float)tex_w;
+    float f_th = (float)tex_h;
+    float f_vw = (float)vis_w;
+    float f_vh = (float)vis_h;
+    float f_uv_tw = (float)(tex_w / 2 > 0 ? tex_w / 2 : 1);
+    float f_uv_th = (float)(tex_h / 2 > 0 ? tex_h / 2 : 1);
+    float f_uv_vw = (float)((vis_w + 1) / 2 > 0 ? (vis_w + 1) / 2 : 1);
+    float f_uv_vh = (float)((vis_h + 1) / 2 > 0 ? (vis_h + 1) / 2 : 1);
+
+    params.y_clamp[0] = 0.5f / f_tw;
+    params.y_clamp[1] = 0.5f / f_th;
+    params.y_clamp[2] = (f_vw - 0.5f) / f_tw;
+    params.y_clamp[3] = (f_vh - 0.5f) / f_th;
+
+    params.uv_clamp[0] = 0.5f / f_uv_tw;
+    params.uv_clamp[1] = 0.5f / f_uv_th;
+    params.uv_clamp[2] = (f_uv_vw - 0.5f) / f_uv_tw;
+    params.uv_clamp[3] = (f_uv_vh - 0.5f) / f_uv_th;
+
+    params.scale_uv[0] = f_vw / f_tw;
+    params.scale_uv[1] = f_vh / f_th;
+
+    if (fmt == DXGI_FORMAT_P010) {
+        if (full_range) {
+            params.yuv_range[0] = 0.0f;
+            params.yuv_range[1] = 65535.0f / 65472.0f;
+            params.yuv_range[2] = 32768.0f / 65535.0f;
+            params.yuv_range[3] = 65535.0f / 65472.0f;
+        } else {
+            params.yuv_range[0] = 4096.0f / 65535.0f;
+            params.yuv_range[1] = 65535.0f / 56064.0f;
+            params.yuv_range[2] = 32768.0f / 65535.0f;
+            params.yuv_range[3] = 65535.0f / 57344.0f;
+        }
+    } else {
+        if (full_range) {
+            params.yuv_range[0] = 0.0f;
+            params.yuv_range[1] = 1.0f;
+            params.yuv_range[2] = 128.0f / 255.0f;
+            params.yuv_range[3] = 1.0f;
+        } else {
+            params.yuv_range[0] = 16.0f / 255.0f;
+            params.yuv_range[1] = 255.0f / 219.0f;
+            params.yuv_range[2] = 128.0f / 255.0f;
+            params.yuv_range[3] = 255.0f / 224.0f;
+        }
+    }
+
+    if (colorspace == 1) {
+        /* BT.601 */
+        params.coeff_r[2] = 1.4020f;
+        params.coeff_g[1] = -0.344136f;
+        params.coeff_g[2] = -0.714136f;
+        params.coeff_b[1] = 1.7720f;
+    } else if (colorspace == 2) {
+        /* BT.2020 */
+        params.coeff_r[2] = 1.4746f;
+        params.coeff_g[1] = -0.164553f;
+        params.coeff_g[2] = -0.571353f;
+        params.coeff_b[1] = 1.8814f;
+    } else {
+        /* BT.709 */
+        params.coeff_r[2] = 1.5748f;
+        params.coeff_g[1] = -0.1873f;
+        params.coeff_g[2] = -0.4681f;
+        params.coeff_b[1] = 1.8556f;
+    }
+
+    HRESULT acq_hr = IDXGIKeyedMutex_AcquireSync(w->opened_km[slot], 0, 500);
+    if (acq_hr != S_OK) {
+        return -1;
+    }
+
+    ID3D11DeviceContext_UpdateSubresource(w->ctx, (ID3D11Resource *)w->cbuf, 0, NULL, &params, 0, 0);
+
+    D3D11_VIEWPORT vp;
+    vp.TopLeftX = 0.0f;
+    vp.TopLeftY = 0.0f;
+    vp.Width = (float)w->out_w;
+    vp.Height = (float)w->out_h;
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+
+    ID3D11ShaderResourceView *srvs[2] = { w->srv_y[slot], w->srv_uv[slot] };
+    ID3D11ShaderResourceView *null_srvs[2] = { NULL, NULL };
+    ID3D11RenderTargetView *null_rtv = NULL;
+    float blend_factor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+    ID3D11DeviceContext_IASetInputLayout(w->ctx, NULL);
+    ID3D11DeviceContext_IASetPrimitiveTopology(w->ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_VSSetShader(w->ctx, w->vs, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(w->ctx, w->ps, NULL, 0);
+    ID3D11DeviceContext_PSSetConstantBuffers(w->ctx, 0, 1, &w->cbuf);
+    ID3D11DeviceContext_PSSetSamplers(w->ctx, 0, 1, &w->sampler);
+    ID3D11DeviceContext_PSSetShaderResources(w->ctx, 0, 2, srvs);
+    ID3D11DeviceContext_RSSetState(w->ctx, w->rs_state);
+    ID3D11DeviceContext_RSSetViewports(w->ctx, 1, &vp);
+    ID3D11DeviceContext_OMSetBlendState(w->ctx, w->blend_state, blend_factor, 0xFFFFFFFF);
+    ID3D11DeviceContext_OMSetDepthStencilState(w->ctx, w->ds_state, 0);
+    ID3D11DeviceContext_OMSetRenderTargets(w->ctx, 1, &w->out_rtv, NULL);
+    ID3D11DeviceContext_Draw(w->ctx, 3, 0);
+    ID3D11DeviceContext_PSSetShaderResources(w->ctx, 0, 2, null_srvs);
+    ID3D11DeviceContext_OMSetRenderTargets(w->ctx, 1, &null_rtv, NULL);
+    ID3D11DeviceContext_Flush(w->ctx);
+
+    IDXGIKeyedMutex_ReleaseSync(w->opened_km[slot], 0);
+
+    w->last_pool_id = pool_id;
+    w->last_slot = slot;
+    w->last_gen = slot_gen;
+    w->last_seq = slot_seq;
+    return 0;
 }
 #elif defined(__APPLE__)
 typedef struct {
@@ -1850,7 +2480,7 @@ int kino_video_read_frame(
 #ifdef _WIN32
             if (gpu_slot >= 0 && v->gpu_out_enabled && v->gpu_pool) {
                 if (v->frame->format == AV_PIX_FMT_D3D11 &&
-                    kino_gpu_pool_blit(v->gpu_pool, v->frame, gpu_slot) == 0) {
+                    kino_gpu_pool_store_win(v->gpu_pool, v->frame, gpu_slot) == 0) {
                     av_frame_unref(v->frame);
                     if (out_pts) *out_pts = pts;
                     return 2;

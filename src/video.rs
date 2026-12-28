@@ -69,7 +69,7 @@ pub fn should_use_hw_decode(
         return false;
     }
     if is_windows {
-        // Su Windows attiviamo D3D11VA (copy-back su NV12) solo oltre il 1440p;
+        // Su Windows attiviamo D3D11VA (con rendering GPU diretto) solo oltre il 1440p;
         // sotto quella soglia la decodifica CPU evita di caricare un secondo stack
         // grafico (D3D11) accanto a OpenGL, mantenendo basso il consumo di RAM.
         (out_w as u64) * (out_h as u64) > 2560 * 1440
