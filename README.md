@@ -180,10 +180,6 @@ Kino stores preferences as a JSON file at:
 - macOS: `~/Library/Application Support/Kino/settings.json`
 - Linux: `~/.config/kino/settings.json` (or `$XDG_CONFIG_HOME/kino/settings.json`)
 
-## Known Limitations
-
-- Direct GPU video rendering falls back automatically to memory transfer if your graphics driver does not support it or if a video exceeds your graphics card's size limit. On Windows, hardware decoding activates automatically for videos above 1440p (such as 4K) to keep memory usage low on smaller files.
-
 ## Security
 
 See [SECURITY.md](SECURITY.md) for supported versions and how to report a vulnerability.
