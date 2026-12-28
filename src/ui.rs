@@ -7,7 +7,9 @@ use crate::playlist::{expand_paths, save_m3u8, Playlist, RemoveOutcome, RepeatMo
 use crate::probe::{Chapter, VideoColorInfo};
 use crate::resume::{ResumeStore, MIN_RESUME_DURATION_SECS};
 use souvlaki::{MediaControlEvent, MediaPosition, SeekDirection};
-use crate::settings::{shortcut_pressed, AppSettings, ResumePlaybackMode, ToneMappingMode};
+use crate::settings::{
+    format_shortcut_display, shortcut_pressed, AppSettings, ResumePlaybackMode, ToneMappingMode,
+};
 use crate::settings_ui::{
     is_capturing_shortcut, render_settings_modal, SettingsTab, UpdateAction,
 };
@@ -41,6 +43,11 @@ const RESUME_PROMPT_DURATION_SECS: f32 = 12.0;
 const RESUME_AUTOSAVE_INTERVAL_SECS: f32 = 5.0;
 const HOME_ENTER_DURATION_SECS: f32 = 0.30;
 const VOL_SCROLL_HOLD_SECS: f32 = 0.55;
+
+const NORMAL_MIN_WINDOW_SIZE: Vec2 = Vec2::new(640.0, 420.0);
+const MINI_MIN_WINDOW_SIZE: Vec2 = Vec2::new(260.0, 146.0);
+const MINI_DEFAULT_WIDTH: f32 = 420.0;
+const MINI_AUDIO_SIZE: Vec2 = Vec2::new(360.0, 152.0);
 
 const FONT_GOOGLE_SANS_REGULAR: &[u8] = include_bytes!("../assets/fonts/GoogleSans-Regular.ttf");
 const FONT_GOOGLE_SANS_MEDIUM: &[u8] = include_bytes!("../assets/fonts/GoogleSans-Medium.ttf");
@@ -491,6 +498,94 @@ fn compute_video_rect(
     Rect::from_center_size(full_rect.center(), display_size)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct WindowGeometry {
+    inner_size: Vec2,
+    outer_pos: Option<Pos2>,
+    maximized: bool,
+}
+
+fn compute_mini_window_size(
+    video_size: Option<(usize, usize)>,
+    display_aspect: Option<f64>,
+    aspect_ratio: AspectRatio,
+) -> Vec2 {
+    let Some((vw, vh)) = video_size.filter(|&(w, h)| w > 0 && h > 0) else {
+        return MINI_AUDIO_SIZE;
+    };
+    let ar = aspect_ratio
+        .ratio()
+        .or_else(|| {
+            display_aspect
+                .filter(|&d| d.is_finite() && d > 0.1 && d < 10.0)
+                .map(|d| d as f32)
+        })
+        .unwrap_or(vw as f32 / vh as f32)
+        .clamp(0.55, 2.6);
+    if ar >= 1.0 {
+        let mut w = MINI_DEFAULT_WIDTH;
+        let mut h = (w / ar).round();
+        if h < 180.0 {
+            h = 180.0;
+            w = (h * ar).round().clamp(280.0, 520.0);
+        } else if h > 340.0 {
+            h = 340.0;
+            w = (h * ar).round().clamp(280.0, 520.0);
+        }
+        Vec2::new(
+            w.max(MINI_MIN_WINDOW_SIZE.x),
+            h.max(MINI_MIN_WINDOW_SIZE.y),
+        )
+    } else {
+        let h = 360.0;
+        let w = (h * ar).round().clamp(MINI_MIN_WINDOW_SIZE.x, 420.0);
+        Vec2::new(w, h)
+    }
+}
+
+fn compute_mini_window_pos(
+    mini_size: Vec2,
+    outer_rect: Option<Rect>,
+    monitor_size: Option<Vec2>,
+) -> Option<Pos2> {
+    if let Some(mon) = monitor_size {
+        let on_primary = outer_rect.is_none_or(|r| {
+            let c = r.center();
+            c.x >= -16.0 && c.y >= -16.0 && c.x <= mon.x + 16.0 && c.y <= mon.y + 16.0
+        });
+        if on_primary {
+            let x = (mon.x - mini_size.x - 28.0).max(16.0);
+            let y = (mon.y - mini_size.y - 68.0).max(16.0);
+            return Some(Pos2::new(x, y));
+        }
+    }
+    outer_rect.map(|r| {
+        Pos2::new(
+            r.right() - mini_size.x - 24.0,
+            r.bottom() - mini_size.y - 24.0,
+        )
+    })
+}
+
+fn resize_direction_at(rect: Rect, pos: Pos2, edge: f32) -> Option<egui::ResizeDirection> {
+    let left = pos.x <= rect.left() + edge;
+    let right = pos.x >= rect.right() - edge;
+    let top = pos.y <= rect.top() + edge;
+    let bottom = pos.y >= rect.bottom() - edge;
+
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(egui::ResizeDirection::NorthWest),
+        (_, true, true, _) => Some(egui::ResizeDirection::NorthEast),
+        (true, _, _, true) => Some(egui::ResizeDirection::SouthWest),
+        (_, true, _, true) => Some(egui::ResizeDirection::SouthEast),
+        (true, _, _, _) => Some(egui::ResizeDirection::West),
+        (_, true, _, _) => Some(egui::ResizeDirection::East),
+        (_, _, true, _) => Some(egui::ResizeDirection::North),
+        (_, _, _, true) => Some(egui::ResizeDirection::South),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct BitmapSubtitleCache {
     key: Option<(u64, usize)>,
@@ -566,6 +661,10 @@ pub struct MediaPlayerApp {
     logo_small_texture: Option<egui::TextureHandle>,
     scrub_value: Option<f64>,
     fullscreen: bool,
+    mini_player: bool,
+    saved_normal_window: Option<WindowGeometry>,
+    saved_mini_window: Option<WindowGeometry>,
+    pending_mini_geometry: Option<(Vec2, Option<Pos2>)>,
     last_activity: Instant,
     last_pointer_pos: Option<Pos2>,
     hud_alpha: f32,
@@ -663,6 +762,10 @@ impl MediaPlayerApp {
             logo_small_texture,
             scrub_value: None,
             fullscreen: false,
+            mini_player: false,
+            saved_normal_window: None,
+            saved_mini_window: None,
+            pending_mini_geometry: None,
             last_activity: now,
             last_pointer_pos: None,
             hud_alpha: 1.0,
@@ -1016,6 +1119,9 @@ impl MediaPlayerApp {
             self.fullscreen = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
+        if self.mini_player {
+            self.exit_mini_player(ctx);
+        }
     }
 
     fn pick_and_open_file(&mut self) {
@@ -1145,9 +1251,144 @@ impl MediaPlayerApp {
     }
 
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        if self.mini_player {
+            self.save_mini_window_geometry(ctx);
+            self.mini_player = false;
+            self.pending_mini_geometry = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::Normal,
+            ));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
+                NORMAL_MIN_WINDOW_SIZE,
+            ));
+        }
         self.fullscreen = !self.fullscreen;
         self.last_activity = Instant::now();
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+    }
+
+    fn save_mini_window_geometry(&mut self, ctx: &egui::Context) {
+        let (inner_rect, outer_rect) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.inner_rect, vp.outer_rect)
+        });
+        if let Some(ir) = inner_rect {
+            self.saved_mini_window = Some(WindowGeometry {
+                inner_size: ir.size().max(MINI_MIN_WINDOW_SIZE),
+                outer_pos: outer_rect.map(|r| r.min),
+                maximized: false,
+            });
+        }
+    }
+
+    fn toggle_mini_player(&mut self, ctx: &egui::Context) {
+        if self.mini_player {
+            self.exit_mini_player(ctx);
+        } else {
+            self.enter_mini_player(ctx);
+        }
+    }
+
+    fn enter_mini_player(&mut self, ctx: &egui::Context) {
+        if self.mini_player {
+            return;
+        }
+        let (inner_rect, outer_rect, maximized, monitor_size) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.inner_rect,
+                vp.outer_rect,
+                vp.maximized.unwrap_or(false),
+                vp.monitor_size,
+            )
+        });
+
+        let was_fullscreen = self.fullscreen;
+        if !was_fullscreen {
+            let inner_size = inner_rect
+                .map(|r| r.size())
+                .unwrap_or(Vec2::new(1100.0, 700.0));
+            self.saved_normal_window = Some(WindowGeometry {
+                inner_size: inner_size.max(NORMAL_MIN_WINDOW_SIZE),
+                outer_pos: outer_rect.map(|r| r.min),
+                maximized,
+            });
+        }
+
+        if was_fullscreen {
+            self.fullscreen = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        if maximized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+        }
+
+        self.settings_open = false;
+        self.hud_popover = HudPopover::None;
+        self.last_hud_popover = HudPopover::None;
+        self.speed_drag = None;
+
+        let display_aspect = self
+            .player
+            .media()
+            .and_then(|m| m.video.as_ref())
+            .and_then(|v| v.display_aspect);
+        let default_size =
+            compute_mini_window_size(self.video_size, display_aspect, self.image_controls.aspect_ratio);
+        let (target_size, target_pos) = if let Some(saved) = self.saved_mini_window {
+            let size = saved.inner_size.max(MINI_MIN_WINDOW_SIZE);
+            let pos = saved
+                .outer_pos
+                .or_else(|| compute_mini_window_pos(size, outer_rect, monitor_size));
+            (size, pos)
+        } else {
+            let pos = compute_mini_window_pos(default_size, outer_rect, monitor_size);
+            (default_size, pos)
+        };
+
+        self.mini_player = true;
+        self.last_activity = Instant::now();
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(MINI_MIN_WINDOW_SIZE));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target_size));
+        if let Some(pos) = target_pos {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::AlwaysOnTop,
+        ));
+        if was_fullscreen || maximized {
+            self.pending_mini_geometry = Some((target_size, target_pos));
+        }
+    }
+
+    fn exit_mini_player(&mut self, ctx: &egui::Context) {
+        if !self.mini_player {
+            return;
+        }
+        self.save_mini_window_geometry(ctx);
+        self.mini_player = false;
+        self.pending_mini_geometry = None;
+        self.last_activity = Instant::now();
+
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::Normal,
+        ));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
+            NORMAL_MIN_WINDOW_SIZE,
+        ));
+
+        let restore = self.saved_normal_window.unwrap_or(WindowGeometry {
+            inner_size: Vec2::new(1100.0, 700.0),
+            outer_pos: None,
+            maximized: false,
+        });
+        let restore_size = restore.inner_size.max(NORMAL_MIN_WINDOW_SIZE);
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(restore_size));
+        if restore.maximized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        } else if let Some(pos) = restore.outer_pos {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+        }
     }
 
     fn handle_media_control_events(&mut self, ctx: &egui::Context) {
@@ -1275,6 +1516,7 @@ impl MediaPlayerApp {
         let mut prev_track = false;
         let mut next_track = false;
         let mut toggle_fs = false;
+        let mut toggle_mini = false;
         let mut open_dialog = false;
         let mut toggle_settings = false;
         let mut close_settings = false;
@@ -1302,6 +1544,8 @@ impl MediaPlayerApp {
                     self.hud_popover = HudPopover::None;
                 } else if self.fullscreen {
                     toggle_fs = true;
+                } else if self.mini_player {
+                    toggle_mini = true;
                 }
             }
             if self.settings_open {
@@ -1372,6 +1616,9 @@ impl MediaPlayerApp {
             if shortcut_pressed(i, &sc.fullscreen) {
                 toggle_fs = true;
             }
+            if shortcut_pressed(i, &sc.mini_player) {
+                toggle_mini = true;
+            }
             if shortcut_pressed(i, &sc.open_file) {
                 open_dialog = true;
             }
@@ -1386,6 +1633,9 @@ impl MediaPlayerApp {
             return;
         }
         if toggle_settings {
+            if !self.settings_open && self.mini_player {
+                self.exit_mini_player(ctx);
+            }
             self.settings_open = !self.settings_open;
             if self.settings_open {
                 self.hud_popover = HudPopover::None;
@@ -1460,6 +1710,9 @@ impl MediaPlayerApp {
         if toggle_fs {
             self.toggle_fullscreen(ctx);
         }
+        if toggle_mini {
+            self.toggle_mini_player(ctx);
+        }
         if open_dialog {
             self.pick_and_open_file();
         }
@@ -1478,15 +1731,33 @@ impl MediaPlayerApp {
         }
 
         let has_video = self.player.media().is_some_and(|m| m.video.is_some());
+        let pointer_in_window = pointer_pos.is_some();
         let hide_delay = self.settings.hud_hide_delay_secs;
-        let keep_visible = !has_video
-            || !self.player.is_playing()
-            || self.hud_hovered
-            || self.settings_open
-            || self.hud_popover != HudPopover::None
-            || self.scrub_value.is_some()
-            || hide_delay <= 0.0
-            || self.last_activity.elapsed().as_secs_f32() < hide_delay;
+        let keep_visible = if self.mini_player {
+            if self.player.media().is_none() || !self.player.is_playing() {
+                true
+            } else if !pointer_in_window {
+                false
+            } else {
+                let mini_delay = if hide_delay <= 0.0 {
+                    f32::INFINITY
+                } else {
+                    hide_delay.min(1.5)
+                };
+                self.hud_hovered
+                    || self.scrub_value.is_some()
+                    || self.last_activity.elapsed().as_secs_f32() < mini_delay
+            }
+        } else {
+            !has_video
+                || !self.player.is_playing()
+                || self.hud_hovered
+                || self.settings_open
+                || self.hud_popover != HudPopover::None
+                || self.scrub_value.is_some()
+                || hide_delay <= 0.0
+                || self.last_activity.elapsed().as_secs_f32() < hide_delay
+        };
 
         let target_hud = if keep_visible { 1.0 } else { 0.0 };
         let dur = if target_hud > self.hud_alpha {
@@ -1572,9 +1843,23 @@ impl MediaPlayerApp {
         };
         let border_stroke = if self.fullscreen || is_maximized {
             Stroke::NONE
+        } else if self.mini_player {
+            let rim_alpha = (smoothstep(self.hud_alpha) * 28.0).round() as u8;
+            if rim_alpha > 0 {
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, rim_alpha))
+            } else {
+                Stroke::NONE
+            }
         } else {
             Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24))
         };
+
+        let on_resize_edge = !self.fullscreen
+            && !is_maximized
+            && ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| {
+                let edge = if self.mini_player { 6.0 } else { 5.0 };
+                resize_direction_at(ctx.screen_rect(), pos, edge).is_some()
+            });
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -1589,7 +1874,7 @@ impl MediaPlayerApp {
                     self.paint_audio_ambient_gradients(ui, ctx, outer_rect, corner_radius);
                 }
 
-                let stage_top = if self.fullscreen {
+                let stage_top = if self.fullscreen || self.mini_player {
                     outer_rect.top()
                 } else {
                     outer_rect.top() + 36.0
@@ -1599,8 +1884,24 @@ impl MediaPlayerApp {
                     outer_rect.right_bottom(),
                 );
 
-                // Click sul video = Play/Pausa, Doppio click = Fullscreen
-                if self.player.media().is_some() && !self.hud_hovered && !self.settings_open {
+                // Interazione stage:
+                // - In mini player: trascinamento per spostare la finestra, doppio click per uscire, click per Play/Pausa
+                // - In finestra normale/fullscreen: click = Play/Pausa, doppio click = Fullscreen
+                if self.mini_player && !self.hud_hovered && !self.settings_open && !on_resize_edge {
+                    let bg_resp = ui.interact(
+                        full_rect,
+                        ui.id().with("video_stage_mini"),
+                        Sense::click_and_drag(),
+                    );
+                    if bg_resp.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    } else if bg_resp.double_clicked() {
+                        self.exit_mini_player(ctx);
+                    } else if bg_resp.clicked() && self.player.media().is_some() {
+                        self.toggle_play_pause_with_feedback();
+                    }
+                } else if self.player.media().is_some() && !self.hud_hovered && !self.settings_open
+                {
                     let bg_resp = ui.interact(full_rect, ui.id().with("video_stage"), Sense::click());
                     if bg_resp.double_clicked() {
                         self.toggle_fullscreen(ctx);
@@ -1636,7 +1937,13 @@ impl MediaPlayerApp {
                         )),
                     });
                 } else if let Some(info) = self.player.media().cloned() {
-                    self.render_audio_stage(ctx, &info);
+                    if self.mini_player {
+                        self.render_mini_audio_stage(ctx, &info);
+                    } else {
+                        self.render_audio_stage(ctx, &info);
+                    }
+                } else if self.mini_player {
+                    self.render_mini_welcome_stage(ctx);
                 } else {
                     self.render_welcome_stage(ctx);
                 }
@@ -1650,15 +1957,20 @@ impl MediaPlayerApp {
                     );
                 }
 
-                // Title bar trasparente sopra ai gradienti dell'app
-                if !self.fullscreen {
+                // Title bar trasparente sopra ai gradienti dell'app (nascosta in fullscreen e mini player)
+                if !self.fullscreen && !self.mini_player {
                     self.render_title_bar_in(ui, ctx, outer_rect, is_maximized);
                 }
 
                 // Animazione feedback centrale solo su video (in solo audio c'è già la card centrale)
                 if self.video_size.is_some() {
                     if let Some(fb) = &self.feedback {
-                        draw_center_feedback(ui.painter(), full_rect.center(), fb);
+                        let scale = if self.mini_player {
+                            (full_rect.height() / 360.0).clamp(0.62, 1.0)
+                        } else {
+                            1.0
+                        };
+                        draw_center_feedback(ui.painter(), full_rect.center(), fb, scale);
                     }
                 }
 
@@ -1752,6 +2064,174 @@ impl MediaPlayerApp {
         if open_clicked {
             self.pick_and_open_file();
         }
+    }
+
+    fn render_mini_welcome_stage(&mut self, ctx: &egui::Context) {
+        let mut open_clicked = false;
+        let screen = ctx.screen_rect();
+        egui::Area::new(Id::new("kino_mini_welcome_card"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                ui.set_max_width((screen.width() - 32.0).max(180.0));
+                ui.vertical_centered(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if let Some(logo) = &self.logo_small_texture {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                            ui.put(
+                                r,
+                                egui::Image::new(egui::load::SizedTexture::new(
+                                    logo.id(),
+                                    r.size(),
+                                )),
+                            );
+                        }
+                        ui.label(
+                            egui::RichText::new("Kino Mini")
+                                .font(font_semibold(16.0))
+                                .color(ACCENT_ICE),
+                        );
+                    });
+                    ui.add_space(10.0);
+                    if pill_primary_button(ui, "Open a file").clicked() {
+                        open_clicked = true;
+                    }
+                });
+            });
+
+        if open_clicked {
+            self.pick_and_open_file();
+        }
+    }
+
+    fn render_mini_audio_stage(&mut self, ctx: &egui::Context, info: &crate::probe::MediaInfo) {
+        let t = self.started_at.elapsed().as_secs_f32();
+        let playing = self.player.is_playing();
+        let energy = self.audio_energy;
+        let bass = self.audio_bass;
+
+        if self.cover_texture.is_none() {
+            if let Some(cover) = &info.cover_art {
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [cover.width as usize, cover.height as usize],
+                    &cover.rgba,
+                );
+                let handle = ctx.load_texture(
+                    "kino_cover_art",
+                    img,
+                    egui::TextureOptions::LINEAR
+                        .with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+                );
+                self.cover_texture = Some(handle);
+            }
+        }
+        let cover_tex = self.cover_texture.as_ref().map(|h| h.id());
+        let cover_dims = info.cover_art.as_ref().map(|c| (c.width, c.height));
+        let artist_line = info
+            .metadata
+            .display_artist()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let screen = ctx.screen_rect();
+        let hud_t = smoothstep(self.hud_alpha);
+        let y_shift = -hud_t * 24.0;
+        let content_w = (screen.width() - 32.0).clamp(210.0, 440.0);
+        let art_side = (screen.height() * 0.44).clamp(54.0, 88.0);
+
+        egui::Area::new(Id::new("kino_mini_audio_stage"))
+            .interactable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, y_shift))
+            .show(ctx, |ui| {
+                ui.set_width(content_w);
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    if let (Some(tex_id), Some((cw, ch))) = (cover_tex, cover_dims) {
+                        let draw_size = Vec2::splat(art_side);
+                        let uv_rect = if cw > ch {
+                            let frac = ch as f32 / cw.max(1) as f32;
+                            let pad = (1.0 - frac) * 0.5;
+                            Rect::from_min_max(Pos2::new(pad, 0.0), Pos2::new(1.0 - pad, 1.0))
+                        } else if ch > cw {
+                            let frac = cw as f32 / ch.max(1) as f32;
+                            let pad = (1.0 - frac) * 0.5;
+                            Rect::from_min_max(Pos2::new(0.0, pad), Pos2::new(1.0, 1.0 - pad))
+                        } else {
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
+                        };
+                        let cover_r = CornerRadius::same(12);
+                        let (slot, _) = ui.allocate_exact_size(draw_size, Sense::hover());
+                        let drop_shadow = Shadow {
+                            offset: [0, 6],
+                            blur: 16,
+                            spread: 0,
+                            color: Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                        };
+                        ui.painter()
+                            .add(egui::Shape::Rect(drop_shadow.as_shape(slot, cover_r)));
+                        ui.put(
+                            slot,
+                            egui::Image::new(egui::load::SizedTexture::new(tex_id, draw_size))
+                                .uv(uv_rect)
+                                .corner_radius(cover_r),
+                        );
+                        ui.painter().rect_stroke(
+                            slot,
+                            cover_r,
+                            Stroke::new(
+                                0.75_f32,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                            ),
+                            StrokeKind::Inside,
+                        );
+                    } else {
+                        draw_audio_visualizer_sized(
+                            ui,
+                            playing,
+                            t,
+                            energy,
+                            bass,
+                            Vec2::new(76.0, 38.0),
+                        );
+                    }
+
+                    let text_w = (content_w - art_side - 18.0).max(90.0);
+                    ui.vertical(|ui| {
+                        ui.set_max_width(text_w);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(info.display_title())
+                                    .font(font_semibold(14.5))
+                                    .color(ACCENT_ICE),
+                            )
+                            .truncate(),
+                        );
+                        if let Some(artist) = artist_line {
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(artist)
+                                        .font(font_medium(12.0))
+                                        .color(TEXT_MUTED),
+                                )
+                                .truncate(),
+                            );
+                        }
+                        if cover_tex.is_some() {
+                            ui.add_space(6.0);
+                            draw_audio_visualizer_sized(
+                                ui,
+                                playing,
+                                t,
+                                energy,
+                                bass,
+                                Vec2::new(text_w.min(110.0), 16.0),
+                            );
+                        }
+                    });
+                });
+            });
     }
 
     fn paint_audio_ambient_gradients(
@@ -2145,6 +2625,10 @@ impl MediaPlayerApp {
     }
 
     fn render_floating_hud(&mut self, ctx: &egui::Context) {
+        if self.mini_player {
+            self.render_mini_hud(ctx);
+            return;
+        }
         // Sulla Home Screen non mostriamo le pillole floating (niente overlap!)
         let Some(info) = self.player.media().cloned() else {
             self.hud_hovered = false;
@@ -2179,7 +2663,7 @@ impl MediaPlayerApp {
                 let max_w = if self.fullscreen {
                     (screen.width() - 40.0).clamp(260.0, 680.0)
                 } else {
-                    (screen.width() - 324.0).clamp(240.0, 680.0)
+                    (screen.width() - 380.0).clamp(240.0, 680.0)
                 };
                 let backdrop = self.current_glass_backdrop();
                 show_frosted_glass_pill(ui, 22, 12, 6, alpha, glass_intensity, backdrop, |ui| {
@@ -2359,7 +2843,7 @@ impl MediaPlayerApp {
             .order(egui::Order::Middle)
             .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -edge_margin + slide))
             .show(ctx, |ui| {
-                let pill_w = (screen.width() - 40.0).clamp(460.0, 780.0);
+                let pill_w = (screen.width() - 40.0).clamp(460.0, 820.0);
                 let backdrop = self.current_glass_backdrop();
                 let bg_idx = ui.painter().add(egui::Shape::Noop);
                 let inner = egui::Frame::NONE
@@ -2474,6 +2958,460 @@ impl MediaPlayerApp {
         }
 
         self.hud_hovered = hovered;
+    }
+
+    fn render_mini_hud(&mut self, ctx: &egui::Context) {
+        let alpha = smoothstep(self.hud_alpha);
+        if alpha <= 0.0 {
+            self.hud_hovered = false;
+            return;
+        }
+
+        let screen = ctx.screen_rect();
+        let mut hovered = false;
+        let slide = (1.0 - alpha) * 6.0;
+        let glass_intensity = self.settings.glass_intensity;
+        let backdrop = self.current_glass_backdrop();
+
+        let mut exit_mini = false;
+        let mut close_win = false;
+        let mut enter_fs = false;
+
+        let mini_key = format_shortcut_display(&self.settings.shortcuts.mini_player);
+        let exit_tip = if mini_key == "Unbound" {
+            "Exit mini player (Esc)".to_owned()
+        } else {
+            format!("Exit mini player ({mini_key} / Esc)")
+        };
+
+        // --- Pillola top-right: Esci dal Mini Player + Chiudi ---
+        let top_resp = egui::Area::new(Id::new("kino_mini_top_pill"))
+            .order(egui::Order::Middle)
+            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-10.0, 10.0 - slide * 0.5))
+            .show(ctx, |ui| {
+                show_frosted_glass_pill(ui, 16, 6, 4, alpha, glass_intensity, backdrop, |ui| {
+                    ui.set_height(26.0);
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+
+                        if icon_circle_button(
+                            ui,
+                            Id::new("btn_mini_exit"),
+                            26.0,
+                            false,
+                            alpha,
+                            |p, r, c| draw_mini_player_icon(p, r, c, true),
+                        )
+                        .on_hover_text(exit_tip)
+                        .clicked()
+                        {
+                            exit_mini = true;
+                        }
+
+                        // Pulsante chiusura compatto con hover rosso coerente con la title bar
+                        let (close_rect, close_resp) =
+                            ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                        let close_hov = ui.ctx().animate_bool_with_time(
+                            Id::new("btn_mini_close_h"),
+                            close_resp.hovered(),
+                            0.12,
+                        );
+                        let p = ui.painter();
+                        if close_hov > 0.01 {
+                            p.circle_filled(
+                                close_rect.center(),
+                                13.0,
+                                with_alpha(Color32::from_rgb(232, 72, 85), close_hov * alpha),
+                            );
+                        }
+                        let close_col = with_alpha(
+                            lerp_color_rgb(TEXT_PRIMARY, ACCENT_ICE, close_hov),
+                            alpha,
+                        );
+                        draw_close_icon(p, close_rect, close_col);
+                        if close_resp.on_hover_text("Close").clicked() {
+                            close_win = true;
+                        }
+                    });
+                });
+            });
+
+        if top_resp.response.contains_pointer() {
+            hovered = true;
+        }
+
+        // --- Pillola inferiore compatta per i controlli media ---
+        if self.player.media().is_some() {
+            let bot_resp = egui::Area::new(Id::new("kino_mini_bottom_pill"))
+                .order(egui::Order::Middle)
+                .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -10.0 + slide * 0.6))
+                .show(ctx, |ui| {
+                    let pill_w = (screen.width() - 20.0).clamp(220.0, 420.0);
+                    let pad_x: i8 = 12;
+                    let inner_w = (pill_w - (pad_x as f32) * 2.0).max(196.0);
+                    let bg_idx = ui.painter().add(egui::Shape::Noop);
+                    let inner = egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(pad_x, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(inner_w);
+                            ui.vertical(|ui| {
+                                // Timeline compatta
+                                let duration = self.player.duration_secs();
+                                let current = self.player.position_secs();
+                                let display_pos = self.scrub_value.unwrap_or(current);
+                                let frac = if duration > 0.0 {
+                                    (display_pos / duration).clamp(0.0, 1.0) as f32
+                                } else {
+                                    0.0
+                                };
+                                let show_times = inner_w >= 285.0;
+                                let time_w = if duration >= 3600.0 { 48.0 } else { 34.0 };
+                                let bar_w = if show_times {
+                                    (inner_w - time_w * 2.0 - 12.0).max(80.0)
+                                } else {
+                                    inner_w
+                                };
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(inner_w, 16.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if show_times {
+                                            let (cur_rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(time_w, 16.0),
+                                                Sense::hover(),
+                                            );
+                                            paint_ink_centered_text(
+                                                ui.painter(),
+                                                cur_rect,
+                                                egui::Align2::CENTER_CENTER,
+                                                format_time(display_pos),
+                                                font_medium(11.0),
+                                                with_alpha(TEXT_PRIMARY, alpha),
+                                            );
+                                        }
+                                        let (new_frac, dragging, released, _) = pill_progress_bar(
+                                            ui,
+                                            Id::new("mini_timeline_bar"),
+                                            bar_w,
+                                            16.0,
+                                            frac,
+                                            duration > 0.0,
+                                            alpha,
+                                            if duration > 0.0 { Some(duration) } else { None },
+                                            &[],
+                                        );
+                                        if duration > 0.0 {
+                                            if dragging {
+                                                self.scrub_value =
+                                                    Some((new_frac as f64) * duration);
+                                            } else if released {
+                                                self.scrub_value = None;
+                                                self.seek_and_track((new_frac as f64) * duration);
+                                            }
+                                        }
+                                        if show_times {
+                                            let (dur_rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(time_w, 16.0),
+                                                Sense::hover(),
+                                            );
+                                            paint_ink_centered_text(
+                                                ui.painter(),
+                                                dur_rect,
+                                                egui::Align2::CENTER_CENTER,
+                                                format_time(duration),
+                                                font_medium(11.0),
+                                                with_alpha(TEXT_MUTED, alpha),
+                                            );
+                                        }
+                                    },
+                                );
+
+                                ui.add_space(4.0);
+
+                                // Riga trasporto compatta a 3 colonne simmetriche
+                                let row_h = 34.0;
+                                let side_w = 32.0;
+                                let center_w = (inner_w - side_w * 2.0).max(110.0);
+                                let show_track_nav =
+                                    self.playlist.len() > 1 && center_w >= 166.0;
+
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(inner_w, row_h),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+
+                                        // Sinistra: Mute + scroll volume
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(side_w, row_h),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                let muted = self.player.is_muted();
+                                                let vol = self.player.volume();
+                                                let now = Instant::now();
+                                                if let Some(until) = self.vol_scroll_until {
+                                                    if now >= until {
+                                                        self.vol_scroll_until = None;
+                                                    } else {
+                                                        ctx.request_repaint_after(
+                                                            until.saturating_duration_since(now),
+                                                        );
+                                                    }
+                                                }
+                                                let eff_vol = if muted { 0.0 } else { vol };
+                                                let show_vol_num =
+                                                    self.vol_scroll_until.is_some();
+                                                let num_t = ctx.animate_bool_with_time(
+                                                    Id::new("mini_vol_num_fade"),
+                                                    show_vol_num,
+                                                    0.06,
+                                                );
+                                                let icon_alpha =
+                                                    (1.0 - num_t / 0.45).clamp(0.0, 1.0);
+                                                let num_alpha =
+                                                    ((num_t - 0.55) / 0.45).clamp(0.0, 1.0);
+                                                let pct_text =
+                                                    format!("{}", (eff_vol * 100.0).round() as u32);
+
+                                                let mute_resp = icon_circle_button(
+                                                    ui,
+                                                    Id::new("btn_mini_mute"),
+                                                    26.0,
+                                                    false,
+                                                    alpha,
+                                                    |p, r, c| {
+                                                        if icon_alpha > 0.01 {
+                                                            draw_volume_icon(
+                                                                p,
+                                                                r,
+                                                                with_alpha(c, icon_alpha),
+                                                                eff_vol,
+                                                            );
+                                                        }
+                                                        if num_alpha > 0.01 {
+                                                            paint_ink_centered_text(
+                                                                p,
+                                                                r,
+                                                                egui::Align2::CENTER_CENTER,
+                                                                pct_text.clone(),
+                                                                font_semibold(11.0),
+                                                                with_alpha(c, num_alpha),
+                                                            );
+                                                        }
+                                                    },
+                                                )
+                                                .on_hover_text(
+                                                    "Mute (M) • Scroll to adjust volume",
+                                                );
+                                                if mute_resp.clicked() {
+                                                    self.player.toggle_mute();
+                                                }
+                                                if mute_resp.hovered() {
+                                                    let scroll_y = ctx.input(|i| {
+                                                        if i.raw_scroll_delta.y.abs() > 0.0 {
+                                                            i.raw_scroll_delta.y
+                                                        } else {
+                                                            i.smooth_scroll_delta.y
+                                                        }
+                                                    });
+                                                    if scroll_y.abs() > 0.0 {
+                                                        let dv = if scroll_y.abs() >= 20.0 {
+                                                            scroll_y.signum() * 0.05
+                                                        } else {
+                                                            scroll_y * 0.0025
+                                                        };
+                                                        let base = if muted && scroll_y > 0.0 {
+                                                            0.0
+                                                        } else {
+                                                            vol
+                                                        };
+                                                        let new_vol =
+                                                            (base + dv).clamp(0.0, 1.0);
+                                                        self.player.set_volume(new_vol);
+                                                        let hold = Duration::from_secs_f32(
+                                                            VOL_SCROLL_HOLD_SECS,
+                                                        );
+                                                        self.vol_scroll_until = Some(now + hold);
+                                                        self.last_activity = now;
+                                                        ctx.request_repaint_after(hold);
+                                                    }
+                                                }
+                                            },
+                                        );
+
+                                        // Centro: [Prev], Back, Play/Pause, Fwd, [Next]
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(center_w, row_h),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                let spacing =
+                                                    if show_track_nav { 5.0 } else { 8.0 };
+                                                ui.spacing_mut().item_spacing.x = spacing;
+                                                let controls_w = if show_track_nav {
+                                                    24.0 + spacing
+                                                        + 26.0
+                                                        + spacing
+                                                        + 32.0
+                                                        + spacing
+                                                        + 26.0
+                                                        + spacing
+                                                        + 24.0
+                                                } else {
+                                                    26.0 + spacing + 32.0 + spacing + 26.0
+                                                };
+                                                ui.add_space(
+                                                    ((center_w - controls_w) * 0.5).max(0.0),
+                                                );
+
+                                                if show_track_nav {
+                                                    let has_prev = self.playlist.has_prev();
+                                                    if icon_circle_button(
+                                                        ui,
+                                                        Id::new("btn_mini_prev"),
+                                                        24.0,
+                                                        false,
+                                                        if has_prev {
+                                                            alpha
+                                                        } else {
+                                                            alpha * 0.35
+                                                        },
+                                                        |p, r, c| {
+                                                            draw_track_nav_icon(p, r, c, false)
+                                                        },
+                                                    )
+                                                    .on_hover_text("Previous track")
+                                                    .clicked()
+                                                        && has_prev
+                                                    {
+                                                        self.play_prev_track();
+                                                    }
+                                                }
+
+                                                let step = self.settings.seek_step_secs;
+                                                let step_lbl = step as u32;
+                                                if icon_circle_button(
+                                                    ui,
+                                                    Id::new("btn_mini_back"),
+                                                    26.0,
+                                                    false,
+                                                    alpha,
+                                                    |p, r, c| draw_skip_icon(p, r, c, false),
+                                                )
+                                                .on_hover_text(format!("Back {step_lbl}s"))
+                                                .clicked()
+                                                {
+                                                    self.seek_relative_with_feedback(-step);
+                                                }
+
+                                                let morph = self.play_morph;
+                                                let tip = if self.player.is_playing() {
+                                                    "Pause (Space)"
+                                                } else {
+                                                    "Play (Space)"
+                                                };
+                                                if icon_circle_button(
+                                                    ui,
+                                                    Id::new("btn_mini_play"),
+                                                    32.0,
+                                                    true,
+                                                    alpha,
+                                                    |p, r, c| draw_morph_play_pause(p, r, c, morph),
+                                                )
+                                                .on_hover_text(tip)
+                                                .clicked()
+                                                {
+                                                    self.toggle_play_pause_with_feedback();
+                                                }
+
+                                                if icon_circle_button(
+                                                    ui,
+                                                    Id::new("btn_mini_fwd"),
+                                                    26.0,
+                                                    false,
+                                                    alpha,
+                                                    |p, r, c| draw_skip_icon(p, r, c, true),
+                                                )
+                                                .on_hover_text(format!("Forward {step_lbl}s"))
+                                                .clicked()
+                                                {
+                                                    self.seek_relative_with_feedback(step);
+                                                }
+
+                                                if show_track_nav {
+                                                    let has_next = self.playlist.has_next();
+                                                    if icon_circle_button(
+                                                        ui,
+                                                        Id::new("btn_mini_next"),
+                                                        24.0,
+                                                        false,
+                                                        if has_next {
+                                                            alpha
+                                                        } else {
+                                                            alpha * 0.35
+                                                        },
+                                                        |p, r, c| {
+                                                            draw_track_nav_icon(p, r, c, true)
+                                                        },
+                                                    )
+                                                    .on_hover_text("Next track")
+                                                    .clicked()
+                                                        && has_next
+                                                    {
+                                                        self.play_next_track();
+                                                    }
+                                                }
+                                            },
+                                        );
+
+                                        // Destra: Fullscreen
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(side_w, row_h),
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if icon_circle_button(
+                                                    ui,
+                                                    Id::new("btn_mini_fs"),
+                                                    26.0,
+                                                    false,
+                                                    alpha,
+                                                    |p, r, c| draw_fullscreen_icon(p, r, c, false),
+                                                )
+                                                .on_hover_text("Fullscreen (F)")
+                                                .clicked()
+                                                {
+                                                    enter_fs = true;
+                                                }
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                    let shapes = build_frosted_glass_shapes(
+                        inner.response.rect,
+                        20.0,
+                        alpha,
+                        glass_intensity,
+                        backdrop,
+                    );
+                    ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
+                });
+
+            if bot_resp.response.contains_pointer() {
+                hovered = true;
+            }
+        }
+
+        self.hud_hovered = hovered;
+
+        if close_win {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if exit_mini {
+            self.exit_mini_player(ctx);
+        } else if enter_fs {
+            self.toggle_fullscreen(ctx);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3201,9 +4139,17 @@ impl MediaPlayerApp {
             return;
         };
 
-        let base_size = (stage_rect.height() * 0.042).clamp(16.0, 34.0);
-        let font_size = (base_size * self.settings.subtitle_size).clamp(13.0, 44.0);
-        let max_w = (stage_rect.width() * 0.82).max(200.0);
+        let base_size = if self.mini_player {
+            (stage_rect.height() * 0.056).clamp(11.0, 22.0)
+        } else {
+            (stage_rect.height() * 0.042).clamp(16.0, 34.0)
+        };
+        let font_size = if self.mini_player {
+            (base_size * self.settings.subtitle_size).clamp(10.0, 28.0)
+        } else {
+            (base_size * self.settings.subtitle_size).clamp(13.0, 44.0)
+        };
+        let max_w = (stage_rect.width() * 0.86).max(160.0);
 
         let mut job = egui::text::LayoutJob::default();
         job.halign = Align::Center;
@@ -3221,13 +4167,22 @@ impl MediaPlayerApp {
         let painter = ui.painter();
         let galley = painter.layout_job(job);
         let text_size = galley.size();
-        let pad = Vec2::new(14.0, 7.0);
+        let pad = if self.mini_player {
+            Vec2::new(10.0, 4.0)
+        } else {
+            Vec2::new(14.0, 7.0)
+        };
         let box_size = text_size + pad * 2.0;
 
-        let base_margin = (stage_rect.height() * 0.055).clamp(22.0, 52.0);
-        let hud_lift = smoothstep(self.hud_alpha) * 104.0;
-        let bottom_y = (stage_rect.bottom() - base_margin.max(18.0 + hud_lift))
-            .max(stage_rect.top() + box_size.y + 12.0);
+        let base_margin = if self.mini_player {
+            (stage_rect.height() * 0.045).clamp(10.0, 22.0)
+        } else {
+            (stage_rect.height() * 0.055).clamp(22.0, 52.0)
+        };
+        let hud_lift = smoothstep(self.hud_alpha) * if self.mini_player { 68.0 } else { 104.0 };
+        let min_hud_pad = if self.mini_player { 12.0 } else { 18.0 };
+        let bottom_y = (stage_rect.bottom() - base_margin.max(min_hud_pad + hud_lift))
+            .max(stage_rect.top() + box_size.y + 8.0);
         let center_x = stage_rect.center().x;
         let bg_rect = Rect::from_min_size(
             Pos2::new(center_x - box_size.x * 0.5, bottom_y - box_size.y),
@@ -4240,19 +5195,31 @@ impl MediaPlayerApp {
                     },
                 );
 
-                // Colonna destra: Fullscreen + Playlist + Chapters + Subtitles + Picture + Equalizer + Speed
+                // Colonna destra: Fullscreen + Mini Player + Playlist + Chapters + Subtitles + Picture + Equalizer + Speed
                 let has_chapters = self
                     .player
                     .media()
                     .is_some_and(|m| !m.chapters.is_empty());
                 let has_video = self.video_size.is_some();
-                let btn_d = if side_w < 248.0 { 28.0 } else { 30.0 };
+                let btn_d = if side_w < 240.0 {
+                    26.0
+                } else if side_w < 284.0 {
+                    28.0
+                } else {
+                    30.0
+                };
                 ui.allocate_ui_with_layout(
                     Vec2::new(side_w, row_h),
                     Layout::right_to_left(Align::Center),
                     |ui| {
                         ui.set_min_width(side_w);
-                        ui.spacing_mut().item_spacing.x = if side_w < 248.0 { 3.0 } else { 4.0 };
+                        ui.spacing_mut().item_spacing.x = if side_w < 240.0 {
+                            2.0
+                        } else if side_w < 284.0 {
+                            3.0
+                        } else {
+                            4.0
+                        };
 
                         let fs_tip = if self.fullscreen {
                             "Exit fullscreen (F / Esc)"
@@ -4271,6 +5238,26 @@ impl MediaPlayerApp {
                         .clicked()
                         {
                             self.toggle_fullscreen(ctx);
+                        }
+
+                        let mini_key = format_shortcut_display(&self.settings.shortcuts.mini_player);
+                        let mini_tip = if mini_key == "Unbound" {
+                            "Mini player (Always on top)".to_owned()
+                        } else {
+                            format!("Mini player ({mini_key})")
+                        };
+                        if icon_circle_button(
+                            ui,
+                            Id::new("btn_mini_hud"),
+                            btn_d,
+                            false,
+                            alpha,
+                            |p, r, c| draw_mini_player_icon(p, r, c, false),
+                        )
+                        .on_hover_text(mini_tip)
+                        .clicked()
+                        {
+                            self.toggle_mini_player(ctx);
                         }
 
                         let pl_active =
@@ -4556,6 +5543,24 @@ impl MediaPlayerApp {
             }
 
             ui.add_space(4.0);
+            let mini_key = format_shortcut_display(&self.settings.shortcuts.mini_player);
+            let mini_tip = if mini_key == "Unbound" {
+                "Mini player (Always on top)".to_owned()
+            } else {
+                format!("Mini player ({mini_key})")
+            };
+            if window_ctrl_button(
+                ui,
+                Id::new("win_mini_player"),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 32),
+                |p, r, c| draw_mini_player_icon(p, r, c, false),
+            )
+            .on_hover_text(mini_tip)
+            .clicked()
+            {
+                self.toggle_mini_player(ctx);
+            }
+
             if window_ctrl_button(
                 ui,
                 Id::new("win_settings"),
@@ -4620,23 +5625,8 @@ impl MediaPlayerApp {
         let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
             return;
         };
-        let edge = 5.0;
-        let left = pos.x <= rect.left() + edge;
-        let right = pos.x >= rect.right() - edge;
-        let top = pos.y <= rect.top() + edge;
-        let bottom = pos.y >= rect.bottom() - edge;
-
-        let dir = match (left, right, top, bottom) {
-            (true, _, true, _) => Some(egui::ResizeDirection::NorthWest),
-            (_, true, true, _) => Some(egui::ResizeDirection::NorthEast),
-            (true, _, _, true) => Some(egui::ResizeDirection::SouthWest),
-            (_, true, _, true) => Some(egui::ResizeDirection::SouthEast),
-            (true, _, _, _) => Some(egui::ResizeDirection::West),
-            (_, true, _, _) => Some(egui::ResizeDirection::East),
-            (_, _, true, _) => Some(egui::ResizeDirection::North),
-            (_, _, _, true) => Some(egui::ResizeDirection::South),
-            _ => None,
-        };
+        let edge = if self.mini_player { 6.0 } else { 5.0 };
+        let dir = resize_direction_at(rect, pos, edge);
 
         if let Some(d) = dir {
             ctx.set_cursor_icon(match d {
@@ -4660,7 +5650,7 @@ impl MediaPlayerApp {
     }
 
     fn render_resume_prompt(&mut self, ctx: &egui::Context) {
-        if self.settings_open {
+        if self.settings_open || (self.mini_player && ctx.screen_rect().width() < 380.0) {
             return;
         }
         let Some((pos, elapsed)) = self
@@ -4805,8 +5795,16 @@ impl MediaPlayerApp {
         }
 
         let hud_t = smoothstep(self.hud_alpha);
-        let prompt_offset = if self.resume_prompt.is_some() { 50.0 } else { 0.0 };
-        let base_y = lerp(24.0, 74.0, hud_t) + prompt_offset - (1.0 - fade_in) * 6.0;
+        let prompt_offset = if self.resume_prompt.is_some() && !self.mini_player {
+            50.0
+        } else {
+            0.0
+        };
+        let base_y = if self.mini_player {
+            12.0 - (1.0 - fade_in) * 6.0
+        } else {
+            lerp(24.0, 74.0, hud_t) + prompt_offset - (1.0 - fade_in) * 6.0
+        };
         let backdrop = self.current_glass_backdrop();
         let glass_intensity = self.settings.glass_intensity;
         let is_neutral = toast.value == "0 ms";
@@ -4875,6 +5873,18 @@ impl eframe::App for MediaPlayerApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some((size, pos)) = self.pending_mini_geometry.take() {
+            if self.mini_player {
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(MINI_MIN_WINDOW_SIZE));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                if let Some(p) = pos {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(p));
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::AlwaysOnTop,
+                ));
+            }
+        }
         self.handle_window_resize(ctx);
         self.handle_drag_and_drop(ctx);
         self.handle_media_control_events(ctx);
@@ -5365,11 +6375,11 @@ fn draw_morph_play_pause(p: &egui::Painter, r: Rect, c: Color32, t: f32) {
     p.add(egui::Shape::convex_polygon(right_poly, c, Stroke::NONE));
 }
 
-fn draw_center_feedback(p: &egui::Painter, center: Pos2, fb: &CenterFeedback) {
+fn draw_center_feedback(p: &egui::Painter, center: Pos2, fb: &CenterFeedback, scale: f32) {
     let progress = (fb.started.elapsed().as_secs_f32() / FEEDBACK_DURATION_SECS).clamp(0.0, 1.0);
     let eased = ease_out_cubic(progress);
     let alpha = (1.0 - progress).powf(1.4);
-    let radius = lerp(30.0, 48.0, eased);
+    let radius = lerp(30.0, 48.0, eased) * scale;
 
     p.circle_filled(
         center,
@@ -5425,6 +6435,12 @@ fn draw_folder_icon(p: &egui::Painter, r: Rect, c: Color32) {
 fn draw_fullscreen_icon(p: &egui::Painter, r: Rect, c: Color32, is_fs: bool) {
     let glyph = if is_fs { "\u{e5d1}" } else { "\u{e5d0}" };
     draw_material_icon(p, r, glyph, 19.0, c);
+}
+
+fn draw_mini_player_icon(p: &egui::Painter, r: Rect, c: Color32, is_mini: bool) {
+    // Google Material Symbols Rounded: picture_in_picture_alt (enter) / pip_exit (exit)
+    let glyph = if is_mini { "\u{f70d}" } else { "\u{e911}" };
+    draw_material_icon(p, r, glyph, 17.5, c);
 }
 
 fn draw_kino_emblem(ui: &mut egui::Ui, size: f32, pulse: f32) {
@@ -6348,5 +7364,42 @@ mod tests {
 
         let anamorphic = compute_video_rect(stage, 720, 576, Some(16.0 / 9.0), AspectRatio::Auto);
         assert!((anamorphic.width() - 1600.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn mini_window_size_respects_media_aspect_and_bounds() {
+        let widescreen = compute_mini_window_size(Some((1920, 1080)), None, AspectRatio::Auto);
+        assert_eq!(widescreen.x, MINI_DEFAULT_WIDTH);
+        assert!((widescreen.x / widescreen.y - (16.0 / 9.0)).abs() < 0.03);
+
+        let portrait = compute_mini_window_size(Some((1080, 1920)), None, AspectRatio::Auto);
+        assert!(portrait.x >= MINI_MIN_WINDOW_SIZE.x);
+        assert!(portrait.y >= portrait.x);
+
+        let audio_only = compute_mini_window_size(None, None, AspectRatio::Auto);
+        assert_eq!(audio_only, MINI_AUDIO_SIZE);
+    }
+
+    #[test]
+    fn mini_window_pos_places_on_primary_or_parent_monitor() {
+        let size = Vec2::new(420.0, 236.0);
+        let primary_outer = Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::new(1100.0, 700.0));
+        let pos = compute_mini_window_pos(size, Some(primary_outer), Some(Vec2::new(1920.0, 1080.0)))
+            .unwrap();
+        assert_eq!(pos, Pos2::new(1920.0 - 420.0 - 28.0, 1080.0 - 236.0 - 68.0));
+
+        // Secondary monitor with negative X stays anchored near the parent window
+        let secondary_outer =
+            Rect::from_min_size(Pos2::new(-1400.0, 120.0), Vec2::new(1100.0, 700.0));
+        let pos2 =
+            compute_mini_window_pos(size, Some(secondary_outer), Some(Vec2::new(1920.0, 1080.0)))
+                .unwrap();
+        assert_eq!(
+            pos2,
+            Pos2::new(
+                secondary_outer.right() - 420.0 - 24.0,
+                secondary_outer.bottom() - 236.0 - 24.0
+            )
+        );
     }
 }

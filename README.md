@@ -55,7 +55,8 @@ Kino is a native desktop player written in Rust for local video and audio files.
 - Audio mode reads embedded title, artist, album, year, genre, track number, and cover art, then tints the animated background colors to match the cover.
 - Works with system media controls on Windows, macOS, and Linux, showing track info and cover art on media keys, lock screens, and notification widgets.
 - Controls playback speed from `0.5×` to `4.0×` while keeping pitch natural, and includes a 3-band equalizer for Bass, Mid, and Treble (`-12 dB` to `+12 dB`) with `Flat`, `Bass`, `Vocal`, and `Cinema` presets.
-- Lets you rebind all 21 keyboard shortcuts under **Settings → Shortcuts**, including `Ctrl`, `Alt`, and `Shift` combinations (`Cmd` and `Option` on macOS). Assigning a key that is already in use clears the previous binding automatically. Right-click a shortcut to reset it, or click **Reset shortcuts** to restore defaults.
+- Includes a borderless floating **Mini Player** mode that stays on top of other windows while you work. Activate it from the controls bar, the top bar, or with `I`, drag anywhere on the video to move it, resize from any edge, and double-click or press `Esc` to return to the full window.
+- Lets you rebind all 22 keyboard shortcuts under **Settings → Shortcuts**, including `Ctrl`, `Alt`, and `Shift` combinations (`Cmd` and `Option` on macOS). Assigning a key that is already in use clears the previous binding automatically. Right-click a shortcut to reset it, or click **Reset shortcuts** to restore defaults.
 - Opens files, folders, playlists, and subtitles via drag and drop, the file picker, or command-line paths.
 - Keeps the interface out of your way with translucent controls that blur the video behind them and hide after a delay you choose (`1.5s`, `2s`, `3.5s`, or `Off`). You can also scroll over the mute button to adjust volume; the icon shows the percentage while scrolling and fades back afterward.
 - Saves preferences automatically: skip interval (`5s`, `10s`, `15s`, `30s`), loop, autoplay, resume playback, hardware acceleration, HDR tone mapping, default volume, frosted glass intensity, background blur, codec badges, center feedback icons, subtitle size, and shortcuts.
@@ -183,9 +184,10 @@ All shortcuts below are defaults and can be customized in **Settings → Shortcu
 | `A` | Cycle aspect ratio |
 | `PageUp` / `PageDown` | Previous / next track in playlist |
 | `F` | Toggle fullscreen |
+| `I` | Toggle borderless mini player (always on top) |
 | `O` | Open a media file or playlist |
 | `,` | Open / close Settings |
-| `Esc` | Close Settings / popup, or exit fullscreen |
+| `Esc` | Close Settings / popup, or exit fullscreen / mini player |
 | Scroll on mute icon | Adjust volume |
 | Click on video | Play / Pause |
 | Double-click on video | Toggle fullscreen |

@@ -23,12 +23,13 @@ pub enum ShortcutAction {
     PrevTrack,
     NextTrack,
     Fullscreen,
+    MiniPlayer,
     OpenFile,
     Settings,
 }
 
 impl ShortcutAction {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::PlayPause,
         Self::SeekBack,
         Self::SeekForward,
@@ -48,6 +49,7 @@ impl ShortcutAction {
         Self::PrevTrack,
         Self::NextTrack,
         Self::Fullscreen,
+        Self::MiniPlayer,
         Self::OpenFile,
         Self::Settings,
     ];
@@ -73,6 +75,7 @@ impl ShortcutAction {
             Self::PrevTrack => "Previous track",
             Self::NextTrack => "Next track",
             Self::Fullscreen => "Toggle fullscreen",
+            Self::MiniPlayer => "Toggle mini player",
             Self::OpenFile => "Open file",
             Self::Settings => "Toggle settings",
         }
@@ -99,6 +102,7 @@ impl ShortcutAction {
             Self::PrevTrack => "Play the previous item in the playlist",
             Self::NextTrack => "Play the next item in the playlist",
             Self::Fullscreen => "Enter or exit fullscreen mode",
+            Self::MiniPlayer => "Enter or exit borderless always-on-top mini player",
             Self::OpenFile => "Show the open media dialog",
             Self::Settings => "Open or close this settings window",
         }
@@ -125,6 +129,7 @@ impl ShortcutAction {
             Self::PrevTrack => "PageUp",
             Self::NextTrack => "PageDown",
             Self::Fullscreen => "F",
+            Self::MiniPlayer => "I",
             Self::OpenFile => "O",
             Self::Settings => "Comma",
         }
@@ -153,6 +158,7 @@ pub struct ShortcutBindings {
     pub prev_track: String,
     pub next_track: String,
     pub fullscreen: String,
+    pub mini_player: String,
     pub open_file: String,
     pub settings: String,
 }
@@ -183,6 +189,7 @@ impl Default for ShortcutBindings {
             prev_track: ShortcutAction::PrevTrack.default_binding().to_owned(),
             next_track: ShortcutAction::NextTrack.default_binding().to_owned(),
             fullscreen: ShortcutAction::Fullscreen.default_binding().to_owned(),
+            mini_player: ShortcutAction::MiniPlayer.default_binding().to_owned(),
             open_file: ShortcutAction::OpenFile.default_binding().to_owned(),
             settings: ShortcutAction::Settings.default_binding().to_owned(),
         }
@@ -211,6 +218,7 @@ impl ShortcutBindings {
             ShortcutAction::PrevTrack => &self.prev_track,
             ShortcutAction::NextTrack => &self.next_track,
             ShortcutAction::Fullscreen => &self.fullscreen,
+            ShortcutAction::MiniPlayer => &self.mini_player,
             ShortcutAction::OpenFile => &self.open_file,
             ShortcutAction::Settings => &self.settings,
         }
@@ -237,6 +245,7 @@ impl ShortcutBindings {
             ShortcutAction::PrevTrack => &mut self.prev_track,
             ShortcutAction::NextTrack => &mut self.next_track,
             ShortcutAction::Fullscreen => &mut self.fullscreen,
+            ShortcutAction::MiniPlayer => &mut self.mini_player,
             ShortcutAction::OpenFile => &mut self.open_file,
             ShortcutAction::Settings => &mut self.settings,
         }
@@ -797,6 +806,7 @@ mod tests {
     fn shortcuts_parse_assign_and_sanitize() {
         let mut sc = ShortcutBindings::default();
         assert_eq!(format_shortcut_display(&sc.seek_back), "←");
+        assert_eq!(format_shortcut_display(&sc.mini_player), "I");
         assert_eq!(format_shortcut_display(&sc.settings), ",");
         let expected_ctrl_o = if cfg!(target_os = "macos") {
             "⌘ + O"
