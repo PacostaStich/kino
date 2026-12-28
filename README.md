@@ -60,6 +60,20 @@ Kino is a native desktop player written in Rust for local video and audio files.
 - Checks for new versions under **Settings → Credits**. On Windows and macOS it downloads and starts the installer; on Linux it opens the release page.
 - Ships with high-DPI scaling, an app icon, and packaging scripts for Windows, macOS, and Linux.
 
+## Benchmarks
+
+Measured locally on a release build with hardware acceleration enabled, using silent synthetic H.264/AAC test clips at 30 fps (median of 5 runs for startup and idle memory, 3 runs for video playback):
+
+| Metric | Result |
+| :--- | :--- |
+| App executable size (`kino.exe`, excluding bundled FFmpeg files) | 3.96 MB |
+| Startup time (launch to visible window) | 38 ms (30–47 ms) |
+| Idle memory (no file open) | 89 MB private / 252 MB total |
+| 1080p H.264 (30 fps) playback | 143 MB private / 302 MB total · 22.7% CPU |
+| 4K H.264 (30 fps) playback | 414 MB private / 516 MB total · 13.4% CPU |
+
+> **Test setup:** Windows 11 Home (64-bit), Intel Core i5-8400 (6 cores / 6 threads), 32 GB RAM, NVIDIA GeForce RTX 3060. "Private" memory is memory used exclusively by Kino; "total" includes shared system and graphics libraries. Actual figures vary with hardware, drivers, codec, and bitrate.
+
 ## Requirements
 
 - Windows installer: everything needed for playback is included, so you do not need to install FFmpeg separately.
