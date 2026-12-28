@@ -11,6 +11,15 @@ pub const MAX_SPEED: f64 = 4.0;
 pub const EQ_MIN_DB: f32 = -12.0;
 pub const EQ_MAX_DB: f32 = 12.0;
 
+/// Bande audio in tempo reale normalizzate in `0.0..=1.0`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AudioBands {
+    pub level: f32,
+    pub bass: f32,
+    pub mid: f32,
+    pub treble: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EqBands {
     pub bass_db: f32,
@@ -207,6 +216,8 @@ struct SharedAudio {
     samples_played: AtomicU64,
     level_bits: AtomicU32,
     bass_bits: AtomicU32,
+    mid_bits: AtomicU32,
+    treble_bits: AtomicU32,
     eof: AtomicBool,
 }
 
@@ -227,6 +238,8 @@ impl SharedAudio {
             samples_played: AtomicU64::new(0),
             level_bits: AtomicU32::new(0.0_f32.to_bits()),
             bass_bits: AtomicU32::new(0.0_f32.to_bits()),
+            mid_bits: AtomicU32::new(0.0_f32.to_bits()),
+            treble_bits: AtomicU32::new(0.0_f32.to_bits()),
             eof: AtomicBool::new(false),
         }
     }
@@ -401,6 +414,8 @@ impl AudioEngine {
         self.shared.samples_played.store(0, Ordering::Relaxed);
         self.shared.level_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
         self.shared.bass_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.shared.mid_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.shared.treble_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
         self.shared.eof.store(false, Ordering::Relaxed);
         self.shared.buffer.lock().unwrap().clear();
 
@@ -506,16 +521,20 @@ impl AudioEngine {
         self.shared.eof.load(Ordering::Relaxed) && self.shared.buffer.lock().unwrap().is_empty()
     }
 
-    /// Livelli audio in tempo reale `(rms_globale, bassi)` normalizzati in `0.0..=1.0`.
-    pub fn audio_levels(&self) -> (f32, f32) {
+    /// Bande audio in tempo reale (`level`, `bass`, `mid`, `treble`) normalizzate in `0.0..=1.0`.
+    pub fn audio_bands(&self) -> AudioBands {
         if !self.shared.playing.load(Ordering::Relaxed)
             || self.shared.muted.load(Ordering::Relaxed)
+            || self.shared.effective_volume() <= 0.001
         {
-            return (0.0, 0.0);
+            return AudioBands::default();
         }
-        let level = f32::from_bits(self.shared.level_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
-        let bass = f32::from_bits(self.shared.bass_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
-        (level, bass)
+        AudioBands {
+            level: f32::from_bits(self.shared.level_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0),
+            bass: f32::from_bits(self.shared.bass_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0),
+            mid: f32::from_bits(self.shared.mid_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0),
+            treble: f32::from_bits(self.shared.treble_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0),
+        }
     }
 }
 
@@ -538,7 +557,10 @@ where
     let sample_rate = config.sample_rate.0.max(1) as f32;
     let lp_alpha = (1.0 - (-2.0 * std::f32::consts::PI * 160.0 / sample_rate).exp())
         .clamp(0.001, 0.25);
+    let lp_mid_alpha = (1.0 - (-2.0 * std::f32::consts::PI * 2200.0 / sample_rate).exp())
+        .clamp(0.01, 0.85);
     let mut lp_state = 0.0_f32;
+    let mut lp_mid_state = 0.0_f32;
     let mut eq = ThreeBandEq::new(sample_rate, channels);
     let mut was_playing = false;
     device
@@ -548,6 +570,8 @@ where
                 if !shared.playing.load(Ordering::Relaxed) {
                     if was_playing {
                         eq.reset();
+                        lp_state = 0.0;
+                        lp_mid_state = 0.0;
                         was_playing = false;
                     }
                     for out in data.iter_mut() {
@@ -555,6 +579,8 @@ where
                     }
                     shared.level_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
                     shared.bass_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+                    shared.mid_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+                    shared.treble_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
                     return;
                 }
                 was_playing = true;
@@ -565,6 +591,8 @@ where
                 let mut consumed = 0u64;
                 let mut sum_sq = 0.0_f32;
                 let mut bass_sq = 0.0_f32;
+                let mut mid_sq = 0.0_f32;
+                let mut treble_sq = 0.0_f32;
                 let mut frame_acc = 0.0_f32;
                 let mut frame_ch = 0usize;
                 let mut frames = 0usize;
@@ -582,7 +610,12 @@ where
                         if frame_ch == channels {
                             let mono = frame_acc / channels as f32;
                             lp_state += lp_alpha * (mono - lp_state);
+                            lp_mid_state += lp_mid_alpha * (mono - lp_mid_state);
+                            let mid_s = lp_mid_state - lp_state;
+                            let treble_s = mono - lp_mid_state;
                             bass_sq += lp_state * lp_state;
+                            mid_sq += mid_s * mid_s;
+                            treble_sq += treble_s * treble_s;
                             frame_acc = 0.0;
                             frame_ch = 0;
                             frames += 1;
@@ -599,18 +632,25 @@ where
                     shared.samples_played.fetch_add(consumed, Ordering::Relaxed);
                     let rms = (sum_sq / consumed as f32).sqrt();
                     let level = (rms * 5.2).clamp(0.0, 1.0).powf(0.72);
-                    let bass = if frames > 0 {
-                        ((bass_sq / frames as f32).sqrt() * 7.2)
-                            .clamp(0.0, 1.0)
-                            .powf(0.72)
+                    let (bass, mid, treble) = if frames > 0 {
+                        let inv = 1.0 / frames as f32;
+                        (
+                            ((bass_sq * inv).sqrt() * 7.2).clamp(0.0, 1.0).powf(0.72),
+                            ((mid_sq * inv).sqrt() * 6.8).clamp(0.0, 1.0).powf(0.72),
+                            ((treble_sq * inv).sqrt() * 9.5).clamp(0.0, 1.0).powf(0.72),
+                        )
                     } else {
-                        0.0
+                        (0.0, 0.0, 0.0)
                     };
                     shared.level_bits.store(level.to_bits(), Ordering::Relaxed);
                     shared.bass_bits.store(bass.to_bits(), Ordering::Relaxed);
+                    shared.mid_bits.store(mid.to_bits(), Ordering::Relaxed);
+                    shared.treble_bits.store(treble.to_bits(), Ordering::Relaxed);
                 } else {
                     shared.level_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
                     shared.bass_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+                    shared.mid_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+                    shared.treble_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
                 }
             },
             |_err| {},

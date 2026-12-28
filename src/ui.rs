@@ -1,4 +1,4 @@
-use crate::audio::{EqBands, EQ_MAX_DB, EQ_MIN_DB, MAX_SPEED, MIN_SPEED};
+use crate::audio::{AudioBands, EqBands, EQ_MAX_DB, EQ_MIN_DB, MAX_SPEED, MIN_SPEED};
 use crate::media_controls::{file_uri_to_path, SystemMediaControls};
 use crate::player::{
     format_delay_ms, format_time, Player, PlayerState, AUDIO_DELAY_STEP_SECS,
@@ -43,6 +43,170 @@ const RESUME_PROMPT_DURATION_SECS: f32 = 12.0;
 const RESUME_AUTOSAVE_INTERVAL_SECS: f32 = 5.0;
 const HOME_ENTER_DURATION_SECS: f32 = 0.30;
 const VOL_SCROLL_HOLD_SECS: f32 = 0.55;
+const WAVEFORM_TRAIL_LEN: usize = 64;
+const WAVEFORM_TRAIL_INTERVAL_SECS: f32 = 0.024;
+const WAVEFORM_REACTIVE_LOW: f32 = 0.045;
+const WAVEFORM_REACTIVE_HIGH: f32 = 0.16;
+
+/// Stato della waveform nella barra di avanzamento in modalità audio:
+/// anima con un'onda fluida costante quando non c'è abbastanza audio e sfuma
+/// in modo adattivo verso il movimento reattivo guidato dalle bande audio reali.
+#[derive(Debug, Clone)]
+struct AudioWaveformState {
+    phase: f32,
+    reactivity: f32,
+    level: f32,
+    bass: f32,
+    mid: f32,
+    treble: f32,
+    prev_level: f32,
+    trail: [f32; WAVEFORM_TRAIL_LEN],
+    trail_head: usize,
+    trail_accum: f32,
+}
+
+impl Default for AudioWaveformState {
+    fn default() -> Self {
+        Self {
+            phase: 0.0,
+            reactivity: 0.0,
+            level: 0.0,
+            bass: 0.0,
+            mid: 0.0,
+            treble: 0.0,
+            prev_level: 0.0,
+            trail: [0.0; WAVEFORM_TRAIL_LEN],
+            trail_head: 0,
+            trail_accum: 0.0,
+        }
+    }
+}
+
+impl AudioWaveformState {
+    fn reset(&mut self) {
+        self.reactivity = 0.0;
+        self.level = 0.0;
+        self.bass = 0.0;
+        self.mid = 0.0;
+        self.treble = 0.0;
+        self.prev_level = 0.0;
+        self.trail.fill(0.0);
+        self.trail_accum = 0.0;
+    }
+
+    fn update(&mut self, dt: f32, playing: bool, bands: AudioBands) {
+        let target = if playing {
+            bands
+        } else {
+            AudioBands::default()
+        };
+
+        let smooth = |cur: &mut f32, tgt: f32, attack: f32, release: f32| {
+            let rate = if tgt > *cur { attack } else { release };
+            *cur += (tgt - *cur) * (dt * rate).min(1.0);
+            if *cur < 0.002 {
+                *cur = 0.0;
+            }
+        };
+
+        self.prev_level = self.level;
+        smooth(&mut self.level, target.level, 26.0, 7.5);
+        smooth(&mut self.bass, target.bass, 30.0, 8.5);
+        smooth(&mut self.mid, target.mid, 24.0, 8.0);
+        smooth(&mut self.treble, target.treble, 28.0, 9.5);
+
+        let raw_signal = target
+            .level
+            .max(target.bass * 0.92)
+            .max(target.mid * 0.86)
+            .max(target.treble * 0.78);
+        let norm_signal = ((raw_signal - WAVEFORM_REACTIVE_LOW)
+            / (WAVEFORM_REACTIVE_HIGH - WAVEFORM_REACTIVE_LOW))
+            .clamp(0.0, 1.0);
+        let target_reactivity = smoothstep(norm_signal);
+        let react_rate = if target_reactivity > self.reactivity {
+            9.5
+        } else {
+            2.4
+        };
+        self.reactivity += (target_reactivity - self.reactivity) * (dt * react_rate).min(1.0);
+        if self.reactivity < 0.002 {
+            self.reactivity = 0.0;
+        }
+
+        // Fase continua: velocità pacata in idle costante, più viva con musica energica
+        let speed = 1.45 + self.reactivity * (1.10 + self.level * 1.35);
+        self.phase = (self.phase + dt * speed).rem_euclid(std::f32::consts::TAU * 64.0);
+
+        self.trail_accum += dt;
+        while self.trail_accum >= WAVEFORM_TRAIL_INTERVAL_SECS {
+            self.trail_accum -= WAVEFORM_TRAIL_INTERVAL_SECS;
+            let transient = (self.level - self.prev_level).max(0.0) * 1.25;
+            let sample = ((self.level * 0.46
+                + self.bass * 0.36
+                + self.mid * 0.18
+                + transient)
+                * self.reactivity)
+                .clamp(0.0, 1.0);
+            self.trail_head = (self.trail_head + 1) % WAVEFORM_TRAIL_LEN;
+            self.trail[self.trail_head] = sample;
+        }
+    }
+
+    fn sample_trail_raw(&self, frac: f32) -> f32 {
+        let f = frac.clamp(0.0, 1.0) * (WAVEFORM_TRAIL_LEN - 1) as f32;
+        let idx0 = f.floor() as usize;
+        let idx1 = (idx0 + 1).min(WAVEFORM_TRAIL_LEN - 1);
+        let t = f - idx0 as f32;
+        let pos0 = (self.trail_head + WAVEFORM_TRAIL_LEN - idx0) % WAVEFORM_TRAIL_LEN;
+        let pos1 = (self.trail_head + WAVEFORM_TRAIL_LEN - idx1) % WAVEFORM_TRAIL_LEN;
+        lerp(self.trail[pos0], self.trail[pos1], t)
+    }
+
+    fn sample_trail_smooth(&self, frac: f32) -> f32 {
+        let step = 1.5 / (WAVEFORM_TRAIL_LEN - 1) as f32;
+        0.25 * self.sample_trail_raw(frac - step)
+            + 0.50 * self.sample_trail_raw(frac)
+            + 0.25 * self.sample_trail_raw(frac + step)
+    }
+
+    /// Altezza normalizzata `0.0..=1.0` della pillola `bar_idx` su `bar_count` totali,
+    /// con creste morbide e continue nello stile del visualizer sotto la copertina.
+    fn bar_height_norm(&self, bar_idx: usize, bar_count: usize, progress: f32) -> f32 {
+        let s = bar_idx as f32;
+        let u = if bar_count > 1 {
+            s / (bar_count - 1) as f32
+        } else {
+            0.5
+        };
+
+        // Animazione costante morbida e fluida (creste dolci larghe ~7-10 pillole)
+        let w1 = (s * 0.44 - self.phase * 1.9).sin() * 0.5 + 0.5;
+        let w2 = (s * 0.23 + self.phase * 1.15 + 1.0).sin() * 0.5 + 0.5;
+        let idle_wave = w1 * 0.65 + w2 * 0.35;
+        let idle_h = 0.10 + idle_wave * 0.36;
+
+        // Movimento adattivo all'audio: stesse creste morbide guidate da bande e inviluppo reale
+        let dist_head = (u - progress.clamp(0.0, 1.0)).abs().clamp(0.0, 1.0);
+        let trail_val = self.sample_trail_smooth(dist_head * 0.72);
+        let swell = (s * 0.24 - self.phase * 1.5 + 2.0).sin() * 0.5 + 0.5;
+        let ripple = (s * 0.48 - self.phase * 2.8).sin() * 0.5 + 0.5;
+        let sub_ripple = (s * 0.72 + self.phase * 3.8 + 0.9).sin() * 0.5 + 0.5;
+
+        let band_drive = (self.bass * (0.42 + 0.58 * swell) * 0.62
+            + self.mid * (0.35 + 0.65 * ripple) * 0.40
+            + self.treble * (0.30 + 0.70 * sub_ripple) * 0.22)
+            .clamp(0.0, 1.15);
+        let head_boost = 1.0 + 0.16 * (-dist_head * 4.5).exp();
+        let reactive_drive = ((band_drive * 0.68
+            + trail_val * (0.55 + 0.45 * ripple) * 0.52)
+            * head_boost)
+            .clamp(0.0, 1.0);
+        let reactive_h = (0.08 + reactive_drive * 0.92).clamp(0.08, 1.0);
+
+        lerp(idle_h, reactive_h, self.reactivity).clamp(0.0, 1.0)
+    }
+}
 
 const NORMAL_MIN_WINDOW_SIZE: Vec2 = Vec2::new(640.0, 420.0);
 const MINI_MIN_WINDOW_SIZE: Vec2 = Vec2::new(260.0, 146.0);
@@ -498,11 +662,69 @@ fn compute_video_rect(
     Rect::from_center_size(full_rect.center(), display_size)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct WindowGeometry {
     inner_size: Vec2,
     outer_pos: Option<Pos2>,
     maximized: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PendingWindowRestore {
+    geometry: WindowGeometry,
+    wait_exit_fs_frames: u8,
+    apply_frames_left: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RestoreStep {
+    Wait,
+    Apply(WindowGeometry),
+    Done,
+}
+
+impl PendingWindowRestore {
+    const INITIAL_APPLY_FRAMES: u8 = 4;
+
+    fn new(geometry: WindowGeometry) -> Self {
+        Self {
+            geometry,
+            wait_exit_fs_frames: 24,
+            apply_frames_left: Self::INITIAL_APPLY_FRAMES,
+        }
+    }
+
+    fn step(
+        &mut self,
+        vp_fullscreen: bool,
+        vp_maximized: bool,
+        vp_minimized: bool,
+        vp_inner_size: Option<Vec2>,
+    ) -> RestoreStep {
+        if vp_fullscreen && self.wait_exit_fs_frames > 0 {
+            self.wait_exit_fs_frames -= 1;
+            return RestoreStep::Wait;
+        }
+        if self.apply_frames_left == 0 {
+            return RestoreStep::Done;
+        }
+        if self.apply_frames_left < Self::INITIAL_APPLY_FRAMES && !vp_minimized {
+            let size_ok = if self.geometry.maximized {
+                vp_maximized
+            } else {
+                vp_inner_size.is_some_and(|s| {
+                    (s.x - self.geometry.inner_size.x).abs() <= 6.0
+                        && (s.y - self.geometry.inner_size.y).abs() <= 6.0
+                })
+            };
+            if size_ok {
+                self.apply_frames_left = 0;
+                return RestoreStep::Done;
+            }
+        }
+        self.apply_frames_left -= 1;
+        RestoreStep::Apply(self.geometry)
+    }
 }
 
 fn compute_mini_window_size(
@@ -661,19 +883,23 @@ pub struct MediaPlayerApp {
     logo_small_texture: Option<egui::TextureHandle>,
     scrub_value: Option<f64>,
     fullscreen: bool,
+    fullscreen_from_mini: bool,
     mini_player: bool,
     saved_normal_window: Option<WindowGeometry>,
     saved_mini_window: Option<WindowGeometry>,
-    pending_mini_geometry: Option<(Vec2, Option<Pos2>)>,
+    pending_mini_geometry: Option<PendingWindowRestore>,
+    pending_normal_geometry: Option<PendingWindowRestore>,
     last_activity: Instant,
     last_pointer_pos: Option<Pos2>,
     hud_alpha: f32,
     hud_hovered: bool,
     vol_swiping: bool,
     vol_scroll_until: Option<Instant>,
+    vol_scroll_accum: f32,
     play_morph: f32, // 0.0 = Play triangle, 1.0 = Pause bars
     audio_energy: f32,
     audio_bass: f32,
+    audio_waveform: AudioWaveformState,
     feedback: Option<CenterFeedback>,
     home_enter_at: Option<Instant>,
     started_at: Instant,
@@ -762,19 +988,23 @@ impl MediaPlayerApp {
             logo_small_texture,
             scrub_value: None,
             fullscreen: false,
+            fullscreen_from_mini: false,
             mini_player: false,
             saved_normal_window: None,
             saved_mini_window: None,
             pending_mini_geometry: None,
+            pending_normal_geometry: None,
             last_activity: now,
             last_pointer_pos: None,
             hud_alpha: 1.0,
             hud_hovered: false,
             vol_swiping: false,
             vol_scroll_until: None,
+            vol_scroll_accum: 0.0,
             play_morph: 0.0,
             audio_energy: 0.0,
             audio_bass: 0.0,
+            audio_waveform: AudioWaveformState::default(),
             feedback: None,
             home_enter_at: None,
             started_at: now,
@@ -994,6 +1224,7 @@ impl MediaPlayerApp {
         }
         self.last_video_rect = None;
         self.scrub_value = None;
+        self.audio_waveform.reset();
         self.track_end_handled = false;
         self.last_activity = Instant::now();
 
@@ -1112,12 +1343,14 @@ impl MediaPlayerApp {
         self.last_hud_popover = HudPopover::None;
         self.feedback = None;
         self.play_morph = 0.0;
+        self.audio_energy = 0.0;
+        self.audio_bass = 0.0;
+        self.audio_waveform.reset();
         self.hud_hovered = false;
         self.hud_alpha = 1.0;
         self.home_enter_at = Some(Instant::now());
         if self.fullscreen {
-            self.fullscreen = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            self.exit_fullscreen(ctx);
         }
         if self.mini_player {
             self.exit_mini_player(ctx);
@@ -1250,8 +1483,57 @@ impl MediaPlayerApp {
             .set_image_adjust(self.image_controls.brightness, self.image_controls.contrast);
     }
 
+    fn normal_restore_geometry(&self) -> WindowGeometry {
+        let mut restore = self.saved_normal_window.unwrap_or(WindowGeometry {
+            inner_size: Vec2::new(1100.0, 700.0),
+            outer_pos: None,
+            maximized: false,
+        });
+        restore.inner_size = restore.inner_size.max(NORMAL_MIN_WINDOW_SIZE);
+        restore
+    }
+
+    fn apply_normal_window_geometry(&self, ctx: &egui::Context, restore: WindowGeometry) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::Normal,
+        ));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
+            NORMAL_MIN_WINDOW_SIZE,
+        ));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+            restore.inner_size.max(NORMAL_MIN_WINDOW_SIZE),
+        ));
+        if restore.maximized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        } else if let Some(pos) = restore.outer_pos {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+        }
+    }
+
+    fn exit_fullscreen(&mut self, ctx: &egui::Context) {
+        if !self.fullscreen {
+            return;
+        }
+        self.fullscreen = false;
+        self.last_activity = Instant::now();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        if self.fullscreen_from_mini {
+            // Entrando in fullscreen dalla mini mode, il WM ha salvato le dimensioni mini come
+            // geometria pre-fullscreen: appena esce dal fullscreen ripristiniamo la finestra normale.
+            self.fullscreen_from_mini = false;
+            let restore = self.normal_restore_geometry();
+            self.pending_normal_geometry = Some(PendingWindowRestore::new(restore));
+            ctx.request_repaint();
+        }
+    }
+
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
-        if self.mini_player {
+        if self.fullscreen {
+            self.exit_fullscreen(ctx);
+            return;
+        }
+        let from_mini = self.mini_player;
+        if from_mini {
             self.save_mini_window_geometry(ctx);
             self.mini_player = false;
             self.pending_mini_geometry = None;
@@ -1262,9 +1544,11 @@ impl MediaPlayerApp {
                 NORMAL_MIN_WINDOW_SIZE,
             ));
         }
-        self.fullscreen = !self.fullscreen;
+        self.pending_normal_geometry = None;
+        self.fullscreen = true;
+        self.fullscreen_from_mini = from_mini;
         self.last_activity = Instant::now();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
     }
 
     fn save_mini_window_geometry(&mut self, ctx: &egui::Context) {
@@ -1317,11 +1601,13 @@ impl MediaPlayerApp {
 
         if was_fullscreen {
             self.fullscreen = false;
+            self.fullscreen_from_mini = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
         if maximized {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
         }
+        self.pending_normal_geometry = None;
 
         self.settings_open = false;
         self.hud_popover = HudPopover::None;
@@ -1357,7 +1643,12 @@ impl MediaPlayerApp {
             egui::WindowLevel::AlwaysOnTop,
         ));
         if was_fullscreen || maximized {
-            self.pending_mini_geometry = Some((target_size, target_pos));
+            self.pending_mini_geometry = Some(PendingWindowRestore::new(WindowGeometry {
+                inner_size: target_size,
+                outer_pos: target_pos,
+                maximized: false,
+            }));
+            ctx.request_repaint();
         }
     }
 
@@ -1367,28 +1658,13 @@ impl MediaPlayerApp {
         }
         self.save_mini_window_geometry(ctx);
         self.mini_player = false;
+        self.fullscreen_from_mini = false;
         self.pending_mini_geometry = None;
+        self.pending_normal_geometry = None;
         self.last_activity = Instant::now();
 
-        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-            egui::WindowLevel::Normal,
-        ));
-        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
-            NORMAL_MIN_WINDOW_SIZE,
-        ));
-
-        let restore = self.saved_normal_window.unwrap_or(WindowGeometry {
-            inner_size: Vec2::new(1100.0, 700.0),
-            outer_pos: None,
-            maximized: false,
-        });
-        let restore_size = restore.inner_size.max(NORMAL_MIN_WINDOW_SIZE);
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(restore_size));
-        if restore.maximized {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-        } else if let Some(pos) = restore.outer_pos {
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
-        }
+        let restore = self.normal_restore_geometry();
+        self.apply_normal_window_geometry(ctx, restore);
     }
 
     fn handle_media_control_events(&mut self, ctx: &egui::Context) {
@@ -1780,21 +2056,20 @@ impl MediaPlayerApp {
         }
 
         // 2b. Livelli audio reattivi (attacco veloce, rilascio morbido)
-        let (target_energy, target_bass) = if !has_video && self.player.is_playing() {
-            self.player.audio_levels()
+        let audio_mode = self.is_audio_mode();
+        let bands = if audio_mode && self.player.is_playing() {
+            self.player.audio_bands()
         } else {
-            (0.0, 0.0)
+            AudioBands::default()
         };
-        let energy_rate = if target_energy > self.audio_energy { 26.0 } else { 7.5 };
-        let bass_rate = if target_bass > self.audio_bass { 30.0 } else { 8.5 };
-        self.audio_energy += (target_energy - self.audio_energy) * (dt * energy_rate).min(1.0);
-        self.audio_bass += (target_bass - self.audio_bass) * (dt * bass_rate).min(1.0);
-        if self.audio_energy < 0.002 {
-            self.audio_energy = 0.0;
+        if audio_mode {
+            self.audio_waveform
+                .update(dt, self.player.is_playing(), bands);
+        } else {
+            self.audio_waveform.reset();
         }
-        if self.audio_bass < 0.002 {
-            self.audio_bass = 0.0;
-        }
+        self.audio_energy = self.audio_waveform.level;
+        self.audio_bass = self.audio_waveform.bass;
 
         // 3. Scadenza feedback centrale, OSD toast, banner ripresa e transizione ritorno alla home
         if let Some(fb) = &self.feedback {
@@ -1821,10 +2096,65 @@ impl MediaPlayerApp {
         target_hud == 0.0 && self.hud_alpha <= 0.05 && self.resume_prompt.is_none()
     }
 
+    fn is_audio_mode(&self) -> bool {
+        self.player.media().is_some_and(|m| m.video.is_none())
+            && !matches!(self.player.state(), PlayerState::Error(_))
+    }
+
+    fn handle_volume_icon_scroll(&mut self, ctx: &egui::Context, now: Instant) {
+        let mut steps: i32 = 0;
+        ctx.input(|i| {
+            for ev in &i.events {
+                if let egui::Event::MouseWheel { unit, delta, .. } = ev {
+                    if delta.y.abs() <= f32::EPSILON {
+                        continue;
+                    }
+                    match unit {
+                        egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                            self.vol_scroll_accum = 0.0;
+                            steps += if delta.y > 0.0 { 1 } else { -1 };
+                        }
+                        egui::MouseWheelUnit::Point => {
+                            if self.vol_scroll_accum != 0.0
+                                && self.vol_scroll_accum.signum() != delta.y.signum()
+                            {
+                                self.vol_scroll_accum = 0.0;
+                            }
+                            self.vol_scroll_accum += delta.y;
+                            const POINT_STEP: f32 = 24.0;
+                            while self.vol_scroll_accum >= POINT_STEP {
+                                self.vol_scroll_accum -= POINT_STEP;
+                                steps += 1;
+                            }
+                            while self.vol_scroll_accum <= -POINT_STEP {
+                                self.vol_scroll_accum += POINT_STEP;
+                                steps -= 1;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        if steps != 0 {
+            let new_vol = step_volume_by_five_percent(
+                self.player.volume(),
+                self.player.is_muted(),
+                steps,
+            );
+            self.player.set_volume(new_vol);
+            let hold = Duration::from_secs_f32(VOL_SCROLL_HOLD_SECS);
+            self.vol_scroll_until = Some(now + hold);
+            self.last_activity = now;
+            ctx.request_repaint_after(hold);
+        }
+    }
+
     fn is_animating(&self) -> bool {
         let hud_anim = self.hud_alpha > 0.0 && self.hud_alpha < 1.0;
         let morph_anim = self.play_morph > 0.01 && self.play_morph < 0.99;
-        let audio_anim = self.audio_energy > 0.0 || self.audio_bass > 0.0;
+        let audio_anim =
+            self.audio_energy > 0.0 || self.audio_bass > 0.0 || self.audio_waveform.reactivity > 0.0;
         let feedback_anim = self.feedback.is_some();
         let osd_anim = self.osd_toast.is_some() || self.resume_prompt.is_some();
         let home_anim = self.home_enter_at.is_some();
@@ -2106,11 +2436,6 @@ impl MediaPlayerApp {
     }
 
     fn render_mini_audio_stage(&mut self, ctx: &egui::Context, info: &crate::probe::MediaInfo) {
-        let t = self.started_at.elapsed().as_secs_f32();
-        let playing = self.player.is_playing();
-        let energy = self.audio_energy;
-        let bass = self.audio_bass;
-
         if self.cover_texture.is_none() {
             if let Some(cover) = &info.cover_art {
                 let img = egui::ColorImage::from_rgba_unmultiplied(
@@ -2145,9 +2470,9 @@ impl MediaPlayerApp {
             .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, y_shift))
             .show(ctx, |ui| {
                 ui.set_width(content_w);
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    if let (Some(tex_id), Some((cw, ch))) = (cover_tex, cover_dims) {
+                if let (Some(tex_id), Some((cw, ch))) = (cover_tex, cover_dims) {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
                         let draw_size = Vec2::splat(art_side);
                         let uv_rect = if cw > ch {
                             let frac = ch as f32 / cw.max(1) as f32;
@@ -2185,20 +2510,33 @@ impl MediaPlayerApp {
                             ),
                             StrokeKind::Inside,
                         );
-                    } else {
-                        draw_audio_visualizer_sized(
-                            ui,
-                            playing,
-                            t,
-                            energy,
-                            bass,
-                            Vec2::new(76.0, 38.0),
-                        );
-                    }
 
-                    let text_w = (content_w - art_side - 18.0).max(90.0);
-                    ui.vertical(|ui| {
-                        ui.set_max_width(text_w);
+                        let text_w = (content_w - art_side - 18.0).max(90.0);
+                        ui.vertical(|ui| {
+                            ui.set_max_width(text_w);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(info.display_title())
+                                        .font(font_semibold(14.5))
+                                        .color(ACCENT_ICE),
+                                )
+                                .truncate(),
+                            );
+                            if let Some(artist) = artist_line {
+                                ui.add_space(2.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(artist)
+                                            .font(font_medium(12.0))
+                                            .color(TEXT_MUTED),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        });
+                    });
+                } else {
+                    ui.vertical_centered(|ui| {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(info.display_title())
@@ -2218,19 +2556,8 @@ impl MediaPlayerApp {
                                 .truncate(),
                             );
                         }
-                        if cover_tex.is_some() {
-                            ui.add_space(6.0);
-                            draw_audio_visualizer_sized(
-                                ui,
-                                playing,
-                                t,
-                                energy,
-                                bass,
-                                Vec2::new(text_w.min(110.0), 16.0),
-                            );
-                        }
                     });
-                });
+                }
             });
     }
 
@@ -2386,9 +2713,7 @@ impl MediaPlayerApp {
     }
 
     fn render_audio_stage(&mut self, ctx: &egui::Context, info: &crate::probe::MediaInfo) {
-        let t = self.started_at.elapsed().as_secs_f32();
         let playing = self.player.is_playing();
-        let energy = self.audio_energy;
         let bass = self.audio_bass;
 
         if self.cover_texture.is_none() {
@@ -2517,20 +2842,9 @@ impl MediaPlayerApp {
                                     ),
                                     StrokeKind::Inside,
                                 );
-                                ui.add_space(12.0);
-                                draw_audio_visualizer_sized(
-                                    ui,
-                                    playing,
-                                    t,
-                                    energy,
-                                    bass,
-                                    Vec2::new(168.0, 24.0),
-                                );
-                            } else {
-                                draw_audio_visualizer(ui, playing, t, energy, bass);
+                                ui.add_space(16.0);
                             }
 
-                            ui.add_space(16.0);
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(info.display_title())
@@ -3071,14 +3385,16 @@ impl MediaPlayerApp {
                                 } else {
                                     inner_w
                                 };
+                                let audio_mode = self.is_audio_mode();
+                                let row_h = if audio_mode { 20.0 } else { 16.0 };
                                 ui.allocate_ui_with_layout(
-                                    Vec2::new(inner_w, 16.0),
+                                    Vec2::new(inner_w, row_h),
                                     Layout::left_to_right(Align::Center),
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         if show_times {
                                             let (cur_rect, _) = ui.allocate_exact_size(
-                                                Vec2::new(time_w, 16.0),
+                                                Vec2::new(time_w, row_h),
                                                 Sense::hover(),
                                             );
                                             paint_ink_centered_text(
@@ -3090,17 +3406,33 @@ impl MediaPlayerApp {
                                                 with_alpha(TEXT_PRIMARY, alpha),
                                             );
                                         }
-                                        let (new_frac, dragging, released, _) = pill_progress_bar(
-                                            ui,
-                                            Id::new("mini_timeline_bar"),
-                                            bar_w,
-                                            16.0,
-                                            frac,
-                                            duration > 0.0,
-                                            alpha,
-                                            if duration > 0.0 { Some(duration) } else { None },
-                                            &[],
-                                        );
+                                        let (new_frac, dragging, released, _) = if audio_mode {
+                                            waveform_progress_bar(
+                                                ui,
+                                                Id::new("mini_timeline_bar"),
+                                                bar_w,
+                                                row_h,
+                                                frac,
+                                                duration > 0.0,
+                                                alpha,
+                                                if duration > 0.0 { Some(duration) } else { None },
+                                                &[],
+                                                &self.audio_waveform,
+                                                true,
+                                            )
+                                        } else {
+                                            pill_progress_bar(
+                                                ui,
+                                                Id::new("mini_timeline_bar"),
+                                                bar_w,
+                                                row_h,
+                                                frac,
+                                                duration > 0.0,
+                                                alpha,
+                                                if duration > 0.0 { Some(duration) } else { None },
+                                                &[],
+                                            )
+                                        };
                                         if duration > 0.0 {
                                             if dragging {
                                                 self.scrub_value =
@@ -3112,7 +3444,7 @@ impl MediaPlayerApp {
                                         }
                                         if show_times {
                                             let (dur_rect, _) = ui.allocate_exact_size(
-                                                Vec2::new(time_w, 16.0),
+                                                Vec2::new(time_w, row_h),
                                                 Sense::hover(),
                                             );
                                             paint_ink_centered_text(
@@ -3208,34 +3540,9 @@ impl MediaPlayerApp {
                                                     self.player.toggle_mute();
                                                 }
                                                 if mute_resp.hovered() {
-                                                    let scroll_y = ctx.input(|i| {
-                                                        if i.raw_scroll_delta.y.abs() > 0.0 {
-                                                            i.raw_scroll_delta.y
-                                                        } else {
-                                                            i.smooth_scroll_delta.y
-                                                        }
-                                                    });
-                                                    if scroll_y.abs() > 0.0 {
-                                                        let dv = if scroll_y.abs() >= 20.0 {
-                                                            scroll_y.signum() * 0.05
-                                                        } else {
-                                                            scroll_y * 0.0025
-                                                        };
-                                                        let base = if muted && scroll_y > 0.0 {
-                                                            0.0
-                                                        } else {
-                                                            vol
-                                                        };
-                                                        let new_vol =
-                                                            (base + dv).clamp(0.0, 1.0);
-                                                        self.player.set_volume(new_vol);
-                                                        let hold = Duration::from_secs_f32(
-                                                            VOL_SCROLL_HOLD_SECS,
-                                                        );
-                                                        self.vol_scroll_until = Some(now + hold);
-                                                        self.last_activity = now;
-                                                        ctx.request_repaint_after(hold);
-                                                    }
+                                                    self.handle_volume_icon_scroll(ctx, now);
+                                                } else {
+                                                    self.vol_scroll_accum = 0.0;
                                                 }
                                             },
                                         );
@@ -4716,15 +5023,17 @@ impl MediaPlayerApp {
             Vec::new()
         };
         let mut hover_out: Option<TimelineHover> = None;
+        let audio_mode = self.is_audio_mode();
+        let row_h = if audio_mode { 28.0 } else { 20.0 };
 
         ui.allocate_ui_with_layout(
-            Vec2::new(row_w, 20.0),
+            Vec2::new(row_w, row_h),
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
 
                 let time_w = if duration >= 3600.0 { 54.0 } else { 38.0 };
-                let (cur_rect, _) = ui.allocate_exact_size(Vec2::new(time_w, 20.0), Sense::hover());
+                let (cur_rect, _) = ui.allocate_exact_size(Vec2::new(time_w, row_h), Sense::hover());
                 paint_ink_centered_text(
                     ui.painter(),
                     cur_rect,
@@ -4741,17 +5050,33 @@ impl MediaPlayerApp {
                     0.0
                 };
 
-                let (new_frac, dragging, released, hover) = pill_progress_bar(
-                    ui,
-                    Id::new("timeline_bar"),
-                    bar_w,
-                    20.0,
-                    frac,
-                    duration > 0.0,
-                    alpha,
-                    if duration > 0.0 { Some(duration) } else { None },
-                    &chapter_fracs,
-                );
+                let (new_frac, dragging, released, hover) = if audio_mode {
+                    waveform_progress_bar(
+                        ui,
+                        Id::new("timeline_bar"),
+                        bar_w,
+                        row_h,
+                        frac,
+                        duration > 0.0,
+                        alpha,
+                        if duration > 0.0 { Some(duration) } else { None },
+                        &chapter_fracs,
+                        &self.audio_waveform,
+                        false,
+                    )
+                } else {
+                    pill_progress_bar(
+                        ui,
+                        Id::new("timeline_bar"),
+                        bar_w,
+                        row_h,
+                        frac,
+                        duration > 0.0,
+                        alpha,
+                        if duration > 0.0 { Some(duration) } else { None },
+                        &chapter_fracs,
+                    )
+                };
                 hover_out = hover;
 
                 if duration > 0.0 {
@@ -4763,7 +5088,7 @@ impl MediaPlayerApp {
                     }
                 }
 
-                let (dur_rect, _) = ui.allocate_exact_size(Vec2::new(time_w, 20.0), Sense::hover());
+                let (dur_rect, _) = ui.allocate_exact_size(Vec2::new(time_w, row_h), Sense::hover());
                 paint_ink_centered_text(
                     ui.painter(),
                     dur_rect,
@@ -5051,27 +5376,9 @@ impl MediaPlayerApp {
                             self.player.toggle_mute();
                         }
                         if mute_resp.hovered() {
-                            let scroll_y = ctx.input(|i| {
-                                if i.raw_scroll_delta.y.abs() > 0.0 {
-                                    i.raw_scroll_delta.y
-                                } else {
-                                    i.smooth_scroll_delta.y
-                                }
-                            });
-                            if scroll_y.abs() > 0.0 {
-                                let dv = if scroll_y.abs() >= 20.0 {
-                                    scroll_y.signum() * 0.05
-                                } else {
-                                    scroll_y * 0.0025
-                                };
-                                let base = if muted && scroll_y > 0.0 { 0.0 } else { vol };
-                                let new_vol = (base + dv).clamp(0.0, 1.0);
-                                self.player.set_volume(new_vol);
-                                let hold = Duration::from_secs_f32(VOL_SCROLL_HOLD_SECS);
-                                self.vol_scroll_until = Some(now + hold);
-                                self.last_activity = now;
-                                ctx.request_repaint_after(hold);
-                            }
+                            self.handle_volume_icon_scroll(ctx, now);
+                        } else {
+                            self.vol_scroll_accum = 0.0;
                         }
 
                         let (new_vol, dragging, released, _) = pill_progress_bar(
@@ -5195,7 +5502,7 @@ impl MediaPlayerApp {
                     },
                 );
 
-                // Colonna destra: Fullscreen + Mini Player + Playlist + Chapters + Subtitles + Picture + Equalizer + Speed
+                // Colonna destra: Fullscreen + Playlist + Chapters + Subtitles + Picture + Equalizer + Speed
                 let has_chapters = self
                     .player
                     .media()
@@ -5238,26 +5545,6 @@ impl MediaPlayerApp {
                         .clicked()
                         {
                             self.toggle_fullscreen(ctx);
-                        }
-
-                        let mini_key = format_shortcut_display(&self.settings.shortcuts.mini_player);
-                        let mini_tip = if mini_key == "Unbound" {
-                            "Mini player (Always on top)".to_owned()
-                        } else {
-                            format!("Mini player ({mini_key})")
-                        };
-                        if icon_circle_button(
-                            ui,
-                            Id::new("btn_mini_hud"),
-                            btn_d,
-                            false,
-                            alpha,
-                            |p, r, c| draw_mini_player_icon(p, r, c, false),
-                        )
-                        .on_hover_text(mini_tip)
-                        .clicked()
-                        {
-                            self.toggle_mini_player(ctx);
                         }
 
                         let pl_active =
@@ -5543,6 +5830,22 @@ impl MediaPlayerApp {
             }
 
             ui.add_space(4.0);
+            if window_ctrl_button(
+                ui,
+                Id::new("win_settings"),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 32),
+                draw_gear_icon,
+            )
+            .on_hover_text("Settings & Credits (,)")
+            .clicked()
+            {
+                self.settings_open = !self.settings_open;
+                if self.settings_open {
+                    self.hud_popover = HudPopover::None;
+                }
+                self.last_activity = Instant::now();
+            }
+
             let mini_key = format_shortcut_display(&self.settings.shortcuts.mini_player);
             let mini_tip = if mini_key == "Unbound" {
                 "Mini player (Always on top)".to_owned()
@@ -5559,22 +5862,6 @@ impl MediaPlayerApp {
             .clicked()
             {
                 self.toggle_mini_player(ctx);
-            }
-
-            if window_ctrl_button(
-                ui,
-                Id::new("win_settings"),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 32),
-                draw_gear_icon,
-            )
-            .on_hover_text("Settings & Credits (,)")
-            .clicked()
-            {
-                self.settings_open = !self.settings_open;
-                if self.settings_open {
-                    self.hud_popover = HudPopover::None;
-                }
-                self.last_activity = Instant::now();
             }
 
             let update_badge = match self.updater.state() {
@@ -5873,16 +6160,56 @@ impl eframe::App for MediaPlayerApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if let Some((size, pos)) = self.pending_mini_geometry.take() {
-            if self.mini_player {
-                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(MINI_MIN_WINDOW_SIZE));
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-                if let Some(p) = pos {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(p));
+        let (vp_fullscreen, vp_maximized, vp_minimized, vp_inner_size) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.fullscreen.unwrap_or(false),
+                vp.maximized.unwrap_or(false),
+                vp.minimized.unwrap_or(false),
+                vp.inner_rect.map(|r| r.size()),
+            )
+        });
+
+        if let Some(mut pending) = self.pending_mini_geometry.take() {
+            if self.mini_player && !self.fullscreen {
+                match pending.step(vp_fullscreen, vp_maximized, vp_minimized, vp_inner_size) {
+                    RestoreStep::Wait => {
+                        self.pending_mini_geometry = Some(pending);
+                        ctx.request_repaint();
+                    }
+                    RestoreStep::Apply(geom) => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
+                            MINI_MIN_WINDOW_SIZE,
+                        ));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(geom.inner_size));
+                        if let Some(p) = geom.outer_pos {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(p));
+                        }
+                        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                            egui::WindowLevel::AlwaysOnTop,
+                        ));
+                        self.pending_mini_geometry = Some(pending);
+                        ctx.request_repaint();
+                    }
+                    RestoreStep::Done => {}
                 }
-                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-                    egui::WindowLevel::AlwaysOnTop,
-                ));
+            }
+        }
+
+        if let Some(mut pending) = self.pending_normal_geometry.take() {
+            if !self.mini_player && !self.fullscreen {
+                match pending.step(vp_fullscreen, vp_maximized, vp_minimized, vp_inner_size) {
+                    RestoreStep::Wait => {
+                        self.pending_normal_geometry = Some(pending);
+                        ctx.request_repaint();
+                    }
+                    RestoreStep::Apply(geom) => {
+                        self.apply_normal_window_geometry(ctx, geom);
+                        self.pending_normal_geometry = Some(pending);
+                        ctx.request_repaint();
+                    }
+                    RestoreStep::Done => {}
+                }
             }
         }
         self.handle_window_resize(ctx);
@@ -6009,8 +6336,13 @@ impl eframe::App for MediaPlayerApp {
             self.player.is_muted(),
         );
 
+        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let audio_waveform_anim =
+            !is_minimized && self.is_audio_mode() && self.hud_alpha > 0.01;
+
         let needs_repaint = self.player.is_playing()
             || self.is_animating()
+            || audio_waveform_anim
             || self.player.needs_preview_frame()
             || self.subtitles.is_loading()
             || self.thumbnails.is_pending()
@@ -6328,6 +6660,189 @@ fn pill_progress_bar(
     (out, dragging, released, hover_info)
 }
 
+/// Barra di avanzamento waveform per la modalità audio:
+/// reagisce in tempo reale alle bande audio e mantiene un'animazione d'onda costante
+/// quando l'audio è assente o sotto soglia. Parte percorsa arancione Kino, resto grigio.
+#[allow(clippy::too_many_arguments)]
+fn waveform_progress_bar(
+    ui: &mut egui::Ui,
+    id: Id,
+    width: f32,
+    height: f32,
+    value: f32,
+    enabled: bool,
+    alpha: f32,
+    duration_for_hover: Option<f64>,
+    chapter_markers: &[f32],
+    waveform: &AudioWaveformState,
+    compact: bool,
+) -> (f32, bool, bool, Option<TimelineHover>) {
+    let sense = if enabled {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+    let pad = if rect.width() > 24.0 { 6.0 } else { 0.0 };
+    let track_left = rect.left() + pad;
+    let track_right = rect.right() - pad;
+    let track_w = (track_right - track_left).max(1.0);
+
+    let mut out = value.clamp(0.0, 1.0);
+    let dragging = enabled && resp.dragged();
+    let released = enabled && (resp.drag_stopped() || resp.clicked());
+
+    if enabled && (dragging || released) {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            out = ((pos.x - track_left) / track_w).clamp(0.0, 1.0);
+        }
+    }
+
+    let active_t = ui.ctx().animate_bool_with_time(
+        id.with("wf_act"),
+        enabled && (resp.hovered() || dragging),
+        0.14,
+    );
+
+    let cy = rect.center().y;
+    let playhead_x = track_left + track_w * out;
+    let hover_pos = resp.hover_pos().or_else(|| {
+        if dragging {
+            resp.interact_pointer_pos()
+        } else {
+            None
+        }
+    });
+    let hover_x = hover_pos.map(|pos| pos.x.clamp(track_left, track_right));
+
+    let (bar_w, gap, min_h, max_h_idle, max_h_active) = if compact {
+        (4.2_f32, 3.2_f32, 4.5_f32, (height - 4.0).max(12.0), (height - 1.5).max(14.0))
+    } else {
+        (6.0_f32, 4.6_f32, 6.2_f32, (height - 5.0).max(18.0), (height - 2.0).max(22.0))
+    };
+    let pitch = bar_w + gap;
+    let max_h = lerp(max_h_idle, max_h_active, active_t);
+    let count = (((track_w + gap) / pitch).floor() as usize).max(4);
+    let total_bars_w = (count.saturating_sub(1) as f32) * pitch + bar_w;
+    let start_x = track_left + ((track_w - total_bars_w) * 0.5).max(0.0);
+    let bar_radius = CornerRadius::same((bar_w * 0.5).ceil() as u8);
+
+    let grey_base = Color32::from_rgba_unmultiplied(150, 156, 174, 88);
+    let grey_hover_ahead = Color32::from_rgba_unmultiplied(196, 202, 218, 134);
+    let p = ui.painter();
+
+    for i in 0..count {
+        let h_norm = waveform.bar_height_norm(i, count, out);
+        let h = lerp(min_h, max_h, h_norm).clamp(min_h, max_h);
+        let bar_left = start_x + i as f32 * pitch;
+        let bar_right = bar_left + bar_w;
+        let bar_center = bar_left + bar_w * 0.5;
+        let bar_rect = Rect::from_center_size(Pos2::new(bar_center, cy), Vec2::new(bar_w, h));
+
+        let peak_t = ((h_norm - 0.25) / 0.75).clamp(0.0, 1.0) * 0.65;
+        let glow_t = (peak_t + active_t * 0.30).clamp(0.0, 1.0);
+        let orange_col = lerp_color_rgb(ACCENT_ORANGE, ACCENT_GLOW, glow_t);
+
+        let ahead_col = if enabled && active_t > 0.02 {
+            if let Some(hx) = hover_x {
+                if hx > playhead_x && bar_center > playhead_x && bar_center <= hx {
+                    lerp_color_rgba(grey_base, grey_hover_ahead, active_t)
+                } else {
+                    grey_base
+                }
+            } else {
+                grey_base
+            }
+        } else {
+            grey_base
+        };
+
+        let col = if out <= 0.0 || bar_left >= playhead_x {
+            ahead_col
+        } else if out >= 1.0 || bar_right <= playhead_x {
+            orange_col
+        } else {
+            // Transizione morbida sulla pillola a cavallo del playhead
+            let played_frac = ((playhead_x - bar_left) / bar_w).clamp(0.0, 1.0);
+            lerp_color_rgba(ahead_col, orange_col, played_frac)
+        };
+
+        p.rect_filled(bar_rect, bar_radius, with_alpha(col, alpha));
+    }
+
+    // Indicatori dei capitoli discreti lungo la base della waveform
+    if !chapter_markers.is_empty() {
+        let dot_y = (rect.bottom() - 1.5).max(cy + max_h * 0.5 - 1.0);
+        let dot_r = lerp(1.2, 1.6, active_t);
+        for &m in chapter_markers {
+            let x = track_left + track_w * m.clamp(0.0, 1.0);
+            let dot_col = if x <= playhead_x {
+                with_alpha(ACCENT_ICE, alpha * 0.85)
+            } else {
+                with_alpha(Color32::from_rgba_unmultiplied(230, 232, 240, 145), alpha)
+            };
+            p.circle_filled(Pos2::new(x, dot_y), dot_r, dot_col);
+        }
+    }
+
+    // Cursore luminoso Kino durante hover/scrubbing
+    if active_t > 0.02 {
+        let knob_pos = Pos2::new(playhead_x, cy);
+        let halo_r = if compact { 7.0 } else { 9.0 };
+        let core_r = if compact { 4.5 } else { 5.5 };
+        p.circle_filled(
+            knob_pos,
+            halo_r * active_t,
+            with_alpha(
+                Color32::from_rgba_unmultiplied(242, 98, 42, 92),
+                active_t * alpha,
+            ),
+        );
+        p.circle_filled(knob_pos, core_r * active_t, with_alpha(ACCENT_ICE, alpha));
+    }
+
+    let hover_info = match (duration_for_hover, hover_pos) {
+        (Some(dur), Some(pos)) if active_t > 0.05 => {
+            let hf = ((pos.x - track_left) / track_w).clamp(0.0, 1.0);
+            Some(TimelineHover {
+                secs: (hf as f64) * dur,
+                pointer_x: pos.x.clamp(track_left, track_right),
+                bar_top: rect.top(),
+                active_t,
+            })
+        }
+        _ => None,
+    };
+
+    (out, dragging, released, hover_info)
+}
+
+/// Allinea e incrementa/decrementa il volume a passi esatti del 5% (0, 5, 10, ..., 100).
+fn step_volume_by_five_percent(vol: f32, muted: bool, steps: i32) -> f32 {
+    if steps == 0 {
+        return if muted { 0.0 } else { vol.clamp(0.0, 1.0) };
+    }
+    let mut pct = if muted {
+        0
+    } else {
+        (vol.clamp(0.0, 1.0) * 100.0).round() as i32
+    };
+    if steps > 0 {
+        for _ in 0..steps {
+            pct = ((pct / 5) + 1) * 5;
+        }
+    } else {
+        for _ in 0..(-steps) {
+            pct = if pct <= 0 {
+                0
+            } else {
+                ((pct - 1) / 5) * 5
+            };
+        }
+    }
+    (pct.clamp(0, 100) as f32) / 100.0
+}
+
 /// Morphing fluido tra triangolo Play (`t = 0.0`) e due barre Pausa (`t = 1.0`).
 fn draw_morph_play_pause(p: &egui::Painter, r: Rect, c: Color32, t: f32) {
     let t = ease_out_cubic(t);
@@ -6493,66 +7008,6 @@ fn format_audio_summary(info: &crate::probe::MediaInfo, a: &crate::probe::AudioI
         n => parts.push(format!("{n} ch")),
     }
     parts.join("  •  ")
-}
-
-fn draw_audio_visualizer(
-    ui: &mut egui::Ui,
-    playing: bool,
-    time: f32,
-    energy: f32,
-    bass: f32,
-) {
-    draw_audio_visualizer_sized(ui, playing, time, energy, bass, Vec2::new(168.0, 58.0));
-}
-
-fn draw_audio_visualizer_sized(
-    ui: &mut egui::Ui,
-    playing: bool,
-    time: f32,
-    energy: f32,
-    bass: f32,
-    size: Vec2,
-) {
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let p = ui.painter();
-    let bars = 15;
-    let gap = 5.0;
-    let bar_w = (rect.width() - gap * (bars - 1) as f32) / bars as f32;
-
-    for i in 0..bars {
-        let dist = ((i as f32 - (bars as f32 - 1.0) * 0.5).abs() / (bars as f32 * 0.52)).clamp(0.0, 1.0);
-        let center_weight = 1.0 - dist * 0.72;
-        let phase = i as f32 * 0.78;
-        let ripple = (time * 6.2 + phase).sin() * 0.5 + 0.5;
-        let sub_ripple = (time * 9.5 - phase * 1.3).sin() * 0.5 + 0.5;
-        let band_drive = lerp(bass, energy, dist * 0.85);
-        let wave = if playing {
-            let idle = 0.14 + 0.04 * center_weight;
-            let bounce = 0.42 + 0.58 * ripple + 0.24 * sub_ripple;
-            let reactive = (band_drive * 1.35).clamp(0.0, 1.25) * center_weight * bounce;
-            (idle + reactive).clamp(0.14, 1.0)
-        } else {
-            0.16 + 0.12 * center_weight
-        };
-        let min_h = (rect.height() * 0.22).clamp(4.0, 8.0);
-        let h = (rect.height() * wave).clamp(min_h, rect.height());
-        let x = rect.left() + i as f32 * (bar_w + gap);
-        let bar_rect = Rect::from_center_size(
-            Pos2::new(x + bar_w * 0.5, rect.center().y),
-            Vec2::new(bar_w, h),
-        );
-        let color = if playing {
-            let peak = (band_drive * 0.85).clamp(0.0, 1.0);
-            Color32::from_rgb(
-                lerp(ACCENT_ORANGE.r() as f32, ACCENT_GLOW.r() as f32, peak).round() as u8,
-                lerp(ACCENT_ORANGE.g() as f32, ACCENT_GLOW.g() as f32, peak).round() as u8,
-                lerp(ACCENT_ORANGE.b() as f32, ACCENT_GLOW.b() as f32, peak).round() as u8,
-            )
-        } else {
-            Color32::from_rgb(76, 82, 104)
-        };
-        p.rect_filled(bar_rect, CornerRadius::same(4), color);
-    }
 }
 
 fn window_ctrl_button(
@@ -7400,6 +7855,120 @@ mod tests {
                 secondary_outer.right() - 420.0 - 24.0,
                 secondary_outer.bottom() - 236.0 - 24.0
             )
+        );
+    }
+
+    #[test]
+    fn audio_waveform_animates_constantly_without_audio_and_reacts_with_audio() {
+        let mut wf = AudioWaveformState::default();
+
+        // Con silenzio o audio sotto soglia resta in animazione costante ma la fase avanza
+        let before: Vec<f32> = (0..48).map(|i| wf.bar_height_norm(i, 48, 0.5)).collect();
+        for _ in 0..30 {
+            wf.update(1.0 / 60.0, true, AudioBands {
+                level: 0.01,
+                bass: 0.01,
+                mid: 0.005,
+                treble: 0.005,
+            });
+        }
+        let after: Vec<f32> = (0..48).map(|i| wf.bar_height_norm(i, 48, 0.5)).collect();
+        let max_idle_delta = before
+            .iter()
+            .zip(after.iter())
+            .map(|(a, b)| (b - a).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(wf.reactivity < 0.01, "sotto soglia deve restare idle, reactivity={}", wf.reactivity);
+        assert!(wf.phase > 0.5, "la fase dell'animazione costante deve avanzare");
+        assert!(
+            max_idle_delta > 0.05,
+            "le pillole devono muoversi anche senza audio sufficiente: max_idle_delta={max_idle_delta}"
+        );
+        assert!(after.iter().all(|h| (0.0..=1.0).contains(h)));
+
+        // Quando arriva audio sopra soglia diventa adattivo e aumenta l'escursione dinamica
+        let strong = AudioBands {
+            level: 0.85,
+            bass: 0.90,
+            mid: 0.72,
+            treble: 0.55,
+        };
+        for _ in 0..45 {
+            wf.update(1.0 / 60.0, true, strong);
+        }
+        assert!(wf.reactivity > 0.85, "con audio forte deve diventare reattivo, reactivity={}", wf.reactivity);
+        let peak_reactive = (0..48)
+            .map(|i| wf.bar_height_norm(i, 48, 0.5))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            peak_reactive > 0.65,
+            "con audio forte la waveform deve raggiungere picchi elevati: {peak_reactive}"
+        );
+
+        // Profilo morbido tra pillole adiacenti (niente salti seghettati)
+        let max_adjacent_jump = (0..47)
+            .map(|i| (wf.bar_height_norm(i, 48, 0.5) - wf.bar_height_norm(i + 1, 48, 0.5)).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_adjacent_jump < 0.25,
+            "le pillole vicine devono formare una curva morbida: max jump {max_adjacent_jump}"
+        );
+
+        // Quando l'audio cala di nuovo nel silenzio torna gradualmente all'animazione costante
+        for _ in 0..180 {
+            wf.update(1.0 / 60.0, false, AudioBands::default());
+        }
+        assert!(wf.reactivity < 0.05, "dopo silenzio prolungato deve rientrare in idle");
+    }
+
+    #[test]
+    fn volume_scroll_steps_cleanly_by_five_percent() {
+        assert_eq!(step_volume_by_five_percent(0.50, false, 1), 0.55);
+        assert_eq!(step_volume_by_five_percent(0.50, false, -1), 0.45);
+        // Da un valore intermedio (es. da slider) si allinea al multiplo di 5 più vicino nella direzione dello scroll
+        assert_eq!(step_volume_by_five_percent(0.43, false, 1), 0.45);
+        assert_eq!(step_volume_by_five_percent(0.43, false, -1), 0.40);
+        // Da mute: scroll su porta a 5%, scroll giù resta a 0%
+        assert_eq!(step_volume_by_five_percent(0.60, true, 1), 0.05);
+        assert_eq!(step_volume_by_five_percent(0.60, true, -1), 0.0);
+        // Limiti 0% e 100%
+        assert_eq!(step_volume_by_five_percent(1.0, false, 1), 1.0);
+        assert_eq!(step_volume_by_five_percent(0.0, false, -1), 0.0);
+    }
+
+    #[test]
+    fn pending_window_restore_waits_for_fullscreen_exit_then_restores_normal_size() {
+        let target = WindowGeometry {
+            inner_size: Vec2::new(1100.0, 700.0),
+            outer_pos: Some(Pos2::new(120.0, 80.0)),
+            maximized: false,
+        };
+        let mut pending = PendingWindowRestore::new(target);
+
+        // Finché il WM è ancora in fullscreen aspetta senza consumare i tentativi di apply
+        assert_eq!(
+            pending.step(true, false, false, Some(Vec2::new(1920.0, 1080.0))),
+            RestoreStep::Wait
+        );
+        assert_eq!(
+            pending.step(true, false, false, Some(Vec2::new(1920.0, 1080.0))),
+            RestoreStep::Wait
+        );
+
+        // Appena il WM lascia il fullscreen (riportando la mini-size 360x152) applica la geometria normale
+        assert_eq!(
+            pending.step(false, false, false, Some(MINI_AUDIO_SIZE)),
+            RestoreStep::Apply(target)
+        );
+        // Se per un frame il WM è ancora fermo alla mini-size, riprova
+        assert_eq!(
+            pending.step(false, false, false, Some(MINI_AUDIO_SIZE)),
+            RestoreStep::Apply(target)
+        );
+        // Non appena la finestra raggiunge le dimensioni normali si ferma
+        assert_eq!(
+            pending.step(false, false, false, Some(Vec2::new(1100.0, 700.0))),
+            RestoreStep::Done
         );
     }
 }

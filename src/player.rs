@@ -1,4 +1,4 @@
-use crate::audio::{AudioEngine, EqBands, MAX_SPEED, MIN_SPEED};
+use crate::audio::{AudioBands, AudioEngine, EqBands, MAX_SPEED, MIN_SPEED};
 use crate::ffmpeg_ffi::DemuxerContext;
 use crate::probe::MediaInfo;
 use crate::video::{VideoDecoder, VideoFrame};
@@ -211,14 +211,14 @@ impl Player {
             .unwrap_or(0.0)
     }
 
-    pub fn audio_levels(&self) -> (f32, f32) {
+    pub fn audio_bands(&self) -> AudioBands {
         if !self.audio_active {
-            return (0.0, 0.0);
+            return AudioBands::default();
         }
         self.audio
             .as_ref()
-            .map(|a| a.audio_levels())
-            .unwrap_or((0.0, 0.0))
+            .map(|a| a.audio_bands())
+            .unwrap_or_default()
     }
 
     pub fn position_secs(&self) -> f64 {
