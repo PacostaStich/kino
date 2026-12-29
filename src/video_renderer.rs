@@ -2932,6 +2932,15 @@ mod windows_gpu_tests {
             return;
         };
         let gl = &gl_ctx.gl;
+        let ver = gl.version();
+        if (ver.major, ver.minor) < (3, 3) {
+            // Headless / software GL 1.1 runner (e.g. GitHub Actions Windows VM)
+            eprintln!(
+                "Skipping clean screenshot GL test: OpenGL {}.{} < 3.3",
+                ver.major, ver.minor
+            );
+            return;
+        }
 
         // 64x64 synthetic NV12 frame: top half bright white (Y=235), bottom half dark black (Y=16), neutral chroma (128)
         let w = 64usize;
