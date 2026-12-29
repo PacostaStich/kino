@@ -291,11 +291,13 @@ pub fn yuv_sample_to_srgb(
 }
 
 const VERT_SRC: &str = r#"#version 330 core
+uniform vec4 u_uv_rect;
 out vec2 v_uv;
 void main() {
-    // Fullscreen triangle senza VBO: copre NDC [-1, 1] con UV [0, 1] (Y invertita per immagini top-down)
+    // Fullscreen triangle senza VBO: copre NDC [-1, 1] con UV mappate in u_uv_rect (Y invertita per immagini top-down)
     vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
-    v_uv = vec2((pos.x + 1.0) * 0.5, 1.0 - (pos.y + 1.0) * 0.5);
+    vec2 t = vec2((pos.x + 1.0) * 0.5, 1.0 - (pos.y + 1.0) * 0.5);
+    v_uv = mix(u_uv_rect.xy, u_uv_rect.zw, t);
     gl_Position = vec4(pos, 0.0, 1.0);
 }
 "#;
@@ -942,10 +944,13 @@ struct GlResources {
     loc_y: Option<glow::UniformLocation>,
     loc_uv: Option<glow::UniformLocation>,
     loc_nv12_color: YuvColorUniformLocs,
+    loc_nv12_uv_rect: Option<glow::UniformLocation>,
     loc_nv12_brightness: Option<glow::UniformLocation>,
     loc_nv12_contrast: Option<glow::UniformLocation>,
     #[allow(dead_code)]
     loc_rgba: Option<glow::UniformLocation>,
+    #[allow(dead_code)]
+    loc_rgba_uv_rect: Option<glow::UniformLocation>,
     #[allow(dead_code)]
     loc_rgba_brightness: Option<glow::UniformLocation>,
     #[allow(dead_code)]
@@ -967,6 +972,8 @@ struct GlResources {
     loc_rect_size_uv: Option<glow::UniformLocation>,
     #[cfg(target_os = "macos")]
     loc_rect_color: Option<YuvColorUniformLocs>,
+    #[cfg(target_os = "macos")]
+    loc_rect_uv_rect: Option<glow::UniformLocation>,
     #[cfg(target_os = "macos")]
     loc_rect_brightness: Option<glow::UniformLocation>,
     #[cfg(target_os = "macos")]
@@ -1031,7 +1038,18 @@ impl Nv12GlRenderer {
         self.clear_requested = true;
     }
 
+    #[cfg(test)]
     pub fn paint(&mut self, gl: &glow::Context) {
+        self.paint_with_uv(gl, [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    pub fn paint_with_uv(&mut self, gl: &glow::Context, uv_rect: [f32; 4]) {
+        let uv_rect = [
+            uv_rect[0].clamp(0.0, 1.0),
+            uv_rect[1].clamp(0.0, 1.0),
+            uv_rect[2].clamp(0.0, 1.0),
+            uv_rect[3].clamp(0.0, 1.0),
+        ];
         if self.clear_requested {
             self.clear_requested = false;
             #[cfg(target_os = "windows")]
@@ -1196,6 +1214,9 @@ impl Nv12GlRenderer {
                     gl.uniform_1_i32(Some(loc), 1);
                 }
                 res.loc_nv12_color.apply(gl, &uniforms);
+                if let Some(loc) = &res.loc_nv12_uv_rect {
+                    gl.uniform_4_f32_slice(Some(loc), &uv_rect);
+                }
                 if let Some(loc) = &res.loc_nv12_brightness {
                     gl.uniform_1_f32(Some(loc), self.brightness);
                 }
@@ -1218,6 +1239,7 @@ impl Nv12GlRenderer {
                         res,
                         pool,
                         *slot,
+                        uv_rect,
                         self.brightness,
                         self.contrast,
                         self.tone_mapping,
@@ -1228,6 +1250,7 @@ impl Nv12GlRenderer {
                         res,
                         pool,
                         *slot,
+                        uv_rect,
                         self.brightness,
                         self.contrast,
                         self.tone_mapping,
@@ -1238,6 +1261,7 @@ impl Nv12GlRenderer {
                         res,
                         pool,
                         *slot,
+                        uv_rect,
                         self.brightness,
                         self.contrast,
                         self.tone_mapping,
@@ -1300,11 +1324,13 @@ impl Nv12GlRenderer {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
 fn paint_gpu_d3d11(
     gl: &glow::Context,
     res: &mut GlResources,
     pool: &Arc<GpuPool>,
     slot: usize,
+    uv_rect: [f32; 4],
     brightness: f32,
     contrast: f32,
     tone_mapping: ToneMappingMode,
@@ -1427,6 +1453,9 @@ fn paint_gpu_d3d11(
         if let Some(loc) = &res.loc_rgba {
             gl.uniform_1_i32(Some(loc), 0);
         }
+        if let Some(loc) = &res.loc_rgba_uv_rect {
+            gl.uniform_4_f32_slice(Some(loc), &uv_rect);
+        }
         if let Some(loc) = &res.loc_rgba_brightness {
             gl.uniform_1_f32(Some(loc), brightness);
         }
@@ -1444,11 +1473,13 @@ fn paint_gpu_d3d11(
 }
 
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
 fn paint_gpu_macos(
     gl: &glow::Context,
     res: &mut GlResources,
     pool: &Arc<GpuPool>,
     slot: usize,
+    uv_rect: [f32; 4],
     brightness: f32,
     contrast: f32,
     tone_mapping: ToneMappingMode,
@@ -1538,6 +1569,9 @@ fn paint_gpu_macos(
         if let Some(color_locs) = &res.loc_rect_color {
             color_locs.apply(gl, &uniforms);
         }
+        if let Some(loc) = &res.loc_rect_uv_rect {
+            gl.uniform_4_f32_slice(Some(loc), &uv_rect);
+        }
         if let Some(loc) = &res.loc_rect_brightness {
             gl.uniform_1_f32(Some(loc), brightness);
         }
@@ -1556,11 +1590,13 @@ fn paint_gpu_macos(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn paint_gpu_linux(
     gl: &glow::Context,
     res: &mut GlResources,
     pool: &Arc<GpuPool>,
     slot: usize,
+    uv_rect: [f32; 4],
     brightness: f32,
     contrast: f32,
     tone_mapping: ToneMappingMode,
@@ -1639,6 +1675,9 @@ fn paint_gpu_linux(
             gl.uniform_1_i32(Some(loc), 1);
         }
         res.loc_nv12_color.apply(gl, &uniforms);
+        if let Some(loc) = &res.loc_nv12_uv_rect {
+            gl.uniform_4_f32_slice(Some(loc), &uv_rect);
+        }
         if let Some(loc) = &res.loc_nv12_brightness {
             gl.uniform_1_f32(Some(loc), brightness);
         }
@@ -1673,9 +1712,11 @@ fn init_gl_resources(gl: &glow::Context) -> Option<GlResources> {
         let loc_y = gl.get_uniform_location(nv12_program, "u_tex_y");
         let loc_uv = gl.get_uniform_location(nv12_program, "u_tex_uv");
         let loc_nv12_color = YuvColorUniformLocs::query(gl, nv12_program);
+        let loc_nv12_uv_rect = gl.get_uniform_location(nv12_program, "u_uv_rect");
         let loc_nv12_brightness = gl.get_uniform_location(nv12_program, "u_brightness");
         let loc_nv12_contrast = gl.get_uniform_location(nv12_program, "u_contrast");
         let loc_rgba = gl.get_uniform_location(rgba_program, "u_tex_rgba");
+        let loc_rgba_uv_rect = gl.get_uniform_location(rgba_program, "u_uv_rect");
         let loc_rgba_brightness = gl.get_uniform_location(rgba_program, "u_brightness");
         let loc_rgba_contrast = gl.get_uniform_location(rgba_program, "u_contrast");
 
@@ -1687,6 +1728,7 @@ fn init_gl_resources(gl: &glow::Context) -> Option<GlResources> {
             loc_rect_size_y,
             loc_rect_size_uv,
             loc_rect_color,
+            loc_rect_uv_rect,
             loc_rect_brightness,
             loc_rect_contrast,
             macos_tex_y,
@@ -1698,12 +1740,23 @@ fn init_gl_resources(gl: &glow::Context) -> Option<GlResources> {
             let loc_sy = prog.and_then(|p| gl.get_uniform_location(p, "u_size_y"));
             let loc_suv = prog.and_then(|p| gl.get_uniform_location(p, "u_size_uv"));
             let loc_col = prog.map(|p| YuvColorUniformLocs::query(gl, p));
+            let loc_ruv_rect = prog.and_then(|p| gl.get_uniform_location(p, "u_uv_rect"));
             let loc_rb = prog.and_then(|p| gl.get_uniform_location(p, "u_brightness"));
             let loc_rc = prog.and_then(|p| gl.get_uniform_location(p, "u_contrast"));
             let ty = create_rect_linear_texture(gl);
             let tuv = create_rect_linear_texture(gl);
             (
-                prog, loc_ry, loc_ruv, loc_sy, loc_suv, loc_col, loc_rb, loc_rc, ty, tuv,
+                prog,
+                loc_ry,
+                loc_ruv,
+                loc_sy,
+                loc_suv,
+                loc_col,
+                loc_ruv_rect,
+                loc_rb,
+                loc_rc,
+                ty,
+                tuv,
             )
         };
 
@@ -1726,9 +1779,11 @@ fn init_gl_resources(gl: &glow::Context) -> Option<GlResources> {
             loc_y,
             loc_uv,
             loc_nv12_color,
+            loc_nv12_uv_rect,
             loc_nv12_brightness,
             loc_nv12_contrast,
             loc_rgba,
+            loc_rgba_uv_rect,
             loc_rgba_brightness,
             loc_rgba_contrast,
             tex_width: 0,
@@ -1748,6 +1803,8 @@ fn init_gl_resources(gl: &glow::Context) -> Option<GlResources> {
             loc_rect_size_uv,
             #[cfg(target_os = "macos")]
             loc_rect_color,
+            #[cfg(target_os = "macos")]
+            loc_rect_uv_rect,
             #[cfg(target_os = "macos")]
             loc_rect_brightness,
             #[cfg(target_os = "macos")]

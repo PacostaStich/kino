@@ -49,7 +49,7 @@ Kino is a native desktop player written in Rust for local video and audio files.
 - Lets you adjust audio and subtitle timing in real time to fix out-of-sync tracks, with on-screen feedback and quick reset from the menus or keyboard shortcuts.
 - Hover over the progress bar to preview a frame from that timestamp without interrupting playback.
 - Reads embedded chapters and shows them in the **Chapters** menu, with **Prev** / **Next** buttons and `[` / `]` shortcuts to jump between sections.
-- Lets you adjust **Brightness** (`-50%` to `+50%`), **Contrast** (`50%` to `150%`), and **Aspect ratio** (`Auto`, `16:9`, `4:3`, `21:9`, `1:1`, or `Stretch`) from the picture menu, and respects the display aspect ratio stored in the file.
+- Lets you adjust **Brightness** (`-50%` to `+50%`), **Contrast** (`50%` to `150%`), **Zoom** (`100%` to `500%`, also via `Ctrl` + scroll wheel with click-and-drag panning), and **Aspect ratio** (`Auto`, `16:9`, `4:3`, `21:9`, `1:1`, or `Stretch`) from the picture menu, and respects the display aspect ratio stored in the file.
 - Loads embedded text, broadcast teletext, and image-based subtitles (Blu-ray PGS, DVD, and DVB tracks), plus external `.srt`, `.vtt`, `.ass`/`.ssa`, `.sup`, and `.idx` files. You can drop subtitle files onto the window and pick **Small**, **Normal**, or **Large** text under **Settings → Appearance**.
 - Manages playlists natively: open multiple files, whole folders, or `.m3u`, `.m3u8`, and `.pls` playlists, reorder or remove tracks, toggle shuffle and repeat (off, repeat all, repeat one), and save the queue as `.m3u8`.
 - Audio mode reads embedded title, artist, album, year, genre, track number, and cover art, then tints the animated background colors to match the cover.
@@ -188,6 +188,8 @@ All shortcuts below are defaults and can be customized in **Settings → Shortcu
 | `O` | Open a media file or playlist |
 | `,` | Open / close Settings |
 | `Esc` | Close Settings / popup, or exit fullscreen / mini player |
+| `Ctrl` + scroll wheel | Zoom video in / out (`100%`–`500%`, drag to pan) |
+| `Ctrl` + `0` / Middle-click | Reset video zoom to `100%` |
 | Scroll on mute icon | Adjust volume |
 | Click on video | Play / Pause |
 | Double-click on video | Toggle fullscreen |

@@ -38,7 +38,10 @@ const HUD_FADE_IN_SECS: f32 = 0.16;
 const HUD_FADE_OUT_SECS: f32 = 0.22;
 const FEEDBACK_DURATION_SECS: f32 = 0.52;
 const OSD_SYNC_DURATION_SECS: f32 = 1.6;
+const OSD_ZOOM_DURATION_SECS: f32 = 1.15;
 const OSD_RESUME_DURATION_SECS: f32 = 2.4;
+const VIDEO_ZOOM_MIN: f32 = 1.0;
+const VIDEO_ZOOM_MAX: f32 = 5.0;
 const RESUME_PROMPT_DURATION_SECS: f32 = 12.0;
 const RESUME_AUTOSAVE_INTERVAL_SECS: f32 = 5.0;
 const HOME_ENTER_DURATION_SECS: f32 = 0.30;
@@ -272,6 +275,10 @@ pub fn configure_theme(ctx: &egui::Context) {
     );
 
     ctx.set_fonts(fonts);
+
+    ctx.options_mut(|opts| {
+        opts.zoom_with_keyboard = false;
+    });
 
     ctx.tessellation_options_mut(|opts| {
         opts.feathering = true;
@@ -592,6 +599,8 @@ impl AspectRatio {
 struct ImageControls {
     brightness: f32, // -0.5..=0.5 (default 0.0)
     contrast: f32,   //  0.5..=1.5 (default 1.0)
+    zoom: f32,       //  1.0..=5.0 (default 1.0)
+    pan: Vec2,       //  normalized offset in video UV space, (0, 0) = centered
     aspect_ratio: AspectRatio,
 }
 
@@ -600,15 +609,27 @@ impl Default for ImageControls {
         Self {
             brightness: 0.0,
             contrast: 1.0,
+            zoom: VIDEO_ZOOM_MIN,
+            pan: Vec2::ZERO,
             aspect_ratio: AspectRatio::Auto,
         }
     }
 }
 
 impl ImageControls {
+    fn is_zoomed(&self) -> bool {
+        self.zoom > VIDEO_ZOOM_MIN + 0.005
+    }
+
+    fn reset_zoom(&mut self) {
+        self.zoom = VIDEO_ZOOM_MIN;
+        self.pan = Vec2::ZERO;
+    }
+
     fn is_default(&self) -> bool {
         self.brightness.abs() < 0.005
             && (self.contrast - 1.0).abs() < 0.005
+            && !self.is_zoomed()
             && self.aspect_ratio == AspectRatio::Auto
     }
 }
@@ -660,6 +681,101 @@ fn compute_video_rect(
         Vec2::new(avail.x, avail.x / target_ratio)
     };
     Rect::from_center_size(full_rect.center(), display_size)
+}
+
+fn step_video_zoom(current: f32, steps: i32) -> f32 {
+    let mut z = current.clamp(VIDEO_ZOOM_MIN, VIDEO_ZOOM_MAX);
+    if steps == 0 {
+        return z;
+    }
+    let dir = steps.signum();
+    for _ in 0..steps.unsigned_abs() {
+        let step_pct: i32 = if (dir > 0 && z >= 2.0 - 0.001) || (dir < 0 && z > 2.0 + 0.001) {
+            25
+        } else {
+            10
+        };
+        let pct = (z * 100.0).round() as i32;
+        let next_pct = if dir > 0 {
+            ((pct / step_pct) + 1) * step_pct
+        } else if pct % step_pct == 0 {
+            pct - step_pct
+        } else {
+            (pct / step_pct) * step_pct
+        };
+        z = (next_pct as f32 / 100.0).clamp(VIDEO_ZOOM_MIN, VIDEO_ZOOM_MAX);
+    }
+    z
+}
+
+fn clamp_video_pan(pan: Vec2, base_rect: Rect, stage_rect: Rect, zoom: f32) -> Vec2 {
+    let z = zoom.clamp(VIDEO_ZOOM_MIN, VIDEO_ZOOM_MAX);
+    if z <= VIDEO_ZOOM_MIN + 0.001 {
+        return Vec2::ZERO;
+    }
+    let zoomed_size = base_rect.size() * z;
+    let max_x = if zoomed_size.x > stage_rect.width() + 0.5 && zoomed_size.x > 1.0 {
+        ((zoomed_size.x - stage_rect.width()) * 0.5) / zoomed_size.x
+    } else {
+        0.0
+    };
+    let max_y = if zoomed_size.y > stage_rect.height() + 0.5 && zoomed_size.y > 1.0 {
+        ((zoomed_size.y - stage_rect.height()) * 0.5) / zoomed_size.y
+    } else {
+        0.0
+    };
+    Vec2::new(pan.x.clamp(-max_x, max_x), pan.y.clamp(-max_y, max_y))
+}
+
+fn compute_zoomed_video_rect(base_rect: Rect, stage_rect: Rect, zoom: f32, pan: Vec2) -> Rect {
+    let z = zoom.clamp(VIDEO_ZOOM_MIN, VIDEO_ZOOM_MAX);
+    let zoomed_size = base_rect.size() * z;
+    let clamped_pan = clamp_video_pan(pan, base_rect, stage_rect, z);
+    let offset = Vec2::new(clamped_pan.x * zoomed_size.x, clamped_pan.y * zoomed_size.y);
+    Rect::from_center_size(stage_rect.center() + offset, zoomed_size)
+}
+
+fn zoom_pan_around_anchor(
+    old_zoom: f32,
+    old_pan: Vec2,
+    new_zoom: f32,
+    anchor: Pos2,
+    base_rect: Rect,
+    stage_rect: Rect,
+) -> Vec2 {
+    let nz = new_zoom.clamp(VIDEO_ZOOM_MIN, VIDEO_ZOOM_MAX);
+    if nz <= VIDEO_ZOOM_MIN + 0.001 {
+        return Vec2::ZERO;
+    }
+    let old_virtual = compute_zoomed_video_rect(base_rect, stage_rect, old_zoom, old_pan);
+    if old_virtual.width() <= 1.0 || old_virtual.height() <= 1.0 {
+        return Vec2::ZERO;
+    }
+    let u = ((anchor.x - old_virtual.left()) / old_virtual.width()).clamp(0.0, 1.0);
+    let v = ((anchor.y - old_virtual.top()) / old_virtual.height()).clamp(0.0, 1.0);
+    let new_size = base_rect.size() * nz;
+    if new_size.x <= 1.0 || new_size.y <= 1.0 {
+        return Vec2::ZERO;
+    }
+    let new_center_x = anchor.x - (u - 0.5) * new_size.x;
+    let new_center_y = anchor.y - (v - 0.5) * new_size.y;
+    let raw_pan = Vec2::new(
+        (new_center_x - stage_rect.center().x) / new_size.x,
+        (new_center_y - stage_rect.center().y) / new_size.y,
+    );
+    clamp_video_pan(raw_pan, base_rect, stage_rect, nz)
+}
+
+fn compute_video_paint_and_uv(virtual_rect: Rect, stage_rect: Rect) -> (Rect, [f32; 4]) {
+    let paint_rect = virtual_rect.intersect(stage_rect);
+    if !paint_rect.is_positive() || virtual_rect.width() <= 0.5 || virtual_rect.height() <= 0.5 {
+        return (paint_rect, [0.0, 0.0, 1.0, 1.0]);
+    }
+    let u0 = ((paint_rect.left() - virtual_rect.left()) / virtual_rect.width()).clamp(0.0, 1.0);
+    let v0 = ((paint_rect.top() - virtual_rect.top()) / virtual_rect.height()).clamp(0.0, 1.0);
+    let u1 = ((paint_rect.right() - virtual_rect.left()) / virtual_rect.width()).clamp(0.0, 1.0);
+    let v1 = ((paint_rect.bottom() - virtual_rect.top()) / virtual_rect.height()).clamp(0.0, 1.0);
+    (paint_rect, [u0, v0, u1, v1])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -835,6 +951,7 @@ enum OsdIcon {
     AudioSync,
     SubtitleSync,
     ResetSync,
+    Zoom,
     Resume,
 }
 
@@ -896,6 +1013,7 @@ pub struct MediaPlayerApp {
     vol_swiping: bool,
     vol_scroll_until: Option<Instant>,
     vol_scroll_accum: f32,
+    zoom_scroll_accum: f32,
     play_morph: f32, // 0.0 = Play triangle, 1.0 = Pause bars
     audio_energy: f32,
     audio_bass: f32,
@@ -1001,6 +1119,7 @@ impl MediaPlayerApp {
             vol_swiping: false,
             vol_scroll_until: None,
             vol_scroll_accum: 0.0,
+            zoom_scroll_accum: 0.0,
             play_morph: 0.0,
             audio_energy: 0.0,
             audio_bass: 0.0,
@@ -1099,6 +1218,146 @@ impl MediaPlayerApp {
             "0 ms",
             OSD_SYNC_DURATION_SECS,
         );
+    }
+
+    fn show_zoom_osd(&mut self) {
+        let pct = (self.image_controls.zoom * 100.0).round() as i32;
+        self.show_osd_toast(
+            OsdIcon::Zoom,
+            "Zoom",
+            format!("{pct}%"),
+            OSD_ZOOM_DURATION_SECS,
+        );
+    }
+
+    fn reset_video_zoom_with_osd(&mut self) {
+        if self.video_size.is_none() || !self.image_controls.is_zoomed() {
+            return;
+        }
+        self.image_controls.reset_zoom();
+        self.zoom_scroll_accum = 0.0;
+        self.show_zoom_osd();
+    }
+
+    fn pan_video_by_pixels(&mut self, stage_rect: Rect, base_rect: Rect, delta: Vec2) {
+        if !self.image_controls.is_zoomed() {
+            return;
+        }
+        let zoomed_size = base_rect.size() * self.image_controls.zoom;
+        if zoomed_size.x <= 1.0 || zoomed_size.y <= 1.0 {
+            return;
+        }
+        let next_pan = self.image_controls.pan
+            + Vec2::new(delta.x / zoomed_size.x, delta.y / zoomed_size.y);
+        self.image_controls.pan =
+            clamp_video_pan(next_pan, base_rect, stage_rect, self.image_controls.zoom);
+    }
+
+    fn handle_video_zoom_input(
+        &mut self,
+        ctx: &egui::Context,
+        stage_rect: Rect,
+        base_rect: Rect,
+    ) {
+        if self.video_size.is_none() || self.settings_open {
+            self.zoom_scroll_accum = 0.0;
+            return;
+        }
+        if self.hud_popover != HudPopover::None && self.hud_hovered {
+            return;
+        }
+
+        let mut wheel_steps: i32 = 0;
+        let mut pinch_factor: f32 = 1.0;
+        let mut saw_zoom_input = false;
+        let mut pointer_pos: Option<Pos2> = None;
+
+        ctx.input(|i| {
+            pointer_pos = i.pointer.hover_pos();
+            for ev in &i.events {
+                match ev {
+                    egui::Event::MouseWheel {
+                        unit,
+                        delta,
+                        modifiers,
+                    } => {
+                        let ctrl_held = if cfg!(target_os = "macos") {
+                            modifiers.command || modifiers.ctrl
+                        } else {
+                            modifiers.ctrl
+                        };
+                        if !ctrl_held || modifiers.alt || delta.y.abs() <= f32::EPSILON {
+                            continue;
+                        }
+                        saw_zoom_input = true;
+                        match unit {
+                            egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                                self.zoom_scroll_accum = 0.0;
+                                wheel_steps += if delta.y > 0.0 { 1 } else { -1 };
+                            }
+                            egui::MouseWheelUnit::Point => {
+                                if self.zoom_scroll_accum != 0.0
+                                    && self.zoom_scroll_accum.signum() != delta.y.signum()
+                                {
+                                    self.zoom_scroll_accum = 0.0;
+                                }
+                                self.zoom_scroll_accum += delta.y;
+                                const POINT_STEP: f32 = 24.0;
+                                while self.zoom_scroll_accum >= POINT_STEP {
+                                    self.zoom_scroll_accum -= POINT_STEP;
+                                    wheel_steps += 1;
+                                }
+                                while self.zoom_scroll_accum <= -POINT_STEP {
+                                    self.zoom_scroll_accum += POINT_STEP;
+                                    wheel_steps -= 1;
+                                }
+                            }
+                        }
+                    }
+                    egui::Event::Zoom(factor) if factor.is_finite() && *factor > 0.0 => {
+                        if (*factor - 1.0).abs() > 1e-4 {
+                            saw_zoom_input = true;
+                            pinch_factor *= *factor;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        if !saw_zoom_input {
+            return;
+        }
+
+        let old_zoom = self.image_controls.zoom;
+        let old_pan = self.image_controls.pan;
+        let mut new_zoom = old_zoom;
+        if wheel_steps != 0 {
+            new_zoom = step_video_zoom(new_zoom, wheel_steps);
+        }
+        if (pinch_factor - 1.0).abs() > 1e-4 {
+            new_zoom = (new_zoom * pinch_factor).clamp(VIDEO_ZOOM_MIN, VIDEO_ZOOM_MAX);
+            if new_zoom < VIDEO_ZOOM_MIN + 0.01 {
+                new_zoom = VIDEO_ZOOM_MIN;
+            }
+        }
+
+        if wheel_steps != 0 || (pinch_factor - 1.0).abs() > 1e-4 {
+            let anchor = pointer_pos
+                .filter(|p| stage_rect.contains(*p))
+                .unwrap_or_else(|| stage_rect.center());
+            self.image_controls.pan = zoom_pan_around_anchor(
+                old_zoom,
+                old_pan,
+                new_zoom,
+                anchor,
+                base_rect,
+                stage_rect,
+            );
+            self.image_controls.zoom = new_zoom;
+            self.show_zoom_osd();
+            ctx.request_repaint();
+        }
     }
 
     fn save_resume_position(&mut self, force: bool) {
@@ -1219,6 +1478,8 @@ impl MediaPlayerApp {
         self.bitmap_sub_cache.clear();
         self.thumbnails.reset();
         self.image_controls.aspect_ratio = AspectRatio::Auto;
+        self.image_controls.reset_zoom();
+        self.zoom_scroll_accum = 0.0;
         if self.hud_popover == HudPopover::Chapters {
             self.hud_popover = HudPopover::None;
         }
@@ -1327,6 +1588,7 @@ impl MediaPlayerApp {
         self.track_end_handled = false;
         self.video_size = None;
         self.image_controls = ImageControls::default();
+        self.zoom_scroll_accum = 0.0;
         {
             let mut r = self.video_renderer.lock().unwrap();
             r.set_image_adjust(0.0, 1.0);
@@ -1789,6 +2051,7 @@ impl MediaPlayerApp {
         let mut prev_chapter = false;
         let mut next_chapter = false;
         let mut cycle_aspect = false;
+        let mut reset_zoom = false;
         let mut prev_track = false;
         let mut next_track = false;
         let mut toggle_fs = false;
@@ -1883,6 +2146,14 @@ impl MediaPlayerApp {
             if shortcut_pressed(i, &sc.aspect_ratio) {
                 cycle_aspect = true;
             }
+            let ctrl_held = if cfg!(target_os = "macos") {
+                i.modifiers.command || i.modifiers.ctrl
+            } else {
+                i.modifiers.ctrl
+            };
+            if ctrl_held && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::Num0) {
+                reset_zoom = true;
+            }
             if shortcut_pressed(i, &sc.next_track) {
                 next_track = true;
             }
@@ -1976,6 +2247,9 @@ impl MediaPlayerApp {
         if cycle_aspect && self.video_size.is_some() {
             self.image_controls.aspect_ratio = self.image_controls.aspect_ratio.next();
             self.last_activity = Instant::now();
+        }
+        if reset_zoom {
+            self.reset_video_zoom_with_osd();
         }
         if next_track {
             self.play_next_track();
@@ -2105,8 +2379,18 @@ impl MediaPlayerApp {
         let mut steps: i32 = 0;
         ctx.input(|i| {
             for ev in &i.events {
-                if let egui::Event::MouseWheel { unit, delta, .. } = ev {
-                    if delta.y.abs() <= f32::EPSILON {
+                if let egui::Event::MouseWheel {
+                    unit,
+                    delta,
+                    modifiers,
+                } = ev
+                {
+                    let ctrl_held = if cfg!(target_os = "macos") {
+                        modifiers.command || modifiers.ctrl
+                    } else {
+                        modifiers.ctrl
+                    };
+                    if ctrl_held || delta.y.abs() <= f32::EPSILON {
                         continue;
                     }
                     match unit {
@@ -2214,9 +2498,29 @@ impl MediaPlayerApp {
                     outer_rect.right_bottom(),
                 );
 
+                let base_video_rect = self.video_size.map(|(vw, vh)| {
+                    let display_aspect = self
+                        .player
+                        .media()
+                        .and_then(|m| m.video.as_ref())
+                        .and_then(|v| v.display_aspect);
+                    compute_video_rect(
+                        full_rect,
+                        vw,
+                        vh,
+                        display_aspect,
+                        self.image_controls.aspect_ratio,
+                    )
+                });
+
+                if let Some(base_rect) = base_video_rect {
+                    self.handle_video_zoom_input(ctx, full_rect, base_rect);
+                }
+
                 // Interazione stage:
                 // - In mini player: trascinamento per spostare la finestra, doppio click per uscire, click per Play/Pausa
-                // - In finestra normale/fullscreen: click = Play/Pausa, doppio click = Fullscreen
+                // - In finestra normale/fullscreen: trascinamento (quando zoomato) per spostare l'inquadratura,
+                //   click centrale per azzerare lo zoom, click = Play/Pausa, doppio click = Fullscreen
                 if self.mini_player && !self.hud_hovered && !self.settings_open && !on_resize_edge {
                     let bg_resp = ui.interact(
                         full_rect,
@@ -2225,6 +2529,8 @@ impl MediaPlayerApp {
                     );
                     if bg_resp.drag_started() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    } else if bg_resp.middle_clicked() && self.image_controls.is_zoomed() {
+                        self.reset_video_zoom_with_osd();
                     } else if bg_resp.double_clicked() {
                         self.exit_mini_player(ctx);
                     } else if bg_resp.clicked() && self.player.media().is_some() {
@@ -2232,8 +2538,29 @@ impl MediaPlayerApp {
                     }
                 } else if self.player.media().is_some() && !self.hud_hovered && !self.settings_open
                 {
-                    let bg_resp = ui.interact(full_rect, ui.id().with("video_stage"), Sense::click());
-                    if bg_resp.double_clicked() {
+                    let can_pan = base_video_rect.is_some()
+                        && self.image_controls.is_zoomed()
+                        && !on_resize_edge;
+                    let sense = if can_pan {
+                        Sense::click_and_drag()
+                    } else {
+                        Sense::click()
+                    };
+                    let bg_resp = ui.interact(full_rect, ui.id().with("video_stage"), sense);
+                    let actively_panning = can_pan
+                        && bg_resp.dragged_by(egui::PointerButton::Primary)
+                        && ctx.input(|i| i.pointer.is_decidedly_dragging());
+                    if actively_panning {
+                        if let Some(base_rect) = base_video_rect {
+                            let delta = bg_resp.drag_delta();
+                            if delta != Vec2::ZERO {
+                                self.pan_video_by_pixels(full_rect, base_rect, delta);
+                            }
+                        }
+                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    } else if can_pan && bg_resp.middle_clicked() {
+                        self.reset_video_zoom_with_osd();
+                    } else if bg_resp.double_clicked() {
                         self.toggle_fullscreen(ctx);
                     } else if bg_resp.clicked() {
                         self.toggle_play_pause_with_feedback();
@@ -2241,31 +2568,40 @@ impl MediaPlayerApp {
                 }
 
                 self.last_video_rect = None;
+                let mut visible_video_rect = full_rect;
                 if let PlayerState::Error(err) = self.player.state().clone() {
                     self.render_error_card(ctx, &err);
-                } else if let Some((vw, vh)) = self.video_size {
-                    let display_aspect = self
-                        .player
-                        .media()
-                        .and_then(|m| m.video.as_ref())
-                        .and_then(|v| v.display_aspect);
-                    let img_rect = compute_video_rect(
+                } else if let Some(base_rect) = base_video_rect {
+                    self.image_controls.pan = clamp_video_pan(
+                        self.image_controls.pan,
+                        base_rect,
                         full_rect,
-                        vw,
-                        vh,
-                        display_aspect,
-                        self.image_controls.aspect_ratio,
+                        self.image_controls.zoom,
                     );
-                    self.last_video_rect = Some(img_rect);
-                    let renderer = Arc::clone(&self.video_renderer);
-                    ui.painter().add(egui::PaintCallback {
-                        rect: img_rect,
-                        callback: Arc::new(eframe::egui_glow::CallbackFn::new(
-                            move |_info, painter| {
-                                renderer.lock().unwrap().paint(painter.gl());
-                            },
-                        )),
-                    });
+                    let virtual_rect = compute_zoomed_video_rect(
+                        base_rect,
+                        full_rect,
+                        self.image_controls.zoom,
+                        self.image_controls.pan,
+                    );
+                    let (paint_rect, uv_rect) =
+                        compute_video_paint_and_uv(virtual_rect, full_rect);
+                    self.last_video_rect = Some(virtual_rect);
+                    visible_video_rect = paint_rect;
+                    if paint_rect.is_positive() {
+                        let renderer = Arc::clone(&self.video_renderer);
+                        ui.painter().add(egui::PaintCallback {
+                            rect: paint_rect,
+                            callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+                                move |_info, painter| {
+                                    renderer
+                                        .lock()
+                                        .unwrap()
+                                        .paint_with_uv(painter.gl(), uv_rect);
+                                },
+                            )),
+                        });
+                    }
                 } else if let Some(info) = self.player.media().cloned() {
                     if self.mini_player {
                         self.render_mini_audio_stage(ctx, &info);
@@ -2280,11 +2616,7 @@ impl MediaPlayerApp {
 
                 // Overlay sottotitoli sopra il video (spostato in alto quando l'HUD è visibile)
                 if self.video_size.is_some() {
-                    self.render_subtitles_overlay(
-                        ctx,
-                        ui,
-                        self.last_video_rect.unwrap_or(full_rect),
-                    );
+                    self.render_subtitles_overlay(ctx, ui, visible_video_rect);
                 }
 
                 // Title bar trasparente sopra ai gradienti dell'app (nascosta in fullscreen e mini player)
@@ -4101,6 +4433,26 @@ impl MediaPlayerApp {
         ) {
             changed = true;
         }
+        ui.add_space(5.0);
+        if image_slider_row(
+            ui,
+            "img_zoom",
+            "\u{e8ff}",
+            "Zoom",
+            &mut img.zoom,
+            VIDEO_ZOOM_MIN,
+            VIDEO_ZOOM_MAX,
+            VIDEO_ZOOM_MIN,
+            0.05,
+            |v| format!("{}%", (v * 100.0).round() as i32),
+            card_w,
+            alpha,
+        ) {
+            if !img.is_zoomed() {
+                img.pan = Vec2::ZERO;
+            }
+            changed = true;
+        }
 
         ui.add_space(10.0);
 
@@ -5670,7 +6022,7 @@ impl MediaPlayerApp {
                                     draw_picture_icon(p, r, col);
                                 },
                             )
-                            .on_hover_text("Picture controls (A: aspect ratio) • Right-click to reset");
+                            .on_hover_text("Picture controls (A: aspect ratio, Ctrl+Scroll: zoom) • Right-click to reset");
                             if img_resp.clicked() {
                                 self.hud_popover = if self.hud_popover == HudPopover::Image {
                                     HudPopover::None
@@ -6094,7 +6446,8 @@ impl MediaPlayerApp {
         };
         let backdrop = self.current_glass_backdrop();
         let glass_intensity = self.settings.glass_intensity;
-        let is_neutral = toast.value == "0 ms";
+        let is_neutral = toast.value == "0 ms"
+            || (matches!(toast.icon, OsdIcon::Zoom) && toast.value == "100%");
         let value_col = if is_neutral {
             with_alpha(TEXT_PRIMARY, alpha)
         } else {
@@ -6107,44 +6460,98 @@ impl MediaPlayerApp {
             .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, base_y))
             .show(ctx, |ui| {
                 show_frosted_glass_pill(ui, 19, 13, 6, alpha, glass_intensity, backdrop, |ui| {
-                    ui.set_height(24.0);
-                    ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0;
+                    let row_h = 24.0;
+                    let icon_w = 16.0;
+                    let gap = 7.0;
+                    let label_font = font_medium(12.5);
+                    let value_font = font_semibold(12.5);
+                    let label_col = with_alpha(TEXT_MUTED, alpha);
+                    let label_w = ui
+                        .painter()
+                        .layout_no_wrap(toast.label.clone(), label_font.clone(), label_col)
+                        .size()
+                        .x
+                        .ceil();
+                    let value_w = ui
+                        .painter()
+                        .layout_no_wrap(toast.value.clone(), value_font.clone(), value_col)
+                        .size()
+                        .x
+                        .ceil();
 
-                        let (icon_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                        let icon_col = with_alpha(ACCENT_GLOW, alpha);
-                        match toast.icon {
-                            OsdIcon::AudioSync => {
-                                draw_material_icon(ui.painter(), icon_rect, "\u{e050}", 16.0, icon_col);
-                            }
-                            OsdIcon::SubtitleSync => {
-                                draw_material_icon(ui.painter(), icon_rect, "\u{e048}", 16.0, icon_col);
-                            }
-                            OsdIcon::ResetSync => {
-                                draw_material_icon(ui.painter(), icon_rect, "\u{e040}", 15.0, icon_col);
-                            }
-                            OsdIcon::Resume => {
-                                draw_morph_play_pause(
-                                    ui.painter(),
-                                    icon_rect.shrink(2.0),
-                                    icon_col,
-                                    0.0,
-                                );
-                            }
-                        }
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(icon_w + gap + label_w + gap + value_w, row_h),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
 
-                        ui.label(
-                            egui::RichText::new(&toast.label)
-                                .font(font_medium(12.0))
-                                .color(with_alpha(TEXT_MUTED, alpha)),
-                        );
-                        ui.label(
-                            egui::RichText::new(&toast.value)
-                                .font(font_semibold(12.5))
-                                .color(value_col),
-                        );
-                    });
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(icon_w), Sense::hover());
+                            let icon_col = with_alpha(ACCENT_GLOW, alpha);
+                            match toast.icon {
+                                OsdIcon::AudioSync => {
+                                    draw_material_icon(
+                                        ui.painter(),
+                                        icon_rect,
+                                        "\u{e050}",
+                                        16.0,
+                                        icon_col,
+                                    );
+                                }
+                                OsdIcon::SubtitleSync => {
+                                    draw_material_icon(
+                                        ui.painter(),
+                                        icon_rect,
+                                        "\u{e048}",
+                                        16.0,
+                                        icon_col,
+                                    );
+                                }
+                                OsdIcon::ResetSync => {
+                                    draw_material_icon(
+                                        ui.painter(),
+                                        icon_rect,
+                                        "\u{e040}",
+                                        15.0,
+                                        icon_col,
+                                    );
+                                }
+                                OsdIcon::Zoom => {
+                                    draw_zoom_icon(ui.painter(), icon_rect, icon_col);
+                                }
+                                OsdIcon::Resume => {
+                                    draw_morph_play_pause(
+                                        ui.painter(),
+                                        icon_rect.shrink(2.0),
+                                        icon_col,
+                                        0.0,
+                                    );
+                                }
+                            }
+
+                            let (label_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(label_w, row_h), Sense::hover());
+                            paint_cap_centered_text(
+                                ui.painter(),
+                                label_rect,
+                                egui::Align2::LEFT_CENTER,
+                                toast.label.clone(),
+                                label_font,
+                                label_col,
+                            );
+
+                            let (value_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(value_w, row_h), Sense::hover());
+                            paint_cap_centered_text(
+                                ui.painter(),
+                                value_rect,
+                                egui::Align2::LEFT_CENTER,
+                                toast.value.clone(),
+                                value_font,
+                                value_col,
+                            );
+                        },
+                    );
                 });
             });
     }
@@ -7117,6 +7524,11 @@ fn draw_aspect_ratio_icon(p: &egui::Painter, r: Rect, c: Color32) {
     draw_material_icon(p, r, "\u{e85b}", 16.0, c);
 }
 
+fn draw_zoom_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    // Google Material Symbols Rounded: zoom_in
+    draw_material_icon(p, r, "\u{e8ff}", 16.0, c);
+}
+
 fn draw_subtitles_icon(p: &egui::Painter, r: Rect, c: Color32) {
     draw_material_icon(p, r, "\u{e048}", 18.0, c);
 }
@@ -7727,12 +8139,14 @@ fn image_slider_row(
             );
             let knob_x = track_left + track_w * anim_frac;
 
-            let tick_rect = Rect::from_center_size(Pos2::new(mid_x, cy), Vec2::new(2.0, 10.0));
-            p.rect_filled(
-                tick_rect,
-                CornerRadius::same(1),
-                with_alpha(Color32::from_rgba_unmultiplied(255, 255, 255, 68), alpha),
-            );
+            if def_frac > 0.001 && def_frac < 0.999 {
+                let tick_rect = Rect::from_center_size(Pos2::new(mid_x, cy), Vec2::new(2.0, 10.0));
+                p.rect_filled(
+                    tick_rect,
+                    CornerRadius::same(1),
+                    with_alpha(Color32::from_rgba_unmultiplied(255, 255, 255, 68), alpha),
+                );
+            }
 
             let fill_min_x = mid_x.min(knob_x);
             let fill_max_x = mid_x.max(knob_x);
@@ -7970,5 +8384,55 @@ mod tests {
             pending.step(false, false, false, Some(Vec2::new(1100.0, 700.0))),
             RestoreStep::Done
         );
+    }
+
+    #[test]
+    fn video_zoom_steps_cleanly_and_respects_bounds() {
+        assert!((step_video_zoom(1.0, 1) - 1.10).abs() < 1e-4);
+        assert!((step_video_zoom(1.0, 10) - 2.00).abs() < 1e-4);
+        assert!((step_video_zoom(2.0, 1) - 2.25).abs() < 1e-4);
+        assert!((step_video_zoom(2.25, -1) - 2.00).abs() < 1e-4);
+        assert!((step_video_zoom(2.0, -1) - 1.90).abs() < 1e-4);
+        // Da un valore intermedio (es. da slider) si allinea al passo successivo nella direzione richiesta
+        assert!((step_video_zoom(1.33, 1) - 1.40).abs() < 1e-4);
+        assert!((step_video_zoom(1.33, -1) - 1.30).abs() < 1e-4);
+        // Limiti 100% e 500%
+        assert_eq!(step_video_zoom(1.0, -1), VIDEO_ZOOM_MIN);
+        assert_eq!(step_video_zoom(5.0, 1), VIDEO_ZOOM_MAX);
+    }
+
+    #[test]
+    fn video_zoom_keeps_anchor_point_and_clamps_uv_to_stage() {
+        let stage = Rect::from_min_size(Pos2::new(0.0, 36.0), Vec2::new(1600.0, 900.0));
+        let base = compute_video_rect(stage, 1920, 1080, None, AspectRatio::Auto);
+        assert_eq!(base, stage);
+
+        // Zoom al 200% centrato -> paint_rect riempie lo stage, UV [0.25, 0.25, 0.75, 0.75]
+        let centered_virtual = compute_zoomed_video_rect(base, stage, 2.0, Vec2::ZERO);
+        let (paint_rect, uv) = compute_video_paint_and_uv(centered_virtual, stage);
+        assert_eq!(paint_rect, stage);
+        assert!((uv[0] - 0.25).abs() < 1e-4);
+        assert!((uv[1] - 0.25).abs() < 1e-4);
+        assert!((uv[2] - 0.75).abs() < 1e-4);
+        assert!((uv[3] - 0.75).abs() < 1e-4);
+
+        // Zoom ancorato al cursore a (1200, 486) (u=0.75, v=0.50) mantiene quel punto sotto al cursore
+        let anchor = Pos2::new(1200.0, 486.0);
+        let pan = zoom_pan_around_anchor(1.0, Vec2::ZERO, 2.0, anchor, base, stage);
+        let zoomed_virtual = compute_zoomed_video_rect(base, stage, 2.0, pan);
+        let u_after = (anchor.x - zoomed_virtual.left()) / zoomed_virtual.width();
+        let v_after = (anchor.y - zoomed_virtual.top()) / zoomed_virtual.height();
+        assert!((u_after - 0.75).abs() < 1e-4);
+        assert!((v_after - 0.50).abs() < 1e-4);
+
+        // Tornando a 100% il pan si azzera automaticamente
+        let reset_pan = zoom_pan_around_anchor(2.0, pan, 1.0, anchor, base, stage);
+        assert_eq!(reset_pan, Vec2::ZERO);
+
+        // Su video 4:3 in finestra 16:9 al 110% (ancora più stretto dello stage in X), il pan X resta 0
+        let base_43 = compute_video_rect(stage, 1440, 1080, None, AspectRatio::Auto);
+        let clamped_43 = clamp_video_pan(Vec2::new(0.4, 0.4), base_43, stage, 1.1);
+        assert_eq!(clamped_43.x, 0.0);
+        assert!(clamped_43.y > 0.0 && clamped_43.y <= 0.05);
     }
 }
