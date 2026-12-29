@@ -7,6 +7,7 @@ mod player;
 mod playlist;
 mod probe;
 mod resume;
+mod screenshot;
 mod settings;
 mod settings_ui;
 mod subtitles;

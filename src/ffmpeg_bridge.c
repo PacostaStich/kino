@@ -42,6 +42,7 @@
 #define KINO_MAX_SUBS 32
 #define KINO_GPU_SLOTS 4
 #define KINO_NEED_CPU_BUF (-2)
+#define KINO_NEED_EARLIER_SEEK (-3)
 #define KINO_PKT_QUEUE_MAX_LEN 2048
 #define KINO_PKT_QUEUE_MAX_BYTES (64 * 1024 * 1024)
 
@@ -2419,6 +2420,8 @@ typedef struct {
     AVPacket *pkt;
     AVFrame *frame;
     AVFrame *sw_frame;
+    AVFrame *best_frame;
+    AVFrame *saved_next_frame;
     int stream_idx;
     int out_w;
     int out_h;
@@ -2426,6 +2429,13 @@ typedef struct {
     int gpu_out_enabled;
     int has_pending_sw;
     double pending_sw_pts;
+    int seek_before_active;
+    int seek_before_allow_first;
+    double seek_before_pts;
+    int has_best;
+    double best_pts;
+    int has_saved_next;
+    double saved_next_pts;
     int eof_sent;
     double time_base;
     double start_secs;
@@ -2672,6 +2682,20 @@ const char *kino_video_hw_backend(KinoVideoCtx *v) {
     return (v && v->hw_active) ? v->hw_backend_name : NULL;
 }
 
+void kino_video_set_seek_before(KinoVideoCtx *v, double before_pts, int allow_first) {
+    if (!v) return;
+    v->seek_before_active = 1;
+    v->seek_before_allow_first = allow_first ? 1 : 0;
+    v->seek_before_pts = before_pts;
+    v->start_secs = 0.0;
+    v->has_best = 0;
+    v->best_pts = 0.0;
+    v->has_saved_next = 0;
+    v->saved_next_pts = 0.0;
+    if (v->best_frame) av_frame_unref(v->best_frame);
+    if (v->saved_next_frame) av_frame_unref(v->saved_next_frame);
+}
+
 static int copy_or_convert_to_nv12(KinoVideoCtx *v, AVFrame *src, uint8_t *dst_nv12, int dst_len) {
     int y_size = v->out_w * v->out_h;
     int uv_h = v->out_h / 2;
@@ -2872,6 +2896,87 @@ static int finish_cpu_frame(
     return 1;
 }
 
+static int emit_video_frame(
+    KinoVideoCtx *v,
+    int gpu_slot,
+    uint8_t *dst_nv12,
+    int dst_len,
+    double pts,
+    double *out_pts,
+    KinoColorInfo *out_color
+) {
+#ifdef _WIN32
+    if (gpu_slot >= 0 && v->gpu_out_enabled && v->gpu_pool) {
+        KinoColorInfo gpu_color;
+        if (v->frame->format == AV_PIX_FMT_D3D11 &&
+            kino_gpu_pool_store_win(v->gpu_pool, v->frame, gpu_slot, &v->stream_color, &gpu_color) == 0) {
+            if (gpu_color.color_trc != 0 && gpu_color.peak_nits > 203.0f) {
+                v->stream_color.peak_nits = gpu_color.peak_nits;
+            }
+            av_frame_unref(v->frame);
+            if (out_pts) *out_pts = pts;
+            if (out_color) *out_color = gpu_color;
+            return 2;
+        }
+        /* Fallback automatico a CPU NV12 senza perdere il frame corrente */
+        v->gpu_out_enabled = 0;
+        if (!dst_nv12) {
+            v->has_pending_sw = 1;
+            v->pending_sw_pts = pts;
+            return KINO_NEED_CPU_BUF;
+        }
+    }
+#elif defined(__APPLE__)
+    if (gpu_slot >= 0 && v->gpu_out_enabled && v->gpu_pool) {
+        KinoColorInfo gpu_color;
+        if (v->frame->format == AV_PIX_FMT_VIDEOTOOLBOX &&
+            kino_gpu_pool_store_macos(v->gpu_pool, v->frame, gpu_slot, &v->stream_color, &gpu_color) == 0) {
+            if (gpu_color.color_trc != 0 && gpu_color.peak_nits > 203.0f) {
+                v->stream_color.peak_nits = gpu_color.peak_nits;
+            }
+            if (out_pts) *out_pts = pts;
+            if (out_color) *out_color = gpu_color;
+            return 2;
+        }
+        /* Fallback automatico a CPU NV12 senza perdere il frame corrente */
+        v->gpu_out_enabled = 0;
+        if (!dst_nv12) {
+            v->has_pending_sw = 1;
+            v->pending_sw_pts = pts;
+            return KINO_NEED_CPU_BUF;
+        }
+    }
+#else
+    if (gpu_slot >= 0 && v->gpu_out_enabled && v->gpu_pool) {
+        KinoColorInfo gpu_color;
+        if ((v->frame->format == AV_PIX_FMT_VAAPI ||
+             v->frame->format == AV_PIX_FMT_DRM_PRIME) &&
+            kino_gpu_pool_store_linux(v->gpu_pool, v->frame, gpu_slot, &v->stream_color, &gpu_color) == 0) {
+            if (gpu_color.color_trc != 0 && gpu_color.peak_nits > 203.0f) {
+                v->stream_color.peak_nits = gpu_color.peak_nits;
+            }
+            if (out_pts) *out_pts = pts;
+            if (out_color) *out_color = gpu_color;
+            return 2;
+        }
+        /* Fallback automatico a CPU NV12 senza perdere il frame corrente */
+        v->gpu_out_enabled = 0;
+        if (!dst_nv12) {
+            v->has_pending_sw = 1;
+            v->pending_sw_pts = pts;
+            return KINO_NEED_CPU_BUF;
+        }
+    }
+#endif
+
+    if (!dst_nv12) {
+        v->has_pending_sw = 1;
+        v->pending_sw_pts = pts;
+        return KINO_NEED_CPU_BUF;
+    }
+    return finish_cpu_frame(v, dst_nv12, dst_len, pts, out_pts, out_color);
+}
+
 int kino_video_read_frame(
     KinoVideoCtx *v,
     int gpu_slot,
@@ -2889,6 +2994,15 @@ int kino_video_read_frame(
         return finish_cpu_frame(v, dst_nv12, dst_len, v->pending_sw_pts, out_pts, out_color);
     }
 
+    if (!v->seek_before_active && v->has_saved_next) {
+        v->has_saved_next = 0;
+        av_frame_unref(v->frame);
+        av_frame_move_ref(v->frame, v->saved_next_frame);
+        return emit_video_frame(
+            v, gpu_slot, dst_nv12, dst_len, v->saved_next_pts, out_pts, out_color
+        );
+    }
+
     for (;;) {
         int ret = avcodec_receive_frame(v->codec, v->frame);
         if (ret == 0) {
@@ -2898,89 +3012,85 @@ int kino_video_read_frame(
                 : (v->last_pts + v->fallback_frame_dur);
             v->last_pts = pts;
 
+            if (v->seek_before_active) {
+                if (pts < v->seek_before_pts) {
+                    if (!v->best_frame) {
+                        v->best_frame = av_frame_alloc();
+                        if (!v->best_frame) {
+                            av_frame_unref(v->frame);
+                            return AVERROR(ENOMEM);
+                        }
+                    }
+                    av_frame_unref(v->best_frame);
+                    av_frame_move_ref(v->best_frame, v->frame);
+                    v->best_pts = pts;
+                    v->has_best = 1;
+                    continue;
+                }
+                if (v->has_best) {
+                    if (!v->saved_next_frame) {
+                        v->saved_next_frame = av_frame_alloc();
+                    }
+                    if (v->saved_next_frame) {
+                        av_frame_unref(v->saved_next_frame);
+                        av_frame_move_ref(v->saved_next_frame, v->frame);
+                        v->saved_next_pts = pts;
+                        v->has_saved_next = 1;
+                    } else {
+                        av_frame_unref(v->frame);
+                    }
+                    av_frame_move_ref(v->frame, v->best_frame);
+                    v->has_best = 0;
+                    v->seek_before_active = 0;
+                    return emit_video_frame(
+                        v, gpu_slot, dst_nv12, dst_len, v->best_pts, out_pts, out_color
+                    );
+                }
+                if (v->seek_before_allow_first) {
+                    v->seek_before_active = 0;
+                    return emit_video_frame(
+                        v, gpu_slot, dst_nv12, dst_len, pts, out_pts, out_color
+                    );
+                }
+                av_frame_unref(v->frame);
+                v->seek_before_active = 0;
+                return KINO_NEED_EARLIER_SEEK;
+            }
+
             double threshold = v->start_secs > min_pts ? v->start_secs : min_pts;
             if (threshold > 0.001 && pts + v->fallback_frame_dur * 0.5 < threshold) {
                 av_frame_unref(v->frame);
                 continue;
             }
 
-#ifdef _WIN32
-            if (gpu_slot >= 0 && v->gpu_out_enabled && v->gpu_pool) {
-                KinoColorInfo gpu_color;
-                if (v->frame->format == AV_PIX_FMT_D3D11 &&
-                    kino_gpu_pool_store_win(v->gpu_pool, v->frame, gpu_slot, &v->stream_color, &gpu_color) == 0) {
-                    if (gpu_color.color_trc != 0 && gpu_color.peak_nits > 203.0f) {
-                        v->stream_color.peak_nits = gpu_color.peak_nits;
-                    }
-                    av_frame_unref(v->frame);
-                    if (out_pts) *out_pts = pts;
-                    if (out_color) *out_color = gpu_color;
-                    return 2;
-                }
-                /* Fallback automatico a CPU NV12 senza perdere il frame corrente */
-                v->gpu_out_enabled = 0;
-                if (!dst_nv12) {
-                    v->has_pending_sw = 1;
-                    v->pending_sw_pts = pts;
-                    return KINO_NEED_CPU_BUF;
-                }
-            }
-#elif defined(__APPLE__)
-            if (gpu_slot >= 0 && v->gpu_out_enabled && v->gpu_pool) {
-                KinoColorInfo gpu_color;
-                if (v->frame->format == AV_PIX_FMT_VIDEOTOOLBOX &&
-                    kino_gpu_pool_store_macos(v->gpu_pool, v->frame, gpu_slot, &v->stream_color, &gpu_color) == 0) {
-                    if (gpu_color.color_trc != 0 && gpu_color.peak_nits > 203.0f) {
-                        v->stream_color.peak_nits = gpu_color.peak_nits;
-                    }
-                    if (out_pts) *out_pts = pts;
-                    if (out_color) *out_color = gpu_color;
-                    return 2;
-                }
-                /* Fallback automatico a CPU NV12 senza perdere il frame corrente */
-                v->gpu_out_enabled = 0;
-                if (!dst_nv12) {
-                    v->has_pending_sw = 1;
-                    v->pending_sw_pts = pts;
-                    return KINO_NEED_CPU_BUF;
-                }
-            }
-#else
-            if (gpu_slot >= 0 && v->gpu_out_enabled && v->gpu_pool) {
-                KinoColorInfo gpu_color;
-                if ((v->frame->format == AV_PIX_FMT_VAAPI ||
-                     v->frame->format == AV_PIX_FMT_DRM_PRIME) &&
-                    kino_gpu_pool_store_linux(v->gpu_pool, v->frame, gpu_slot, &v->stream_color, &gpu_color) == 0) {
-                    if (gpu_color.color_trc != 0 && gpu_color.peak_nits > 203.0f) {
-                        v->stream_color.peak_nits = gpu_color.peak_nits;
-                    }
-                    if (out_pts) *out_pts = pts;
-                    if (out_color) *out_color = gpu_color;
-                    return 2;
-                }
-                /* Fallback automatico a CPU NV12 senza perdere il frame corrente */
-                v->gpu_out_enabled = 0;
-                if (!dst_nv12) {
-                    v->has_pending_sw = 1;
-                    v->pending_sw_pts = pts;
-                    return KINO_NEED_CPU_BUF;
-                }
-            }
-#endif
-
-            if (!dst_nv12) {
-                v->has_pending_sw = 1;
-                v->pending_sw_pts = pts;
-                return KINO_NEED_CPU_BUF;
-            }
-            return finish_cpu_frame(v, dst_nv12, dst_len, pts, out_pts, out_color);
+            return emit_video_frame(v, gpu_slot, dst_nv12, dst_len, pts, out_pts, out_color);
         } else if (ret == AVERROR_EOF) {
+            if (v->seek_before_active && v->has_best) {
+                av_frame_unref(v->frame);
+                av_frame_move_ref(v->frame, v->best_frame);
+                v->has_best = 0;
+                v->seek_before_active = 0;
+                return emit_video_frame(
+                    v, gpu_slot, dst_nv12, dst_len, v->best_pts, out_pts, out_color
+                );
+            }
             return 0;
         } else if (ret != AVERROR(EAGAIN)) {
             return ret;
         }
 
-        if (v->eof_sent) return 0;
+        if (v->eof_sent) {
+            if (v->seek_before_active && v->has_best) {
+                av_frame_unref(v->frame);
+                av_frame_move_ref(v->frame, v->best_frame);
+                v->has_best = 0;
+                v->seek_before_active = 0;
+                return emit_video_frame(
+                    v, gpu_slot, dst_nv12, dst_len, v->best_pts, out_pts, out_color
+                );
+            }
+            return 0;
+        }
 
         for (;;) {
             int got = kino_demuxer_read_packet(v->demux, 1, v->pkt);
@@ -3009,6 +3119,8 @@ void kino_video_close(KinoVideoCtx *v) {
     if (v->pkt) av_packet_free(&v->pkt);
     if (v->frame) av_frame_free(&v->frame);
     if (v->sw_frame) av_frame_free(&v->sw_frame);
+    if (v->best_frame) av_frame_free(&v->best_frame);
+    if (v->saved_next_frame) av_frame_free(&v->saved_next_frame);
     if (v->codec) avcodec_free_context(&v->codec);
     if (v->gpu_pool) kino_gpu_pool_release(v->gpu_pool);
     if (v->hw_device_ctx) av_buffer_unref(&v->hw_device_ctx);

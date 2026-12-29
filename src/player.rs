@@ -1,7 +1,8 @@
 use crate::audio::{AudioBands, AudioEngine, EqBands, MAX_SPEED, MIN_SPEED};
 use crate::ffmpeg_ffi::DemuxerContext;
-use crate::probe::MediaInfo;
-use crate::video::{VideoDecoder, VideoFrame};
+use crate::probe::{MediaInfo, VideoColorInfo};
+use crate::video::{VideoDecoder, VideoFrame, VideoFrameData};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
 use std::time::Instant;
@@ -9,6 +10,150 @@ use std::time::Instant;
 pub const AUDIO_DELAY_STEP_SECS: f64 = 0.05;
 pub const MIN_AUDIO_DELAY_SECS: f64 = -5.0;
 pub const MAX_AUDIO_DELAY_SECS: f64 = 5.0;
+const STEP_HISTORY_MAX_BYTES: usize = 32 * 1024 * 1024;
+const FRAME_PTS_EPS_SECS: f64 = 0.0005;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameStepDirection {
+    Backward,
+    Forward,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameStepResult {
+    pub direction: FrameStepDirection,
+    pub pts_secs: f64,
+    pub hit_boundary: bool,
+}
+
+struct CachedCpuFrame {
+    width: usize,
+    height: usize,
+    buf: Vec<u8>,
+    color: VideoColorInfo,
+    pts_secs: f64,
+}
+
+impl CachedCpuFrame {
+    fn from_frame(frame: &VideoFrame) -> Option<Self> {
+        let slice = frame.nv12_slice()?;
+        if slice.len() > STEP_HISTORY_MAX_BYTES {
+            return None;
+        }
+        Some(Self {
+            width: frame.width,
+            height: frame.height,
+            buf: slice.to_vec(),
+            color: frame.color,
+            pts_secs: frame.pts_secs,
+        })
+    }
+
+    fn byte_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn to_video_frame(&self) -> VideoFrame {
+        VideoFrame {
+            width: self.width,
+            height: self.height,
+            data: VideoFrameData::Nv12 {
+                buf: self.buf.clone(),
+                recycle: None,
+            },
+            color: self.color,
+            pts_secs: self.pts_secs,
+        }
+    }
+}
+
+#[derive(Default)]
+struct StepHistory {
+    past: VecDeque<CachedCpuFrame>,
+    current: Option<CachedCpuFrame>,
+    future: Vec<CachedCpuFrame>,
+    total_bytes: usize,
+}
+
+impl StepHistory {
+    fn clear(&mut self) {
+        self.past.clear();
+        self.current = None;
+        self.future.clear();
+        self.total_bytes = 0;
+    }
+
+    fn clear_future(&mut self) {
+        for f in self.future.drain(..) {
+            self.total_bytes = self.total_bytes.saturating_sub(f.byte_len());
+        }
+    }
+
+    fn evict_to_budget(&mut self) {
+        while self.total_bytes > STEP_HISTORY_MAX_BYTES {
+            if let Some(old) = self.past.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(old.byte_len());
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn push_forward(&mut self, frame: &VideoFrame) {
+        let Some(cached) = CachedCpuFrame::from_frame(frame) else {
+            self.clear();
+            return;
+        };
+        if let Some(prev) = self.current.take() {
+            self.past.push_back(prev);
+        }
+        self.total_bytes += cached.byte_len();
+        self.current = Some(cached);
+        self.evict_to_budget();
+    }
+
+    fn reset_current(&mut self, frame: &VideoFrame) {
+        self.clear();
+        if let Some(cached) = CachedCpuFrame::from_frame(frame) {
+            self.total_bytes = cached.byte_len();
+            self.current = Some(cached);
+        }
+    }
+
+    fn step_backward(&mut self) -> Option<VideoFrame> {
+        let prev = self.past.pop_back()?;
+        if let Some(cur) = self.current.take() {
+            self.future.push(cur);
+        }
+        let out = prev.to_video_frame();
+        self.current = Some(prev);
+        Some(out)
+    }
+
+    fn step_forward(&mut self) -> Option<VideoFrame> {
+        let next = self.future.pop()?;
+        if let Some(cur) = self.current.take() {
+            self.past.push_back(cur);
+        }
+        let out = next.to_video_frame();
+        self.current = Some(next);
+        self.evict_to_budget();
+        Some(out)
+    }
+}
+
+enum PendingStep {
+    Forward {
+        after_pts: Option<f64>,
+    },
+    Backward {
+        orig_pts: f64,
+    },
+    Cached {
+        frame: VideoFrame,
+        direction: FrameStepDirection,
+    },
+}
 
 #[cfg(target_os = "windows")]
 fn trim_process_memory() {
@@ -88,6 +233,12 @@ pub struct Player {
     pending_frame: Option<VideoFrame>,
     need_preview_frame: bool,
     video_finished: bool,
+    current_frame_pts: Option<f64>,
+    frame_step_pos: Option<f64>,
+    step_pending: Option<PendingStep>,
+    queued_steps: i32,
+    step_history: StepHistory,
+    last_step_result: Option<FrameStepResult>,
     wall_clock: WallClock,
     volume: f32,
     muted: bool,
@@ -111,6 +262,12 @@ impl Player {
             pending_frame: None,
             need_preview_frame: false,
             video_finished: false,
+            current_frame_pts: None,
+            frame_step_pos: None,
+            step_pending: None,
+            queued_steps: 0,
+            step_history: StepHistory::default(),
+            last_step_result: None,
             wall_clock: WallClock::new(0.0, false, 1.0),
             volume: 0.8,
             muted: false,
@@ -166,7 +323,15 @@ impl Player {
     }
 
     pub fn needs_preview_frame(&self) -> bool {
-        self.need_preview_frame
+        self.need_preview_frame || self.step_pending.is_some()
+    }
+
+    pub fn take_frame_step_result(&mut self) -> Option<FrameStepResult> {
+        self.last_step_result.take()
+    }
+
+    pub fn current_frame_pts(&self) -> Option<f64> {
+        self.current_frame_pts
     }
 
     pub fn volume(&self) -> f32 {
@@ -222,14 +387,18 @@ impl Player {
     }
 
     pub fn position_secs(&self) -> f64 {
-        let has_video = self.media.as_ref().is_some_and(|m| m.video.is_some());
-        let delay = if has_video { self.audio_delay_secs } else { 0.0 };
-        let pos = if self.audio_active {
-            self.audio
-                .as_ref()
-                .map_or_else(|| self.wall_clock.position_secs(), |a| a.playback_secs() + delay)
+        let pos = if let Some(step_pos) = self.frame_step_pos {
+            step_pos
         } else {
-            self.wall_clock.position_secs()
+            let has_video = self.media.as_ref().is_some_and(|m| m.video.is_some());
+            let delay = if has_video { self.audio_delay_secs } else { 0.0 };
+            if self.audio_active {
+                self.audio
+                    .as_ref()
+                    .map_or_else(|| self.wall_clock.position_secs(), |a| a.playback_secs() + delay)
+            } else {
+                self.wall_clock.position_secs()
+            }
         };
         let dur = self.duration_secs();
         if dur > 0.0 {
@@ -284,7 +453,7 @@ impl Player {
     pub fn toggle_play_pause(&mut self) {
         match self.state {
             PlayerState::Playing => self.set_playing(false),
-            PlayerState::Paused => self.set_playing(true),
+            PlayerState::Paused => self.resume_from_pause(),
             PlayerState::Ended => {
                 if self.media.is_some() {
                     if let Err(err) = self.start_from(0.0, true) {
@@ -298,7 +467,7 @@ impl Player {
 
     pub fn play(&mut self) {
         match self.state {
-            PlayerState::Paused => self.set_playing(true),
+            PlayerState::Paused => self.resume_from_pause(),
             PlayerState::Ended => {
                 if self.media.is_some() {
                     if let Err(err) = self.start_from(0.0, true) {
@@ -308,6 +477,202 @@ impl Player {
             }
             _ => {}
         }
+    }
+
+    fn resume_from_pause(&mut self) {
+        self.step_pending = None;
+        self.queued_steps = 0;
+        self.step_history.clear();
+        if let Some(pos) = self.frame_step_pos.take() {
+            if let Err(err) = self.start_from(pos, true) {
+                self.state = PlayerState::Error(err);
+            }
+        } else {
+            self.set_playing(true);
+        }
+    }
+
+    pub fn step_forward(&mut self) {
+        let has_video = self.media.as_ref().is_some_and(|m| m.video.is_some());
+        if !has_video || matches!(self.state, PlayerState::Idle | PlayerState::Error(_)) {
+            return;
+        }
+        if self.state == PlayerState::Playing {
+            self.pause();
+        }
+        if self.state == PlayerState::Ended {
+            let pts = self
+                .current_frame_pts
+                .unwrap_or_else(|| self.position_secs());
+            self.last_step_result = Some(FrameStepResult {
+                direction: FrameStepDirection::Forward,
+                pts_secs: pts,
+                hit_boundary: true,
+            });
+            return;
+        }
+        if self.step_pending.is_some() {
+            self.queued_steps = (self.queued_steps + 1).clamp(-8, 8);
+            return;
+        }
+        self.begin_step_forward();
+    }
+
+    pub fn step_backward(&mut self) {
+        let has_video = self.media.as_ref().is_some_and(|m| m.video.is_some());
+        if !has_video || matches!(self.state, PlayerState::Idle | PlayerState::Error(_)) {
+            return;
+        }
+        if self.state == PlayerState::Playing {
+            self.pause();
+        } else if self.state == PlayerState::Ended {
+            self.state = PlayerState::Paused;
+        }
+        if self.step_pending.is_some() {
+            self.queued_steps = (self.queued_steps - 1).clamp(-8, 8);
+            return;
+        }
+        self.begin_step_backward();
+    }
+
+    fn begin_step_forward(&mut self) {
+        if let Some(frame) = self.step_history.step_forward() {
+            self.step_pending = Some(PendingStep::Cached {
+                frame,
+                direction: FrameStepDirection::Forward,
+            });
+            return;
+        }
+
+        let Some(info) = self.media.clone() else {
+            return;
+        };
+        let Some(video_info) = info.video.as_ref() else {
+            return;
+        };
+
+        let cur_pts = self
+            .current_frame_pts
+            .unwrap_or_else(|| self.position_secs());
+        let needs_restart = self.video.is_none()
+            || self.video.as_ref().is_some_and(|v| v.has_frame_skip());
+        if needs_restart {
+            if let Some(mut old) = self.video.take() {
+                old.stop();
+            }
+            self.pending_frame = None;
+            self.video_finished = false;
+            self.need_preview_frame = false;
+            match VideoDecoder::start_exact_from(
+                &info.path,
+                video_info,
+                cur_pts,
+                self.max_texture_side,
+                self.hardware_acceleration,
+                self.gpu_interop,
+            ) {
+                Ok(decoder) => self.video = Some(decoder),
+                Err(err) => {
+                    self.state = PlayerState::Error(err);
+                    return;
+                }
+            }
+        } else if let Some(decoder) = &self.video {
+            decoder.enable_exact_frames();
+        }
+
+        self.need_preview_frame = false;
+        self.step_pending = Some(PendingStep::Forward {
+            after_pts: self.current_frame_pts.map(|p| p + FRAME_PTS_EPS_SECS),
+        });
+    }
+
+    fn begin_step_backward(&mut self) {
+        if let Some(frame) = self.step_history.step_backward() {
+            self.step_pending = Some(PendingStep::Cached {
+                frame,
+                direction: FrameStepDirection::Backward,
+            });
+            return;
+        }
+
+        let Some(info) = self.media.clone() else {
+            return;
+        };
+        let Some(video_info) = info.video.as_ref() else {
+            return;
+        };
+
+        let orig_pts = self
+            .current_frame_pts
+            .unwrap_or_else(|| self.position_secs());
+        if orig_pts <= FRAME_PTS_EPS_SECS {
+            self.last_step_result = Some(FrameStepResult {
+                direction: FrameStepDirection::Backward,
+                pts_secs: orig_pts.max(0.0),
+                hit_boundary: true,
+            });
+            self.queued_steps = 0;
+            return;
+        }
+
+        self.step_history.clear_future();
+        if let Some(mut old) = self.video.take() {
+            old.stop();
+        }
+        self.pending_frame = None;
+        self.need_preview_frame = false;
+        self.video_finished = false;
+
+        let target_before = (orig_pts - FRAME_PTS_EPS_SECS).max(0.0);
+        match VideoDecoder::start_step_back(
+            &info.path,
+            video_info,
+            target_before,
+            self.max_texture_side,
+            self.hardware_acceleration,
+            self.gpu_interop,
+        ) {
+            Ok(decoder) => {
+                self.video = Some(decoder);
+                self.step_pending = Some(PendingStep::Backward { orig_pts });
+            }
+            Err(err) => {
+                self.state = PlayerState::Error(err);
+            }
+        }
+    }
+
+    fn finish_step_frame(
+        &mut self,
+        frame: VideoFrame,
+        direction: FrameStepDirection,
+        hit_boundary: bool,
+    ) -> VideoFrame {
+        let pts = frame.pts_secs.max(0.0);
+        self.current_frame_pts = Some(pts);
+        self.frame_step_pos = Some(pts);
+        self.wall_clock = WallClock::new(pts, false, self.speed);
+        self.last_step_result = Some(FrameStepResult {
+            direction,
+            pts_secs: pts,
+            hit_boundary,
+        });
+        if hit_boundary {
+            match direction {
+                FrameStepDirection::Backward if self.queued_steps < 0 => self.queued_steps = 0,
+                FrameStepDirection::Forward if self.queued_steps > 0 => self.queued_steps = 0,
+                _ => {}
+            }
+        }
+        if self.queued_steps > 0 {
+            self.queued_steps -= 1;
+            self.begin_step_forward();
+        } else if self.queued_steps < 0 {
+            self.queued_steps += 1;
+            self.begin_step_backward();
+        }
+        frame
     }
 
     pub fn pause(&mut self) {
@@ -387,11 +752,121 @@ impl Player {
 
         let mut decode_err: Option<String> = None;
 
+        if let Some(pending) = self.step_pending.take() {
+            match pending {
+                PendingStep::Cached { frame, direction } => {
+                    return Some(self.finish_step_frame(frame, direction, false));
+                }
+                PendingStep::Forward { after_pts } => {
+                    let mut stepped: Option<VideoFrame> = None;
+                    let mut eof = false;
+                    loop {
+                        let next_res = if let Some(pf) = self.pending_frame.take() {
+                            Ok(pf)
+                        } else if let Some(decoder) = &self.video {
+                            decoder.try_recv()
+                        } else {
+                            Err(TryRecvError::Disconnected)
+                        };
+                        match next_res {
+                            Ok(frame) => {
+                                if after_pts.is_some_and(|min_p| frame.pts_secs < min_p) {
+                                    continue;
+                                }
+                                stepped = Some(frame);
+                                break;
+                            }
+                            Err(TryRecvError::Empty) => {
+                                self.step_pending = Some(PendingStep::Forward { after_pts });
+                                break;
+                            }
+                            Err(TryRecvError::Disconnected) => {
+                                if let Some(err) =
+                                    self.video.as_ref().and_then(|d| d.take_error())
+                                {
+                                    decode_err = Some(err);
+                                } else {
+                                    eof = true;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(err) = decode_err {
+                        self.stop_pipelines();
+                        self.state = PlayerState::Error(err);
+                        return None;
+                    }
+                    if let Some(frame) = stepped {
+                        self.step_history.push_forward(&frame);
+                        return Some(self.finish_step_frame(
+                            frame,
+                            FrameStepDirection::Forward,
+                            false,
+                        ));
+                    }
+                    if eof {
+                        self.video_finished = true;
+                        let pts = self
+                            .current_frame_pts
+                            .unwrap_or_else(|| self.position_secs());
+                        self.last_step_result = Some(FrameStepResult {
+                            direction: FrameStepDirection::Forward,
+                            pts_secs: pts,
+                            hit_boundary: true,
+                        });
+                        if self.queued_steps > 0 {
+                            self.queued_steps = 0;
+                        }
+                    }
+                    return None;
+                }
+                PendingStep::Backward { orig_pts } => {
+                    let recv = self
+                        .video
+                        .as_ref()
+                        .map_or(Err(TryRecvError::Disconnected), |d| d.try_recv());
+                    match recv {
+                        Ok(frame) => {
+                            let hit_boundary = frame.pts_secs >= orig_pts - FRAME_PTS_EPS_SECS;
+                            self.step_history.reset_current(&frame);
+                            return Some(self.finish_step_frame(
+                                frame,
+                                FrameStepDirection::Backward,
+                                hit_boundary,
+                            ));
+                        }
+                        Err(TryRecvError::Empty) => {
+                            self.step_pending = Some(PendingStep::Backward { orig_pts });
+                            return None;
+                        }
+                        Err(TryRecvError::Disconnected) => {
+                            if let Some(err) = self.video.as_ref().and_then(|d| d.take_error()) {
+                                self.stop_pipelines();
+                                self.state = PlayerState::Error(err);
+                                return None;
+                            }
+                            self.last_step_result = Some(FrameStepResult {
+                                direction: FrameStepDirection::Backward,
+                                pts_secs: orig_pts.max(0.0),
+                                hit_boundary: true,
+                            });
+                            if self.queued_steps < 0 {
+                                self.queued_steps = 0;
+                            }
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+
         if self.need_preview_frame {
             if let Some(decoder) = &self.video {
                 match decoder.try_recv() {
                     Ok(frame) => {
                         self.need_preview_frame = false;
+                        self.current_frame_pts = Some(frame.pts_secs);
                         frame_to_show = Some(frame);
                     }
                     Err(TryRecvError::Disconnected) => {
@@ -443,7 +918,11 @@ impl Player {
                     .as_ref()
                     .is_some_and(|f| f.pts_secs <= clock + 0.005);
                 if ready {
-                    frame_to_show = self.pending_frame.take();
+                    let f = self.pending_frame.take();
+                    if let Some(ref fr) = f {
+                        self.current_frame_pts = Some(fr.pts_secs);
+                    }
+                    frame_to_show = f;
                 } else {
                     break;
                 }
@@ -582,6 +1061,12 @@ impl Player {
         self.audio_active = false;
         self.pending_frame = None;
         self.need_preview_frame = false;
+        self.current_frame_pts = None;
+        self.frame_step_pos = None;
+        self.step_pending = None;
+        self.queued_steps = 0;
+        self.step_history.clear();
+        self.last_step_result = None;
     }
 }
 
@@ -637,6 +1122,20 @@ pub fn format_time(secs: f64) -> String {
         format!("{hours:02}:{mins:02}:{s:02}")
     } else {
         format!("{mins:02}:{s:02}")
+    }
+}
+
+pub fn format_time_ms(secs: f64) -> String {
+    let total_ms = (secs.max(0.0) * 1000.0).round() as u64;
+    let ms = total_ms % 1000;
+    let total_s = total_ms / 1000;
+    let hours = total_s / 3600;
+    let mins = (total_s % 3600) / 60;
+    let s = total_s % 60;
+    if hours > 0 {
+        format!("{hours:02}:{mins:02}:{s:02}.{ms:03}")
+    } else {
+        format!("{mins:02}:{s:02}.{ms:03}")
     }
 }
 
@@ -1021,6 +1520,125 @@ mod tests {
             "attesi almeno 2 frame 4K HEVC 10-bit, ottenuti {hevc_decoded}"
         );
         drop(ctx_hevc);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn integration_frame_by_frame_stepping_forward_and_backward() {
+        let dir = std::env::temp_dir().join(format!("kino_step_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mp4 = dir.join("step_25fps.mp4");
+
+        let status = hidden_command("ffmpeg")
+            .args([
+                "-y",
+                "-f", "lavfi",
+                "-i", "testsrc2=size=160x90:rate=25:duration=1.6",
+                "-c:v", "libx264",
+                "-g", "25",
+                "-pix_fmt", "yuv420p",
+            ])
+            .arg(&mp4)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("ffmpeg richiesto per test frame stepping");
+        assert!(status.success(), "generazione video test frame stepping fallita");
+
+        let wait_frame = |player: &mut Player| -> VideoFrame {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(f) = player.update() {
+                    return f;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timeout attesa frame (state={:?})",
+                    player.state()
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let mut player = Player::new();
+        player.set_hardware_acceleration(false);
+        player.open_at(mp4.clone(), 0.0, false);
+
+        // Primo frame di anteprima a ~0.00s
+        let f0 = wait_frame(&mut player);
+        assert!(f0.pts_secs < 0.02, "primo frame atteso ~0.00s, ottenuto {}", f0.pts_secs);
+
+        // 1. Avanza 5 fotogrammi singoli (25 fps => 0.04s per frame)
+        let mut prev_pts = f0.pts_secs;
+        let mut stepped_pts = vec![prev_pts];
+        for i in 1..=5 {
+            player.step_forward();
+            let f = wait_frame(&mut player);
+            let delta = f.pts_secs - prev_pts;
+            assert!(
+                (delta - 0.04).abs() < 0.01,
+                "step forward #{i}: delta atteso ~0.04s, ottenuto {delta:.4}s (pts={:.4})",
+                f.pts_secs
+            );
+            assert!(
+                (player.position_secs() - f.pts_secs).abs() < 0.005,
+                "position_secs() deve riflettere il PTS del frame"
+            );
+            let res = player.take_frame_step_result().expect("FrameStepResult atteso");
+            assert_eq!(res.direction, FrameStepDirection::Forward);
+            assert!(!res.hit_boundary);
+            prev_pts = f.pts_secs;
+            stepped_pts.push(prev_pts);
+        }
+
+        // 2. Arretra 3 fotogrammi (usa cache istantanea)
+        for back_idx in (2..=4).rev() {
+            player.step_backward();
+            let f = wait_frame(&mut player);
+            assert!(
+                (f.pts_secs - stepped_pts[back_idx]).abs() < 0.005,
+                "step backward cached atteso {:.4}s, ottenuto {:.4}s",
+                stepped_pts[back_idx],
+                f.pts_secs
+            );
+            let res = player.take_frame_step_result().expect("FrameStepResult atteso");
+            assert_eq!(res.direction, FrameStepDirection::Backward);
+            assert!(!res.hit_boundary);
+        }
+
+        // 3. Seek oltre il secondo keyframe (1.00s -> 1.12s) e arretra oltre il keyframe via C seek_before
+        player.seek(1.12);
+        let f_seek = wait_frame(&mut player);
+        assert!(f_seek.pts_secs >= 1.08, "atteso frame >= 1.08s, ottenuto {}", f_seek.pts_secs);
+
+        let mut cur = f_seek.pts_secs;
+        for step_i in 1..=5 {
+            player.step_backward();
+            let f = wait_frame(&mut player);
+            let delta = cur - f.pts_secs;
+            assert!(
+                (delta - 0.04).abs() < 0.01,
+                "step backward seek #{step_i}: delta atteso ~0.04s, ottenuto {delta:.4}s (from {cur:.4} to {:.4})",
+                f.pts_secs
+            );
+            cur = f.pts_secs;
+        }
+        assert!(cur < 1.00, "deve aver attraversato il keyframe a 1.00s (cur={cur:.4})");
+
+        // 4. Un passo avanti subito dopo uno step backward C deve usare saved_next_frame
+        player.step_forward();
+        let f_after_back = wait_frame(&mut player);
+        assert!(
+            ((f_after_back.pts_secs - cur) - 0.04).abs() < 0.01,
+            "step forward dopo step back atteso +0.04s, ottenuto {:.4}s",
+            f_after_back.pts_secs - cur
+        );
+
+        // 5. Ripresa riproduzione deve resincronizzare senza errori
+        player.play();
+        assert_eq!(player.state(), &PlayerState::Playing);
+        player.close();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

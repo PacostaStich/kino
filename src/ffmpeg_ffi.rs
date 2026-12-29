@@ -239,6 +239,12 @@ extern "C" {
 
     fn kino_video_hw_backend(ctx: *mut c_void) -> *const c_char;
 
+    fn kino_video_set_seek_before(
+        ctx: *mut c_void,
+        before_pts: c_double,
+        allow_first: c_int,
+    );
+
     fn kino_video_read_frame(
         ctx: *mut c_void,
         gpu_slot: c_int,
@@ -888,6 +894,13 @@ impl Drop for WinInterop {
 pub enum VideoReadOutcome {
     GpuFrame(f64, VideoColorInfo),
     NeedCpuBuffer,
+    NeedEarlierSeek,
+    Eof,
+}
+
+pub enum CpuReadOutcome {
+    Frame(f64, VideoColorInfo),
+    NeedEarlierSeek,
     Eof,
 }
 
@@ -985,6 +998,12 @@ impl VideoContext {
         }
     }
 
+    pub fn set_seek_before(&mut self, before_pts: f64, allow_first: bool) {
+        unsafe {
+            kino_video_set_seek_before(self.ptr, before_pts, if allow_first { 1 } else { 0 });
+        }
+    }
+
     pub fn read_gpu(&mut self, slot: usize, min_pts: f64) -> Result<VideoReadOutcome, String> {
         let mut pts: c_double = 0.0;
         let mut color = KinoColorInfo::default();
@@ -1003,6 +1022,7 @@ impl VideoContext {
             2 => Ok(VideoReadOutcome::GpuFrame(pts, color.to_video_color_info())),
             0 => Ok(VideoReadOutcome::Eof),
             -2 => Ok(VideoReadOutcome::NeedCpuBuffer),
+            -3 => Ok(VideoReadOutcome::NeedEarlierSeek),
             other => Err(format!("Video decode error ({other})")),
         }
     }
@@ -1013,6 +1033,17 @@ impl VideoContext {
         dst: &mut [u8],
         min_pts: f64,
     ) -> Result<Option<(f64, VideoColorInfo)>, String> {
+        match self.read_cpu_frame_ex(dst, min_pts)? {
+            CpuReadOutcome::Frame(pts, color) => Ok(Some((pts, color))),
+            CpuReadOutcome::NeedEarlierSeek | CpuReadOutcome::Eof => Ok(None),
+        }
+    }
+
+    pub fn read_cpu_frame_ex(
+        &mut self,
+        dst: &mut [u8],
+        min_pts: f64,
+    ) -> Result<CpuReadOutcome, String> {
         let mut pts: c_double = 0.0;
         let mut color = KinoColorInfo::default();
         let rc = unsafe {
@@ -1027,9 +1058,11 @@ impl VideoContext {
             )
         };
         if rc > 0 {
-            Ok(Some((pts, color.to_video_color_info())))
+            Ok(CpuReadOutcome::Frame(pts, color.to_video_color_info()))
         } else if rc == 0 {
-            Ok(None)
+            Ok(CpuReadOutcome::Eof)
+        } else if rc == -3 {
+            Ok(CpuReadOutcome::NeedEarlierSeek)
         } else {
             Err(format!("Video decode error ({rc})"))
         }

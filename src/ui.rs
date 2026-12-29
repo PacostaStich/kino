@@ -1,14 +1,21 @@
 use crate::audio::{AudioBands, EqBands, EQ_MAX_DB, EQ_MIN_DB, MAX_SPEED, MIN_SPEED};
 use crate::media_controls::{file_uri_to_path, SystemMediaControls};
 use crate::player::{
-    format_delay_ms, format_time, Player, PlayerState, AUDIO_DELAY_STEP_SECS,
+    format_delay_ms, format_time, format_time_ms, FrameStepDirection, Player, PlayerState,
+    AUDIO_DELAY_STEP_SECS,
 };
 use crate::playlist::{expand_paths, save_m3u8, Playlist, RemoveOutcome, RepeatMode};
 use crate::probe::{Chapter, VideoColorInfo};
 use crate::resume::{ResumeStore, MIN_RESUME_DURATION_SECS};
+use crate::screenshot::{
+    build_screenshot_path, compute_screenshot_dimensions, save_screenshot_png, screenshots_dir,
+    short_filename_for_osd, CapturedFrame, ScreenshotResult,
+};
 use souvlaki::{MediaControlEvent, MediaPosition, SeekDirection};
 use crate::settings::{
-    format_shortcut_display, shortcut_pressed, AppSettings, ResumePlaybackMode, ToneMappingMode,
+    format_shortcut_display, format_tooltip_with_pair, format_tooltip_with_shortcut,
+    parse_shortcut, shortcut_pressed, shortcut_pressed_no_repeat, AppSettings, ResumePlaybackMode,
+    ToneMappingMode,
 };
 use crate::settings_ui::{
     is_capturing_shortcut, render_settings_modal, SettingsTab, UpdateAction,
@@ -39,6 +46,8 @@ const HUD_FADE_OUT_SECS: f32 = 0.22;
 const FEEDBACK_DURATION_SECS: f32 = 0.52;
 const OSD_SYNC_DURATION_SECS: f32 = 1.6;
 const OSD_ZOOM_DURATION_SECS: f32 = 1.15;
+const OSD_FRAME_STEP_DURATION_SECS: f32 = 1.25;
+const OSD_SCREENSHOT_DURATION_SECS: f32 = 2.2;
 const OSD_RESUME_DURATION_SECS: f32 = 2.4;
 const VIDEO_ZOOM_MIN: f32 = 1.0;
 const VIDEO_ZOOM_MAX: f32 = 5.0;
@@ -953,6 +962,9 @@ enum OsdIcon {
     ResetSync,
     Zoom,
     Resume,
+    FrameBack,
+    FrameForward,
+    Screenshot,
 }
 
 struct OsdToast {
@@ -990,6 +1002,8 @@ pub struct MediaPlayerApp {
     speed_drag: Option<f64>,
     image_controls: ImageControls,
     video_renderer: Arc<Mutex<Nv12GlRenderer>>,
+    max_texture_side: Option<u32>,
+    screenshot_rx: Option<std::sync::mpsc::Receiver<Result<ScreenshotResult, String>>>,
     video_size: Option<(usize, usize)>,
     video_blur_texture: Option<egui::TextureHandle>,
     ambient_texture: Option<egui::TextureHandle>,
@@ -1096,6 +1110,8 @@ impl MediaPlayerApp {
             speed_drag: None,
             image_controls: ImageControls::default(),
             video_renderer: Arc::new(Mutex::new(video_renderer)),
+            max_texture_side,
+            screenshot_rx: None,
             video_size: None,
             video_blur_texture: None,
             ambient_texture: None,
@@ -1237,6 +1253,71 @@ impl MediaPlayerApp {
         self.image_controls.reset_zoom();
         self.zoom_scroll_accum = 0.0;
         self.show_zoom_osd();
+    }
+
+    fn step_frame_forward(&mut self) {
+        if self.video_size.is_none() {
+            return;
+        }
+        self.player.step_forward();
+        self.bitmap_sub_cache.clear();
+        self.last_activity = Instant::now();
+    }
+
+    fn step_frame_backward(&mut self) {
+        if self.video_size.is_none() {
+            return;
+        }
+        self.player.step_backward();
+        self.bitmap_sub_cache.clear();
+        self.last_activity = Instant::now();
+    }
+
+    fn capture_clean_screenshot(&mut self, ctx: &egui::Context) {
+        let Some((frame_w, frame_h)) = self.video_size else {
+            return;
+        };
+        if self.screenshot_rx.is_some() {
+            return;
+        }
+        let media_path = self.player.media().map(|m| m.path.clone());
+        let display_aspect = self
+            .player
+            .media()
+            .and_then(|m| m.video.as_ref())
+            .and_then(|v| v.display_aspect);
+        let pts = self
+            .player
+            .current_frame_pts()
+            .unwrap_or_else(|| self.player.position_secs());
+        let (out_w, out_h) = compute_screenshot_dimensions(
+            frame_w as u32,
+            frame_h as u32,
+            display_aspect,
+            self.max_texture_side,
+        );
+        let dir = screenshots_dir(media_path.as_deref());
+        let target_path = build_screenshot_path(&dir, media_path.as_deref(), pts);
+
+        let (gl_tx, gl_rx) = std::sync::mpsc::sync_channel::<Result<CapturedFrame, String>>(1);
+        let (done_tx, done_rx) =
+            std::sync::mpsc::sync_channel::<Result<ScreenshotResult, String>>(1);
+        self.video_renderer
+            .lock()
+            .unwrap()
+            .request_screenshot(out_w, out_h, gl_tx);
+
+        std::thread::spawn(move || {
+            let outcome = match gl_rx.recv() {
+                Ok(Ok(captured)) => save_screenshot_png(captured, target_path),
+                Ok(Err(err)) => Err(err),
+                Err(_) => Err("Capture canceled.".to_owned()),
+            };
+            let _ = done_tx.send(outcome);
+        });
+
+        self.screenshot_rx = Some(done_rx);
+        ctx.request_repaint();
     }
 
     fn pan_video_by_pixels(&mut self, stage_rect: Rect, base_rect: Rect, delta: Vec2) {
@@ -2039,6 +2120,8 @@ impl MediaPlayerApp {
         }
         let mut toggle_play = false;
         let mut seek_delta: Option<f64> = None;
+        let mut frame_step_dir: Option<FrameStepDirection> = None;
+        let mut take_screenshot = false;
         let mut vol_delta: Option<f32> = None;
         let mut toggle_mute = false;
         let mut toggle_subtitles = false;
@@ -2106,6 +2189,15 @@ impl MediaPlayerApp {
             }
             if shortcut_pressed(i, &sc.seek_forward) {
                 seek_delta = Some(step);
+            }
+            if shortcut_pressed(i, &sc.frame_back) {
+                frame_step_dir = Some(FrameStepDirection::Backward);
+            }
+            if shortcut_pressed(i, &sc.frame_forward) {
+                frame_step_dir = Some(FrameStepDirection::Forward);
+            }
+            if shortcut_pressed_no_repeat(i, &sc.screenshot) {
+                take_screenshot = true;
             }
             if shortcut_pressed(i, &sc.volume_up) {
                 vol_delta = Some(0.05);
@@ -2195,6 +2287,14 @@ impl MediaPlayerApp {
         }
         if let Some(d) = seek_delta {
             self.seek_relative_with_feedback(d);
+        }
+        match frame_step_dir {
+            Some(FrameStepDirection::Backward) => self.step_frame_backward(),
+            Some(FrameStepDirection::Forward) => self.step_frame_forward(),
+            None => {}
+        }
+        if take_screenshot {
+            self.capture_clean_screenshot(ctx);
         }
         if let Some(dv) = vol_delta {
             let v = (self.player.volume() + dv).clamp(0.0, 1.0);
@@ -3332,6 +3432,10 @@ impl MediaPlayerApp {
                             go_home = true;
                         }
 
+                        let open_tip = format_tooltip_with_shortcut(
+                            "Open file",
+                            &self.settings.shortcuts.open_file,
+                        );
                         if icon_circle_button(
                             ui,
                             Id::new("btn_open"),
@@ -3340,7 +3444,7 @@ impl MediaPlayerApp {
                             alpha,
                             |p, r, c| draw_folder_icon(p, r, c),
                         )
-                        .on_hover_text("Open file (O)")
+                        .on_hover_text(open_tip)
                         .clicked()
                         {
                             open_file = true;
@@ -3428,7 +3532,11 @@ impl MediaPlayerApp {
                                 font,
                                 text_col,
                             );
-                            if resp.on_hover_text("Toggle playlist (P)").clicked() {
+                            let pl_toggle_tip = format_tooltip_with_shortcut(
+                                "Toggle playlist",
+                                &self.settings.shortcuts.playlist,
+                            );
+                            if resp.on_hover_text(pl_toggle_tip).clicked() {
                                 toggle_playlist = true;
                             }
                         }
@@ -3865,9 +3973,13 @@ impl MediaPlayerApp {
                                                         }
                                                     },
                                                 )
-                                                .on_hover_text(
-                                                    "Mute (M) • Scroll to adjust volume",
-                                                );
+                                                .on_hover_text(format!(
+                                                    "{} • Scroll to adjust volume",
+                                                    format_tooltip_with_shortcut(
+                                                        "Mute",
+                                                        &self.settings.shortcuts.mute,
+                                                    )
+                                                ));
                                                 if mute_resp.clicked() {
                                                     self.player.toggle_mute();
                                                 }
@@ -3905,6 +4017,10 @@ impl MediaPlayerApp {
 
                                                 if show_track_nav {
                                                     let has_prev = self.playlist.has_prev();
+                                                    let prev_tip = format_tooltip_with_shortcut(
+                                                        "Previous track",
+                                                        &self.settings.shortcuts.prev_track,
+                                                    );
                                                     if icon_circle_button(
                                                         ui,
                                                         Id::new("btn_mini_prev"),
@@ -3919,7 +4035,7 @@ impl MediaPlayerApp {
                                                             draw_track_nav_icon(p, r, c, false)
                                                         },
                                                     )
-                                                    .on_hover_text("Previous track")
+                                                    .on_hover_text(prev_tip)
                                                     .clicked()
                                                         && has_prev
                                                     {
@@ -3929,6 +4045,10 @@ impl MediaPlayerApp {
 
                                                 let step = self.settings.seek_step_secs;
                                                 let step_lbl = step as u32;
+                                                let back_tip = format_tooltip_with_shortcut(
+                                                    &format!("Back {step_lbl}s"),
+                                                    &self.settings.shortcuts.seek_back,
+                                                );
                                                 if icon_circle_button(
                                                     ui,
                                                     Id::new("btn_mini_back"),
@@ -3937,18 +4057,21 @@ impl MediaPlayerApp {
                                                     alpha,
                                                     |p, r, c| draw_skip_icon(p, r, c, false),
                                                 )
-                                                .on_hover_text(format!("Back {step_lbl}s"))
+                                                .on_hover_text(back_tip)
                                                 .clicked()
                                                 {
                                                     self.seek_relative_with_feedback(-step);
                                                 }
 
                                                 let morph = self.play_morph;
-                                                let tip = if self.player.is_playing() {
-                                                    "Pause (Space)"
-                                                } else {
-                                                    "Play (Space)"
-                                                };
+                                                let tip = format_tooltip_with_shortcut(
+                                                    if self.player.is_playing() {
+                                                        "Pause"
+                                                    } else {
+                                                        "Play"
+                                                    },
+                                                    &self.settings.shortcuts.play_pause,
+                                                );
                                                 if icon_circle_button(
                                                     ui,
                                                     Id::new("btn_mini_play"),
@@ -3963,6 +4086,10 @@ impl MediaPlayerApp {
                                                     self.toggle_play_pause_with_feedback();
                                                 }
 
+                                                let fwd_tip = format_tooltip_with_shortcut(
+                                                    &format!("Forward {step_lbl}s"),
+                                                    &self.settings.shortcuts.seek_forward,
+                                                );
                                                 if icon_circle_button(
                                                     ui,
                                                     Id::new("btn_mini_fwd"),
@@ -3971,7 +4098,7 @@ impl MediaPlayerApp {
                                                     alpha,
                                                     |p, r, c| draw_skip_icon(p, r, c, true),
                                                 )
-                                                .on_hover_text(format!("Forward {step_lbl}s"))
+                                                .on_hover_text(fwd_tip)
                                                 .clicked()
                                                 {
                                                     self.seek_relative_with_feedback(step);
@@ -3979,6 +4106,10 @@ impl MediaPlayerApp {
 
                                                 if show_track_nav {
                                                     let has_next = self.playlist.has_next();
+                                                    let next_tip = format_tooltip_with_shortcut(
+                                                        "Next track",
+                                                        &self.settings.shortcuts.next_track,
+                                                    );
                                                     if icon_circle_button(
                                                         ui,
                                                         Id::new("btn_mini_next"),
@@ -3993,7 +4124,7 @@ impl MediaPlayerApp {
                                                             draw_track_nav_icon(p, r, c, true)
                                                         },
                                                     )
-                                                    .on_hover_text("Next track")
+                                                    .on_hover_text(next_tip)
                                                     .clicked()
                                                         && has_next
                                                     {
@@ -4008,6 +4139,10 @@ impl MediaPlayerApp {
                                             Vec2::new(side_w, row_h),
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
+                                                let mini_fs_tip = format_tooltip_with_shortcut(
+                                                    "Fullscreen",
+                                                    &self.settings.shortcuts.fullscreen,
+                                                );
                                                 if icon_circle_button(
                                                     ui,
                                                     Id::new("btn_mini_fs"),
@@ -4016,7 +4151,7 @@ impl MediaPlayerApp {
                                                     alpha,
                                                     |p, r, c| draw_fullscreen_icon(p, r, c, false),
                                                 )
-                                                .on_hover_text("Fullscreen (F)")
+                                                .on_hover_text(mini_fs_tip)
                                                 .clicked()
                                                 {
                                                     enter_fs = true;
@@ -4335,6 +4470,7 @@ impl MediaPlayerApp {
                 "Audio sync",
                 cur_delay,
                 AUDIO_DELAY_STEP_SECS,
+                &self.settings.shortcuts.reset_sync,
                 card_w,
                 alpha,
             ) {
@@ -4614,14 +4750,22 @@ impl MediaPlayerApp {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
+                    let next_ch_tip = format_tooltip_with_shortcut(
+                        "Next chapter",
+                        &self.settings.shortcuts.next_chapter,
+                    );
                     if compact_chip(ui, Id::new("ch_next_btn"), "Next", false, alpha, 44.0)
-                        .on_hover_text("Next chapter (])")
+                        .on_hover_text(next_ch_tip)
                         .clicked()
                     {
                         go_next = true;
                     }
+                    let prev_ch_tip = format_tooltip_with_shortcut(
+                        "Previous chapter",
+                        &self.settings.shortcuts.prev_chapter,
+                    );
                     if compact_chip(ui, Id::new("ch_prev_btn"), "Prev", false, alpha, 44.0)
-                        .on_hover_text("Previous chapter ([)")
+                        .on_hover_text(prev_ch_tip)
                         .clicked()
                     {
                         go_prev = true;
@@ -4976,6 +5120,7 @@ impl MediaPlayerApp {
             "Subtitle sync",
             cur_sub_delay,
             SUBTITLE_DELAY_STEP_SECS,
+            &self.settings.shortcuts.reset_sync,
             card_w,
             alpha,
         ) {
@@ -5723,7 +5868,10 @@ impl MediaPlayerApp {
                                 }
                             },
                         )
-                        .on_hover_text("Mute (M) • Scroll to adjust volume");
+                        .on_hover_text(format!(
+                            "{} • Scroll to adjust volume",
+                            format_tooltip_with_shortcut("Mute", &self.settings.shortcuts.mute)
+                        ));
                         if mute_resp.clicked() {
                             self.player.toggle_mute();
                         }
@@ -5768,6 +5916,10 @@ impl MediaPlayerApp {
 
                         if show_track_nav {
                             let has_prev = self.playlist.has_prev();
+                            let prev_tip = format_tooltip_with_shortcut(
+                                "Previous track",
+                                &self.settings.shortcuts.prev_track,
+                            );
                             if icon_circle_button(
                                 ui,
                                 Id::new("btn_prev_track"),
@@ -5776,7 +5928,7 @@ impl MediaPlayerApp {
                                 if has_prev { alpha } else { alpha * 0.35 },
                                 |p, r, c| draw_track_nav_icon(p, r, c, false),
                             )
-                            .on_hover_text("Previous track (PageUp)")
+                            .on_hover_text(prev_tip)
                             .clicked()
                                 && has_prev
                             {
@@ -5786,6 +5938,10 @@ impl MediaPlayerApp {
 
                         let step = self.settings.seek_step_secs;
                         let step_lbl = step as u32;
+                        let back_tip = format_tooltip_with_shortcut(
+                            &format!("Back {step_lbl}s"),
+                            &self.settings.shortcuts.seek_back,
+                        );
                         if icon_circle_button(
                             ui,
                             Id::new("btn_back"),
@@ -5794,18 +5950,21 @@ impl MediaPlayerApp {
                             alpha,
                             |p, r, c| draw_skip_icon(p, r, c, false),
                         )
-                        .on_hover_text(format!("Back {step_lbl}s (Left Arrow)"))
+                        .on_hover_text(back_tip)
                         .clicked()
                         {
                             self.seek_relative_with_feedback(-step);
                         }
 
                         let morph = self.play_morph;
-                        let tip = if self.player.is_playing() {
-                            "Pause (Space)"
-                        } else {
-                            "Play (Space)"
-                        };
+                        let tip = format_tooltip_with_shortcut(
+                            if self.player.is_playing() {
+                                "Pause"
+                            } else {
+                                "Play"
+                            },
+                            &self.settings.shortcuts.play_pause,
+                        );
                         if icon_circle_button(
                             ui,
                             Id::new("btn_play"),
@@ -5820,6 +5979,10 @@ impl MediaPlayerApp {
                             self.toggle_play_pause_with_feedback();
                         }
 
+                        let fwd_tip = format_tooltip_with_shortcut(
+                            &format!("Forward {step_lbl}s"),
+                            &self.settings.shortcuts.seek_forward,
+                        );
                         if icon_circle_button(
                             ui,
                             Id::new("btn_fwd"),
@@ -5828,7 +5991,7 @@ impl MediaPlayerApp {
                             alpha,
                             |p, r, c| draw_skip_icon(p, r, c, true),
                         )
-                        .on_hover_text(format!("Forward {step_lbl}s (Right Arrow)"))
+                        .on_hover_text(fwd_tip)
                         .clicked()
                         {
                             self.seek_relative_with_feedback(step);
@@ -5836,6 +5999,10 @@ impl MediaPlayerApp {
 
                         if show_track_nav {
                             let has_next = self.playlist.has_next();
+                            let next_tip = format_tooltip_with_shortcut(
+                                "Next track",
+                                &self.settings.shortcuts.next_track,
+                            );
                             if icon_circle_button(
                                 ui,
                                 Id::new("btn_next_track"),
@@ -5844,7 +6011,7 @@ impl MediaPlayerApp {
                                 if has_next { alpha } else { alpha * 0.35 },
                                 |p, r, c| draw_track_nav_icon(p, r, c, true),
                             )
-                            .on_hover_text("Next track (PageDown)")
+                            .on_hover_text(next_tip)
                             .clicked()
                                 && has_next
                             {
@@ -5881,9 +6048,19 @@ impl MediaPlayerApp {
                         };
 
                         let fs_tip = if self.fullscreen {
-                            "Exit fullscreen (F / Esc)"
+                            if parse_shortcut(&self.settings.shortcuts.fullscreen).is_some() {
+                                format!(
+                                    "Exit fullscreen ({} / Esc)",
+                                    format_shortcut_display(&self.settings.shortcuts.fullscreen)
+                                )
+                            } else {
+                                "Exit fullscreen (Esc)".to_owned()
+                            }
                         } else {
-                            "Fullscreen (F)"
+                            format_tooltip_with_shortcut(
+                                "Fullscreen",
+                                &self.settings.shortcuts.fullscreen,
+                            )
                         };
                         if icon_circle_button(
                             ui,
@@ -5906,6 +6083,10 @@ impl MediaPlayerApp {
                             pl_active,
                             0.16,
                         );
+                        let pl_tip = format_tooltip_with_shortcut(
+                            "Playlist",
+                            &self.settings.shortcuts.playlist,
+                        );
                         if icon_circle_button(
                             ui,
                             Id::new("btn_pl_hud"),
@@ -5920,7 +6101,7 @@ impl MediaPlayerApp {
                                 draw_playlist_icon(p, r, col);
                             },
                         )
-                        .on_hover_text("Playlist (P)")
+                        .on_hover_text(pl_tip)
                         .clicked()
                         {
                             self.hud_popover = if self.hud_popover == HudPopover::Playlist {
@@ -5938,6 +6119,11 @@ impl MediaPlayerApp {
                                 ch_active,
                                 0.16,
                             );
+                            let ch_tip = format_tooltip_with_pair(
+                                "Chapters",
+                                &self.settings.shortcuts.prev_chapter,
+                                &self.settings.shortcuts.next_chapter,
+                            );
                             if icon_circle_button(
                                 ui,
                                 Id::new("btn_ch_hud"),
@@ -5952,7 +6138,7 @@ impl MediaPlayerApp {
                                     draw_chapters_icon(p, r, col);
                                 },
                             )
-                            .on_hover_text("Chapters ([ / ])")
+                            .on_hover_text(ch_tip)
                             .clicked()
                             {
                                 self.hud_popover = if self.hud_popover == HudPopover::Chapters {
@@ -5972,6 +6158,16 @@ impl MediaPlayerApp {
                             sub_active,
                             0.16,
                         );
+                        let sub_head = format_tooltip_with_shortcut(
+                            "Subtitles",
+                            &self.settings.shortcuts.subtitles,
+                        );
+                        let sub_sync = format_tooltip_with_pair(
+                            "sync",
+                            &self.settings.shortcuts.subtitle_delay_plus,
+                            &self.settings.shortcuts.subtitle_delay_minus,
+                        );
+                        let sub_tip = format!("{sub_head} & {sub_sync} • Right-click to toggle");
                         let sub_resp = icon_circle_button(
                             ui,
                             Id::new("btn_sub_hud"),
@@ -5986,7 +6182,7 @@ impl MediaPlayerApp {
                                 draw_subtitles_icon(p, r, col);
                             },
                         )
-                        .on_hover_text("Subtitles (C) & sync (Ctrl + / -) • Right-click to toggle");
+                        .on_hover_text(sub_tip);
                         if sub_resp.clicked() {
                             self.hud_popover = if self.hud_popover == HudPopover::Subtitles {
                                 HudPopover::None
@@ -6008,6 +6204,25 @@ impl MediaPlayerApp {
                                 img_active,
                                 0.16,
                             );
+                            let zoom_mod = if cfg!(target_os = "macos") {
+                                "⌘+Scroll"
+                            } else {
+                                "Ctrl+Scroll"
+                            };
+                            let img_tip = if parse_shortcut(&self.settings.shortcuts.aspect_ratio)
+                                .is_some()
+                            {
+                                let ar_key = format_shortcut_display(
+                                    &self.settings.shortcuts.aspect_ratio,
+                                );
+                                format!(
+                                    "Picture controls ({ar_key}: aspect ratio, {zoom_mod}: zoom) • Right-click to reset"
+                                )
+                            } else {
+                                format!(
+                                    "Picture controls ({zoom_mod}: zoom) • Right-click to reset"
+                                )
+                            };
                             let img_resp = icon_circle_button(
                                 ui,
                                 Id::new("btn_img_hud"),
@@ -6022,7 +6237,7 @@ impl MediaPlayerApp {
                                     draw_picture_icon(p, r, col);
                                 },
                             )
-                            .on_hover_text("Picture controls (A: aspect ratio, Ctrl+Scroll: zoom) • Right-click to reset");
+                            .on_hover_text(img_tip);
                             if img_resp.clicked() {
                                 self.hud_popover = if self.hud_popover == HudPopover::Image {
                                     HudPopover::None
@@ -6045,6 +6260,11 @@ impl MediaPlayerApp {
                             eq_active,
                             0.16,
                         );
+                        let eq_tip = format_tooltip_with_pair(
+                            "Equalizer & audio sync",
+                            &self.settings.shortcuts.audio_delay_plus,
+                            &self.settings.shortcuts.audio_delay_minus,
+                        );
                         if icon_circle_button(
                             ui,
                             Id::new("btn_eq_hud"),
@@ -6059,7 +6279,7 @@ impl MediaPlayerApp {
                                 draw_eq_icon(p, r, col);
                             },
                         )
-                        .on_hover_text("Equalizer & audio sync (+ / -)")
+                        .on_hover_text(eq_tip)
                         .clicked()
                         {
                             self.hud_popover = if self.hud_popover == HudPopover::Equalizer {
@@ -6182,13 +6402,17 @@ impl MediaPlayerApp {
             }
 
             ui.add_space(4.0);
+            let settings_tip = format_tooltip_with_shortcut(
+                "Settings & Credits",
+                &self.settings.shortcuts.settings,
+            );
             if window_ctrl_button(
                 ui,
                 Id::new("win_settings"),
                 Color32::from_rgba_unmultiplied(255, 255, 255, 32),
                 draw_gear_icon,
             )
-            .on_hover_text("Settings & Credits (,)")
+            .on_hover_text(settings_tip)
             .clicked()
             {
                 self.settings_open = !self.settings_open;
@@ -6527,6 +6751,15 @@ impl MediaPlayerApp {
                                         0.0,
                                     );
                                 }
+                                OsdIcon::FrameBack => {
+                                    draw_frame_step_icon(ui.painter(), icon_rect, icon_col, false);
+                                }
+                                OsdIcon::FrameForward => {
+                                    draw_frame_step_icon(ui.painter(), icon_rect, icon_col, true);
+                                }
+                                OsdIcon::Screenshot => {
+                                    draw_screenshot_icon(ui.painter(), icon_rect, icon_col);
+                                }
                             }
 
                             let (label_rect, _) =
@@ -6631,6 +6864,37 @@ impl eframe::App for MediaPlayerApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
+        let mut screenshot_done = false;
+        if let Some(rx) = &self.screenshot_rx {
+            match rx.try_recv() {
+                Ok(Ok(res)) => {
+                    let short = short_filename_for_osd(&res.path, 28);
+                    self.show_osd_toast(
+                        OsdIcon::Screenshot,
+                        "Screenshot",
+                        short,
+                        OSD_SCREENSHOT_DURATION_SECS,
+                    );
+                    self.screenshot_rx = None;
+                    screenshot_done = true;
+                }
+                Ok(Err(err)) => {
+                    self.show_osd_toast(
+                        OsdIcon::Screenshot,
+                        "Screenshot failed",
+                        err,
+                        OSD_SCREENSHOT_DURATION_SECS,
+                    );
+                    self.screenshot_rx = None;
+                    screenshot_done = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.screenshot_rx = None;
+                }
+            }
+        }
+
         if let Some(frame) = self.player.update() {
             let need_blur = self.settings.frosted_blur
                 && (self.hud_alpha > 0.01
@@ -6660,6 +6924,21 @@ impl eframe::App for MediaPlayerApp {
 
             self.video_size = Some((frame.width, frame.height));
             self.video_renderer.lock().unwrap().upload_frame(frame);
+        }
+
+        if let Some(step) = self.player.take_frame_step_result() {
+            let (icon, label) = match (step.direction, step.hit_boundary) {
+                (FrameStepDirection::Backward, true) => (OsdIcon::FrameBack, "Start of video"),
+                (FrameStepDirection::Backward, false) => (OsdIcon::FrameBack, "Frame -1"),
+                (FrameStepDirection::Forward, true) => (OsdIcon::FrameForward, "End of video"),
+                (FrameStepDirection::Forward, false) => (OsdIcon::FrameForward, "Frame +1"),
+            };
+            self.show_osd_toast(
+                icon,
+                label,
+                format_time_ms(step.pts_secs),
+                OSD_FRAME_STEP_DURATION_SECS,
+            );
         }
 
         if matches!(self.player.state(), PlayerState::Ended) {
@@ -6751,6 +7030,8 @@ impl eframe::App for MediaPlayerApp {
             || self.is_animating()
             || audio_waveform_anim
             || self.player.needs_preview_frame()
+            || self.screenshot_rx.is_some()
+            || screenshot_done
             || self.subtitles.is_loading()
             || self.thumbnails.is_pending()
             || sub_updated
@@ -7529,6 +7810,17 @@ fn draw_zoom_icon(p: &egui::Painter, r: Rect, c: Color32) {
     draw_material_icon(p, r, "\u{e8ff}", 16.0, c);
 }
 
+fn draw_screenshot_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    // Google Material Symbols Rounded: photo_camera
+    draw_material_icon(p, r, "\u{e412}", 16.0, c);
+}
+
+fn draw_frame_step_icon(p: &egui::Painter, r: Rect, c: Color32, forward: bool) {
+    // Google Material Symbols Rounded: last_page / first_page
+    let glyph = if forward { "\u{e5dd}" } else { "\u{e5dc}" };
+    draw_material_icon(p, r, glyph, 20.0, c);
+}
+
 fn draw_subtitles_icon(p: &egui::Painter, r: Rect, c: Color32) {
     draw_material_icon(p, r, "\u{e048}", 18.0, c);
 }
@@ -7832,6 +8124,7 @@ fn sync_delay_row(
     label: &str,
     delay_secs: f64,
     step_secs: f64,
+    reset_shortcut: &str,
     card_w: f32,
     alpha: f32,
 ) -> Option<f64> {
@@ -7872,8 +8165,10 @@ fn sync_delay_row(
                 {
                     next = Some(delay_secs + step_secs);
                 }
+                let reset_tip =
+                    format_tooltip_with_shortcut("Click to reset to 0 ms", reset_shortcut);
                 if compact_chip(ui, id.with("val"), &val_label, is_offset, alpha, 68.0)
-                    .on_hover_text("Click to reset to 0 ms (Backspace)")
+                    .on_hover_text(reset_tip)
                     .clicked()
                     && is_offset
                 {

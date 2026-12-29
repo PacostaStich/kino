@@ -2,9 +2,12 @@
 use crate::ffmpeg_ffi::WinInterop;
 use crate::ffmpeg_ffi::{GpuPool, KINO_GPU_SLOTS};
 use crate::probe::{ColorPrimaries, ColorSpace, ColorTransfer, VideoColorInfo};
+use crate::screenshot::CapturedFrame;
 use crate::settings::ToneMappingMode;
 use crate::video::{VideoFrame, VideoFrameData};
 use eframe::glow::{self, HasContext};
+use std::num::NonZeroU32;
+use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 
 const SDR_WHITE_NITS: f32 = 203.0;
@@ -996,10 +999,17 @@ enum ActiveMode {
     Gpu(VideoFrame),
 }
 
+struct PendingScreenshot {
+    width: u32,
+    height: u32,
+    tx: SyncSender<Result<CapturedFrame, String>>,
+}
+
 pub struct Nv12GlRenderer {
     gl_res: Option<GlResources>,
     pending: Option<VideoFrame>,
     active: ActiveMode,
+    pending_screenshot: Option<PendingScreenshot>,
     clear_requested: bool,
     brightness: f32,
     contrast: f32,
@@ -1012,6 +1022,7 @@ impl Nv12GlRenderer {
             gl_res: None,
             pending: None,
             active: ActiveMode::None,
+            pending_screenshot: None,
             clear_requested: false,
             brightness: 0.0,
             contrast: 1.0,
@@ -1033,14 +1044,239 @@ impl Nv12GlRenderer {
         self.pending = Some(frame);
     }
 
+    pub fn request_screenshot(
+        &mut self,
+        width: u32,
+        height: u32,
+        tx: SyncSender<Result<CapturedFrame, String>>,
+    ) {
+        self.pending_screenshot = Some(PendingScreenshot { width, height, tx });
+    }
+
     pub fn clear(&mut self) {
         self.pending = None;
+        if let Some(req) = self.pending_screenshot.take() {
+            let _ = req.tx.send(Err("No video frame available.".to_owned()));
+        }
         self.clear_requested = true;
     }
 
     #[cfg(test)]
     pub fn paint(&mut self, gl: &glow::Context) {
         self.paint_with_uv(gl, [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    fn draw_active_frame(&mut self, gl: &glow::Context, uv_rect: [f32; 4]) {
+        let Some(res) = self.gl_res.as_mut() else {
+            return;
+        };
+        match &self.active {
+            ActiveMode::None => {}
+            ActiveMode::Nv12(color) => unsafe {
+                let uniforms = ColorShaderUniforms::from_color(color, self.tone_mapping);
+                gl.use_program(Some(res.nv12_program));
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(res.tex_y));
+                if let Some(loc) = &res.loc_y {
+                    gl.uniform_1_i32(Some(loc), 0);
+                }
+                gl.active_texture(glow::TEXTURE1);
+                gl.bind_texture(glow::TEXTURE_2D, Some(res.tex_uv));
+                if let Some(loc) = &res.loc_uv {
+                    gl.uniform_1_i32(Some(loc), 1);
+                }
+                res.loc_nv12_color.apply(gl, &uniforms);
+                if let Some(loc) = &res.loc_nv12_uv_rect {
+                    gl.uniform_4_f32_slice(Some(loc), &uv_rect);
+                }
+                if let Some(loc) = &res.loc_nv12_brightness {
+                    gl.uniform_1_f32(Some(loc), self.brightness);
+                }
+                if let Some(loc) = &res.loc_nv12_contrast {
+                    gl.uniform_1_f32(Some(loc), self.contrast);
+                }
+                gl.bind_vertex_array(Some(res.vao));
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                gl.bind_vertex_array(None);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.use_program(None);
+            },
+            ActiveMode::Gpu(frame) => {
+                if let VideoFrameData::Gpu { pool, slot, .. } = &frame.data {
+                    #[cfg(target_os = "windows")]
+                    paint_gpu_d3d11(
+                        gl,
+                        res,
+                        pool,
+                        *slot,
+                        uv_rect,
+                        self.brightness,
+                        self.contrast,
+                        self.tone_mapping,
+                    );
+                    #[cfg(target_os = "macos")]
+                    paint_gpu_macos(
+                        gl,
+                        res,
+                        pool,
+                        *slot,
+                        uv_rect,
+                        self.brightness,
+                        self.contrast,
+                        self.tone_mapping,
+                    );
+                    #[cfg(target_os = "linux")]
+                    paint_gpu_linux(
+                        gl,
+                        res,
+                        pool,
+                        *slot,
+                        uv_rect,
+                        self.brightness,
+                        self.contrast,
+                        self.tone_mapping,
+                    );
+                    #[cfg(not(any(
+                        target_os = "windows",
+                        target_os = "macos",
+                        target_os = "linux"
+                    )))]
+                    {
+                        let _ = (res, slot);
+                        pool.mark_interop_failed();
+                    }
+                }
+            }
+        }
+    }
+
+    fn capture_clean_frame(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+    ) -> Result<CapturedFrame, String> {
+        if matches!(self.active, ActiveMode::None) {
+            return Err("No video frame available.".to_owned());
+        }
+        let w = width.max(1);
+        let h = height.max(1);
+        let byte_len = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "Screenshot dimensions overflow.".to_owned())?;
+
+        unsafe {
+            let prev_draw_id = gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING);
+            let prev_read_id = gl.get_parameter_i32(glow::READ_FRAMEBUFFER_BINDING);
+            let mut prev_viewport = [0i32; 4];
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut prev_viewport);
+            let prev_scissor = gl.is_enabled(glow::SCISSOR_TEST);
+            let prev_blend = gl.is_enabled(glow::BLEND);
+
+            let prev_draw = NonZeroU32::new(prev_draw_id.max(0) as u32).map(glow::NativeFramebuffer);
+            let prev_read = NonZeroU32::new(prev_read_id.max(0) as u32).map(glow::NativeFramebuffer);
+
+            let fbo = gl
+                .create_framebuffer()
+                .map_err(|e| format!("Failed to create capture framebuffer: {e}"))?;
+            let tex = match gl.create_texture() {
+                Ok(t) => t,
+                Err(e) => {
+                    gl.delete_framebuffer(fbo);
+                    return Err(format!("Failed to create capture texture: {e}"));
+                }
+            };
+
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                w as i32,
+                h as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(None),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(tex),
+                0,
+            );
+
+            let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            let result = if status != glow::FRAMEBUFFER_COMPLETE {
+                Err(format!("Incomplete capture framebuffer (0x{status:x})."))
+            } else {
+                if prev_scissor {
+                    gl.disable(glow::SCISSOR_TEST);
+                }
+                if prev_blend {
+                    gl.disable(glow::BLEND);
+                }
+                gl.viewport(0, 0, w as i32, h as i32);
+                gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+
+                self.draw_active_frame(gl, [0.0, 0.0, 1.0, 1.0]);
+
+                let mut rgba = vec![0u8; byte_len];
+                gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+                gl.read_pixels(
+                    0,
+                    0,
+                    w as i32,
+                    h as i32,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(&mut rgba)),
+                );
+                Ok(CapturedFrame {
+                    width: w,
+                    height: h,
+                    rgba_bottom_up: rgba,
+                })
+            };
+
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, prev_draw);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, prev_read);
+            gl.viewport(
+                prev_viewport[0],
+                prev_viewport[1],
+                prev_viewport[2],
+                prev_viewport[3],
+            );
+            if prev_scissor {
+                gl.enable(glow::SCISSOR_TEST);
+            }
+            if prev_blend {
+                gl.enable(glow::BLEND);
+            }
+            gl.delete_texture(tex);
+            gl.delete_framebuffer(fbo);
+            result
+        }
     }
 
     pub fn paint_with_uv(&mut self, gl: &glow::Context, uv_rect: [f32; 4]) {
@@ -1198,90 +1434,19 @@ impl Nv12GlRenderer {
             }
         }
 
-        match &self.active {
-            ActiveMode::None => {}
-            ActiveMode::Nv12(color) => unsafe {
-                let uniforms = ColorShaderUniforms::from_color(color, self.tone_mapping);
-                gl.use_program(Some(res.nv12_program));
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(res.tex_y));
-                if let Some(loc) = &res.loc_y {
-                    gl.uniform_1_i32(Some(loc), 0);
-                }
-                gl.active_texture(glow::TEXTURE1);
-                gl.bind_texture(glow::TEXTURE_2D, Some(res.tex_uv));
-                if let Some(loc) = &res.loc_uv {
-                    gl.uniform_1_i32(Some(loc), 1);
-                }
-                res.loc_nv12_color.apply(gl, &uniforms);
-                if let Some(loc) = &res.loc_nv12_uv_rect {
-                    gl.uniform_4_f32_slice(Some(loc), &uv_rect);
-                }
-                if let Some(loc) = &res.loc_nv12_brightness {
-                    gl.uniform_1_f32(Some(loc), self.brightness);
-                }
-                if let Some(loc) = &res.loc_nv12_contrast {
-                    gl.uniform_1_f32(Some(loc), self.contrast);
-                }
-                gl.bind_vertex_array(Some(res.vao));
-                gl.draw_arrays(glow::TRIANGLES, 0, 3);
-                gl.bind_vertex_array(None);
-                gl.bind_texture(glow::TEXTURE_2D, None);
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, None);
-                gl.use_program(None);
-            },
-            ActiveMode::Gpu(frame) => {
-                if let VideoFrameData::Gpu { pool, slot, .. } = &frame.data {
-                    #[cfg(target_os = "windows")]
-                    paint_gpu_d3d11(
-                        gl,
-                        res,
-                        pool,
-                        *slot,
-                        uv_rect,
-                        self.brightness,
-                        self.contrast,
-                        self.tone_mapping,
-                    );
-                    #[cfg(target_os = "macos")]
-                    paint_gpu_macos(
-                        gl,
-                        res,
-                        pool,
-                        *slot,
-                        uv_rect,
-                        self.brightness,
-                        self.contrast,
-                        self.tone_mapping,
-                    );
-                    #[cfg(target_os = "linux")]
-                    paint_gpu_linux(
-                        gl,
-                        res,
-                        pool,
-                        *slot,
-                        uv_rect,
-                        self.brightness,
-                        self.contrast,
-                        self.tone_mapping,
-                    );
-                    #[cfg(not(any(
-                        target_os = "windows",
-                        target_os = "macos",
-                        target_os = "linux"
-                    )))]
-                    {
-                        let _ = (res, slot);
-                        pool.mark_interop_failed();
-                    }
-                }
-            }
+        if let Some(req) = self.pending_screenshot.take() {
+            let captured = self.capture_clean_frame(gl, req.width, req.height);
+            let _ = req.tx.send(captured);
         }
+
+        self.draw_active_frame(gl, uv_rect);
     }
 
     pub fn destroy(&mut self, gl: &glow::Context) {
         self.pending = None;
+        if let Some(req) = self.pending_screenshot.take() {
+            let _ = req.tx.send(Err("Renderer destroyed.".to_owned()));
+        }
         if let Some(mut res) = self.gl_res.take() {
             #[cfg(target_os = "windows")]
             if let Some(mut interop) = res.gpu_interop.take() {
@@ -2324,7 +2489,7 @@ mod windows_gpu_tests {
                     VideoReadOutcome::NeedCpuBuffer => {
                         panic!("unexpected CPU fallback on 4K H.264 NV12");
                     }
-                    VideoReadOutcome::Eof => break,
+                    VideoReadOutcome::NeedEarlierSeek | VideoReadOutcome::Eof => break,
                 }
             }
 
@@ -2380,7 +2545,7 @@ mod windows_gpu_tests {
                         VideoReadOutcome::NeedCpuBuffer => {
                             panic!("unexpected CPU fallback on 4K HEVC 10-bit P010");
                         }
-                        VideoReadOutcome::Eof => break,
+                        VideoReadOutcome::NeedEarlierSeek | VideoReadOutcome::Eof => break,
                     }
                 }
                 assert!(hevc_gpu_frames >= 3, "expected >=3 10-bit GPU frames");
@@ -2751,6 +2916,98 @@ mod windows_gpu_tests {
 
         assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR, "unexpected GL error");
 
+        renderer.destroy(gl);
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.delete_texture(fbo_tex);
+            gl.delete_framebuffer(fbo);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_screenshot_captures_full_frame_without_zoom_or_ui() {
+        let Some(gl_ctx) = TestGlContext::create() else {
+            eprintln!("Skipping clean screenshot GL test: no OpenGL 3.3 context available");
+            return;
+        };
+        let gl = &gl_ctx.gl;
+
+        // 64x64 synthetic NV12 frame: top half bright white (Y=235), bottom half dark black (Y=16), neutral chroma (128)
+        let w = 64usize;
+        let h = 64usize;
+        let mut nv12 = vec![128u8; w * h * 3 / 2];
+        for y in 0..h {
+            let luma = if y < h / 2 { 235u8 } else { 16u8 };
+            for x in 0..w {
+                nv12[y * w + x] = luma;
+            }
+        }
+
+        let fbo_w = 32i32;
+        let fbo_h = 32i32;
+        let (fbo, fbo_tex) = unsafe {
+            let fbo = gl.create_framebuffer().unwrap();
+            let tex = gl.create_texture().unwrap();
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                fbo_w,
+                fbo_h,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(None),
+            );
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(tex),
+                0,
+            );
+            gl.viewport(0, 0, fbo_w, fbo_h);
+            (fbo, tex)
+        };
+
+        let mut renderer = Nv12GlRenderer::new();
+        renderer.upload_frame(VideoFrame {
+            width: w,
+            height: h,
+            data: VideoFrameData::Nv12 {
+                buf: nv12,
+                recycle: None,
+            },
+            color: VideoColorInfo::default(),
+            pts_secs: 1.25,
+        });
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        renderer.request_screenshot(w as u32, h as u32, tx);
+        // Paint screen with a zoomed-in bottom-half-only uv_rect to ensure screenshot ignores zoom!
+        renderer.paint_with_uv(gl, [0.0, 0.55, 1.0, 1.0]);
+
+        let captured = rx
+            .recv()
+            .expect("screenshot channel closed")
+            .expect("screenshot capture failed");
+        assert_eq!((captured.width, captured.height), (64, 64));
+
+        let dir = std::env::temp_dir().join(format!("kino_gl_shot_{}", std::process::id()));
+        let path = dir.join("clean.png");
+        let saved = crate::screenshot::save_screenshot_png(captured, path).expect("save png");
+        let img = image::open(&saved.path).expect("open saved png").to_rgb8();
+        assert_eq!(img.dimensions(), (64, 64));
+        // Top half must be bright white, bottom half must be dark black (proving top-down orientation + full uncropped frame)
+        let top_px = img.get_pixel(32, 10).0;
+        let bot_px = img.get_pixel(32, 54).0;
+        assert!(top_px[0] > 230 && top_px[1] > 230 && top_px[2] > 230, "top pixel={top_px:?}");
+        assert!(bot_px[0] < 20 && bot_px[1] < 20 && bot_px[2] < 20, "bot pixel={bot_px:?}");
+
+        assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR, "unexpected GL error");
         renderer.destroy(gl);
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);

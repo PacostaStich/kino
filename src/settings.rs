@@ -7,6 +7,9 @@ pub enum ShortcutAction {
     PlayPause,
     SeekBack,
     SeekForward,
+    FrameBack,
+    FrameForward,
+    Screenshot,
     VolumeUp,
     VolumeDown,
     Mute,
@@ -29,10 +32,13 @@ pub enum ShortcutAction {
 }
 
 impl ShortcutAction {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 25] = [
         Self::PlayPause,
         Self::SeekBack,
         Self::SeekForward,
+        Self::FrameBack,
+        Self::FrameForward,
+        Self::Screenshot,
         Self::VolumeUp,
         Self::VolumeDown,
         Self::Mute,
@@ -59,6 +65,9 @@ impl ShortcutAction {
             Self::PlayPause => "Play / Pause",
             Self::SeekBack => "Skip backward",
             Self::SeekForward => "Skip forward",
+            Self::FrameBack => "Previous frame",
+            Self::FrameForward => "Next frame",
+            Self::Screenshot => "Save screenshot",
             Self::VolumeUp => "Volume up",
             Self::VolumeDown => "Volume down",
             Self::Mute => "Mute / Unmute",
@@ -86,6 +95,9 @@ impl ShortcutAction {
             Self::PlayPause => "Pause or resume playback",
             Self::SeekBack => "Jump backward by skip interval",
             Self::SeekForward => "Jump forward by skip interval",
+            Self::FrameBack => "Step backward by a single video frame",
+            Self::FrameForward => "Step forward by a single video frame",
+            Self::Screenshot => "Save a clean PNG of the current video frame",
             Self::VolumeUp => "Increase volume by 5%",
             Self::VolumeDown => "Decrease volume by 5%",
             Self::Mute => "Silence or restore audio output",
@@ -113,6 +125,9 @@ impl ShortcutAction {
             Self::PlayPause => "Space",
             Self::SeekBack => "ArrowLeft",
             Self::SeekForward => "ArrowRight",
+            Self::FrameBack => "Comma",
+            Self::FrameForward => "Period",
+            Self::Screenshot => "S",
             Self::VolumeUp => "ArrowUp",
             Self::VolumeDown => "ArrowDown",
             Self::Mute => "M",
@@ -131,7 +146,7 @@ impl ShortcutAction {
             Self::Fullscreen => "F",
             Self::MiniPlayer => "I",
             Self::OpenFile => "O",
-            Self::Settings => "Comma",
+            Self::Settings => "Ctrl+Comma",
         }
     }
 }
@@ -142,6 +157,9 @@ pub struct ShortcutBindings {
     pub play_pause: String,
     pub seek_back: String,
     pub seek_forward: String,
+    pub frame_back: String,
+    pub frame_forward: String,
+    pub screenshot: String,
     pub volume_up: String,
     pub volume_down: String,
     pub mute: String,
@@ -169,6 +187,9 @@ impl Default for ShortcutBindings {
             play_pause: ShortcutAction::PlayPause.default_binding().to_owned(),
             seek_back: ShortcutAction::SeekBack.default_binding().to_owned(),
             seek_forward: ShortcutAction::SeekForward.default_binding().to_owned(),
+            frame_back: ShortcutAction::FrameBack.default_binding().to_owned(),
+            frame_forward: ShortcutAction::FrameForward.default_binding().to_owned(),
+            screenshot: ShortcutAction::Screenshot.default_binding().to_owned(),
             volume_up: ShortcutAction::VolumeUp.default_binding().to_owned(),
             volume_down: ShortcutAction::VolumeDown.default_binding().to_owned(),
             mute: ShortcutAction::Mute.default_binding().to_owned(),
@@ -202,6 +223,9 @@ impl ShortcutBindings {
             ShortcutAction::PlayPause => &self.play_pause,
             ShortcutAction::SeekBack => &self.seek_back,
             ShortcutAction::SeekForward => &self.seek_forward,
+            ShortcutAction::FrameBack => &self.frame_back,
+            ShortcutAction::FrameForward => &self.frame_forward,
+            ShortcutAction::Screenshot => &self.screenshot,
             ShortcutAction::VolumeUp => &self.volume_up,
             ShortcutAction::VolumeDown => &self.volume_down,
             ShortcutAction::Mute => &self.mute,
@@ -229,6 +253,9 @@ impl ShortcutBindings {
             ShortcutAction::PlayPause => &mut self.play_pause,
             ShortcutAction::SeekBack => &mut self.seek_back,
             ShortcutAction::SeekForward => &mut self.seek_forward,
+            ShortcutAction::FrameBack => &mut self.frame_back,
+            ShortcutAction::FrameForward => &mut self.frame_forward,
+            ShortcutAction::Screenshot => &mut self.screenshot,
             ShortcutAction::VolumeUp => &mut self.volume_up,
             ShortcutAction::VolumeDown => &mut self.volume_down,
             ShortcutAction::Mute => &mut self.mute,
@@ -276,6 +303,19 @@ impl ShortcutBindings {
                 *self.get_mut(action) = current;
             }
         }
+        // Migrazione trasparente dai file settings.json precedenti:
+        // prima del frame stepping, Settings usava "Comma" che ora è assegnato a FrameBack.
+        if self.settings == "Comma" && self.frame_back == "Comma" {
+            let migrated = ShortcutAction::Settings.default_binding().to_owned();
+            let already_used = ShortcutAction::ALL
+                .iter()
+                .any(|&a| a != ShortcutAction::Settings && self.get(a) == migrated);
+            self.settings = if already_used {
+                String::new()
+            } else {
+                migrated
+            };
+        }
         self
     }
 }
@@ -289,11 +329,7 @@ pub struct ParsedShortcut {
 }
 
 impl ParsedShortcut {
-    pub fn matches_input(self, input: &egui::InputState) -> bool {
-        if !input.key_pressed(self.key) {
-            return false;
-        }
-        let m = input.modifiers;
+    fn modifiers_match(self, m: egui::Modifiers) -> bool {
         let ctrl_ok = if cfg!(target_os = "macos") {
             (m.command || m.ctrl) == self.ctrl
         } else {
@@ -308,6 +344,31 @@ impl ParsedShortcut {
             m.shift == self.shift
         };
         ctrl_ok && m.alt == self.alt && shift_ok
+    }
+
+    pub fn matches_input(self, input: &egui::InputState) -> bool {
+        if !input.key_pressed(self.key) {
+            return false;
+        }
+        self.modifiers_match(input.modifiers)
+    }
+
+    pub fn matches_input_no_repeat(self, input: &egui::InputState) -> bool {
+        let pressed_fresh = input.events.iter().any(|ev| {
+            matches!(
+                ev,
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } if *key == self.key
+            )
+        });
+        if !pressed_fresh {
+            return false;
+        }
+        self.modifiers_match(input.modifiers)
     }
 }
 
@@ -398,8 +459,34 @@ pub fn format_shortcut_display(spec: &str) -> String {
     parts.join(" + ")
 }
 
+/// Formatta un tooltip `Label (Shortcut)` omettendo le parentesi se la scorciatoia non è assegnata.
+pub fn format_tooltip_with_shortcut(label: &str, spec: &str) -> String {
+    if parse_shortcut(spec).is_none() {
+        return label.to_owned();
+    }
+    format!("{label} ({})", format_shortcut_display(spec))
+}
+
+/// Formatta un tooltip con una coppia di scorciatoie `Label (A / B)`, omettendo eventuali voci non assegnate.
+pub fn format_tooltip_with_pair(label: &str, first: &str, second: &str) -> String {
+    match (parse_shortcut(first), parse_shortcut(second)) {
+        (Some(_), Some(_)) => format!(
+            "{label} ({} / {})",
+            format_shortcut_display(first),
+            format_shortcut_display(second)
+        ),
+        (Some(_), None) => format!("{label} ({})", format_shortcut_display(first)),
+        (None, Some(_)) => format!("{label} ({})", format_shortcut_display(second)),
+        (None, None) => label.to_owned(),
+    }
+}
+
 pub fn shortcut_pressed(input: &egui::InputState, spec: &str) -> bool {
     parse_shortcut(spec).is_some_and(|s| s.matches_input(input))
+}
+
+pub fn shortcut_pressed_no_repeat(input: &egui::InputState, spec: &str) -> bool {
+    parse_shortcut(spec).is_some_and(|s| s.matches_input_no_repeat(input))
 }
 
 fn key_display_name(key: egui::Key) -> &'static str {
@@ -806,8 +893,16 @@ mod tests {
     fn shortcuts_parse_assign_and_sanitize() {
         let mut sc = ShortcutBindings::default();
         assert_eq!(format_shortcut_display(&sc.seek_back), "←");
+        assert_eq!(format_shortcut_display(&sc.frame_back), ",");
+        assert_eq!(format_shortcut_display(&sc.frame_forward), ".");
+        assert_eq!(format_shortcut_display(&sc.screenshot), "S");
         assert_eq!(format_shortcut_display(&sc.mini_player), "I");
-        assert_eq!(format_shortcut_display(&sc.settings), ",");
+        let expected_settings = if cfg!(target_os = "macos") {
+            "⌘ + ,"
+        } else {
+            "Ctrl + ,"
+        };
+        assert_eq!(format_shortcut_display(&sc.settings), expected_settings);
         let expected_ctrl_o = if cfg!(target_os = "macos") {
             "⌘ + O"
         } else {
@@ -826,6 +921,32 @@ mod tests {
             expected_ctrl_plus
         );
         assert_eq!(parse_shortcut("+").map(|p| p.key), Some(egui::Key::Plus));
+
+        // Legacy settings.json had settings="Comma" and no frame_back field -> migrates settings to Ctrl+Comma
+        let legacy: ShortcutBindings =
+            serde_json::from_str(r#"{"settings":"Comma"}"#).unwrap();
+        let migrated = legacy.sanitized();
+        assert_eq!(migrated.frame_back, "Comma");
+        assert_eq!(migrated.settings, "Ctrl+Comma");
+
+        // Dynamic tooltip helpers reflect current bindings and omit Unbound entries
+        assert_eq!(
+            format_tooltip_with_shortcut("Settings & Credits", &sc.settings),
+            format!("Settings & Credits ({expected_settings})")
+        );
+        assert_eq!(
+            format_tooltip_with_shortcut("Settings & Credits", ""),
+            "Settings & Credits"
+        );
+        assert_eq!(
+            format_tooltip_with_pair("Chapters", &sc.prev_chapter, &sc.next_chapter),
+            "Chapters ([ / ])"
+        );
+        assert_eq!(
+            format_tooltip_with_pair("Chapters", "", "CloseBracket"),
+            "Chapters (])"
+        );
+        assert_eq!(format_tooltip_with_pair("Chapters", "", ""), "Chapters");
 
         // Reassigning a key clears the previous owner so no silent duplicate remains
         sc.assign(ShortcutAction::Mute, "Space".to_owned());

@@ -1,9 +1,9 @@
 use crate::audio::{MAX_SPEED, MIN_SPEED};
 use crate::ffmpeg_ffi::{
-    DemuxerContext, GpuPool, VideoContext, VideoReadOutcome, KINO_GPU_SLOTS,
+    CpuReadOutcome, DemuxerContext, GpuPool, VideoContext, VideoReadOutcome, KINO_GPU_SLOTS,
 };
 use crate::probe::{VideoColorInfo, VideoInfo};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -132,6 +132,8 @@ impl Drop for VideoFrame {
 pub struct VideoDecoder {
     rx: Option<Receiver<VideoFrame>>,
     stop_flag: Arc<AtomicBool>,
+    exact_frames: Arc<AtomicBool>,
+    has_frame_skip: bool,
     error: Arc<Mutex<Option<String>>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -148,7 +150,7 @@ impl VideoDecoder {
         let (out_w, out_h, _) =
             compute_decode_dimensions(info.width, info.height, max_texture_side);
         let ctx = VideoContext::open(path, start_secs, out_w, out_h, false, false)?;
-        Self::spawn_worker(ctx, info, out_w, out_h, start_secs, speed)
+        Self::spawn_worker(ctx, info, out_w, out_h, start_secs, speed, false)
     }
 
     pub fn start_shared(
@@ -175,7 +177,373 @@ impl VideoDecoder {
         let use_gpu_out = can_zero_copy && use_hw && enable_gpu_out;
         let ctx =
             VideoContext::open_shared(demux, start_secs, out_w, out_h, use_hw, use_gpu_out)?;
-        Self::spawn_worker(ctx, info, out_w, out_h, start_secs, speed)
+        Self::spawn_worker(ctx, info, out_w, out_h, start_secs, speed, false)
+    }
+
+    /// Avvia un decoder solo-video senza frame skipping, ideale per il frame-by-frame stepping.
+    pub fn start_exact_from(
+        path: &Path,
+        info: &VideoInfo,
+        start_secs: f64,
+        max_texture_side: Option<u32>,
+        hardware_acceleration: bool,
+        enable_gpu_out: bool,
+    ) -> Result<Self, String> {
+        let (out_w, out_h, _) =
+            compute_decode_dimensions(info.width, info.height, max_texture_side);
+        let use_hw = should_use_hw_decode(
+            hardware_acceleration,
+            out_w,
+            out_h,
+            cfg!(target_os = "windows"),
+        );
+        let exceeds_gpu_limit = max_texture_side
+            .filter(|&l| l >= 2)
+            .is_some_and(|l| info.width.max(info.height) > l);
+        let can_zero_copy = cfg!(target_os = "windows") || !exceeds_gpu_limit;
+        let use_gpu_out = can_zero_copy && use_hw && enable_gpu_out;
+        let demux = DemuxerContext::open(path, start_secs.max(0.0), true, false)?;
+        let ctx = VideoContext::open_shared(
+            &demux,
+            start_secs.max(0.0),
+            out_w,
+            out_h,
+            use_hw,
+            use_gpu_out,
+        )?;
+        Self::spawn_worker(ctx, info, out_w, out_h, start_secs.max(0.0), 1.0, true)
+    }
+
+    /// Avvia un decoder solo-video in background che cerca esattamente il fotogramma
+    /// immediatamente precedente a `before_pts`, e poi prosegue sequenzialmente in avanti.
+    pub fn start_step_back(
+        path: &Path,
+        info: &VideoInfo,
+        before_pts: f64,
+        max_texture_side: Option<u32>,
+        hardware_acceleration: bool,
+        enable_gpu_out: bool,
+    ) -> Result<Self, String> {
+        let (out_w, out_h, _) =
+            compute_decode_dimensions(info.width, info.height, max_texture_side);
+        let use_hw = should_use_hw_decode(
+            hardware_acceleration,
+            out_w,
+            out_h,
+            cfg!(target_os = "windows"),
+        );
+        let exceeds_gpu_limit = max_texture_side
+            .filter(|&l| l >= 2)
+            .is_some_and(|l| info.width.max(info.height) > l);
+        let can_zero_copy = cfg!(target_os = "windows") || !exceeds_gpu_limit;
+        let use_gpu_out = can_zero_copy && use_hw && enable_gpu_out;
+
+        let width = out_w as usize;
+        let height = out_h as usize;
+        let want_10bit_buf = info.color_info.bit_depth > 8 || info.is_hdr();
+        let frame_bytes = width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(3))
+            .map(|n| if want_10bit_buf { n } else { n / 2 })
+            .ok_or_else(|| "Video frame dimensions overflow buffer size.".to_string())?;
+
+        let frame_dur = if info.fps.is_finite() && info.fps > 0.5 {
+            1.0 / info.fps
+        } else {
+            1.0 / 30.0
+        };
+        let target_before = before_pts.max(0.0);
+        let path_owned: PathBuf = path.to_path_buf();
+
+        let (tx, rx) = mpsc::sync_channel::<VideoFrame>(if use_gpu_out { 2 } else { 1 });
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let exact_frames = Arc::new(AtomicBool::new(true));
+        let error = Arc::new(Mutex::new(None));
+        let error_clone = Arc::clone(&error);
+
+        let worker = thread::spawn(move || {
+            let backoffs = [
+                frame_dur.max(0.05) * 2.0,
+                1.0,
+                5.0,
+                15.0,
+                target_before,
+            ];
+            let mut tried_zero = false;
+            let mut active_ctx: Option<VideoContext> = None;
+            let mut active_gpu_pool: Option<Arc<GpuPool>> = None;
+            let mut active_use_gpu = false;
+            let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+            let (slot_tx, slot_rx) = mpsc::sync_channel::<usize>(KINO_GPU_SLOTS);
+            for s in 0..KINO_GPU_SLOTS {
+                let _ = slot_tx.try_send(s);
+            }
+
+            'attempt: for backoff in backoffs {
+                if stop_clone.load(Ordering::Relaxed) {
+                    return;
+                }
+                let seek_start = (target_before - backoff).max(0.0);
+                let allow_first = seek_start <= 1e-6;
+                if allow_first {
+                    if tried_zero {
+                        break;
+                    }
+                    tried_zero = true;
+                }
+
+                let demux = match DemuxerContext::open(&path_owned, seek_start, true, false) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        if !stop_clone.load(Ordering::Relaxed) {
+                            if let Ok(mut g) = error_clone.lock() {
+                                *g = Some(e);
+                            }
+                        }
+                        return;
+                    }
+                };
+                let mut ctx = match VideoContext::open_shared(
+                    &demux,
+                    0.0,
+                    out_w,
+                    out_h,
+                    use_hw,
+                    use_gpu_out,
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        if !stop_clone.load(Ordering::Relaxed) {
+                            if let Ok(mut g) = error_clone.lock() {
+                                *g = Some(e);
+                            }
+                        }
+                        return;
+                    }
+                };
+                ctx.set_seek_before(target_before, allow_first);
+
+                let gpu_pool = ctx.gpu_pool();
+                let mut use_gpu = gpu_pool.is_some();
+
+                loop {
+                    if stop_clone.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if use_gpu {
+                        let Some(pool) = gpu_pool.as_ref() else {
+                            use_gpu = false;
+                            continue;
+                        };
+                        if pool.is_interop_failed() {
+                            use_gpu = false;
+                            continue;
+                        }
+                        let slot = match slot_rx.recv_timeout(Duration::from_millis(10)) {
+                            Ok(s) => s,
+                            Err(RecvTimeoutError::Timeout) => continue,
+                            Err(RecvTimeoutError::Disconnected) => return,
+                        };
+                        match ctx.read_gpu(slot, 0.0) {
+                            Ok(VideoReadOutcome::GpuFrame(pts, color)) => {
+                                let frame = VideoFrame {
+                                    width,
+                                    height,
+                                    data: VideoFrameData::Gpu {
+                                        pool: Arc::clone(pool),
+                                        slot,
+                                        recycle: Some(slot_tx.clone()),
+                                    },
+                                    color,
+                                    pts_secs: pts,
+                                };
+                                if tx.send(frame).is_err() {
+                                    return;
+                                }
+                                active_ctx = Some(ctx);
+                                active_gpu_pool = gpu_pool;
+                                active_use_gpu = true;
+                                break 'attempt;
+                            }
+                            Ok(VideoReadOutcome::NeedCpuBuffer) => {
+                                let _ = slot_tx.try_send(slot);
+                                use_gpu = false;
+                            }
+                            Ok(VideoReadOutcome::NeedEarlierSeek) => {
+                                let _ = slot_tx.try_send(slot);
+                                continue 'attempt;
+                            }
+                            Ok(VideoReadOutcome::Eof) => {
+                                let _ = slot_tx.try_send(slot);
+                                return;
+                            }
+                            Err(e) => {
+                                let _ = slot_tx.try_send(slot);
+                                if !stop_clone.load(Ordering::Relaxed) {
+                                    if let Ok(mut g) = error_clone.lock() {
+                                        *g = Some(e);
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                        continue;
+                    }
+
+                    let mut buf = match free_rx.try_recv() {
+                        Ok(recycled) if recycled.len() == frame_bytes => recycled,
+                        _ => vec![0u8; frame_bytes],
+                    };
+                    match ctx.read_cpu_frame_ex(&mut buf, 0.0) {
+                        Ok(CpuReadOutcome::Frame(pts, color)) => {
+                            let frame = VideoFrame {
+                                width,
+                                height,
+                                data: VideoFrameData::Nv12 {
+                                    buf,
+                                    recycle: Some(free_tx.clone()),
+                                },
+                                color,
+                                pts_secs: pts,
+                            };
+                            if tx.send(frame).is_err() {
+                                return;
+                            }
+                            active_ctx = Some(ctx);
+                            active_gpu_pool = gpu_pool;
+                            active_use_gpu = false;
+                            break 'attempt;
+                        }
+                        Ok(CpuReadOutcome::NeedEarlierSeek) => {
+                            let _ = free_tx.try_send(buf);
+                            continue 'attempt;
+                        }
+                        Ok(CpuReadOutcome::Eof) => return,
+                        Err(e) => {
+                            if !stop_clone.load(Ordering::Relaxed) {
+                                if let Ok(mut g) = error_clone.lock() {
+                                    *g = Some(e);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+
+            let Some(mut ctx) = active_ctx else {
+                return;
+            };
+            let gpu_pool = active_gpu_pool;
+            let mut use_gpu = active_use_gpu;
+
+            while !stop_clone.load(Ordering::Relaxed) {
+                if use_gpu {
+                    let Some(pool) = gpu_pool.as_ref() else {
+                        use_gpu = false;
+                        continue;
+                    };
+                    if pool.is_interop_failed() {
+                        use_gpu = false;
+                        continue;
+                    }
+                    let slot = loop {
+                        if stop_clone.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if pool.is_interop_failed() {
+                            use_gpu = false;
+                            break None;
+                        }
+                        match slot_rx.recv_timeout(Duration::from_millis(10)) {
+                            Ok(s) => break Some(s),
+                            Err(RecvTimeoutError::Timeout) => continue,
+                            Err(RecvTimeoutError::Disconnected) => return,
+                        }
+                    };
+                    let Some(slot) = slot else {
+                        continue;
+                    };
+                    match ctx.read_gpu(slot, 0.0) {
+                        Ok(VideoReadOutcome::GpuFrame(pts, color)) => {
+                            let frame = VideoFrame {
+                                width,
+                                height,
+                                data: VideoFrameData::Gpu {
+                                    pool: Arc::clone(pool),
+                                    slot,
+                                    recycle: Some(slot_tx.clone()),
+                                },
+                                color,
+                                pts_secs: pts,
+                            };
+                            if tx.send(frame).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(VideoReadOutcome::NeedCpuBuffer) => {
+                            let _ = slot_tx.try_send(slot);
+                            use_gpu = false;
+                        }
+                        Ok(VideoReadOutcome::NeedEarlierSeek | VideoReadOutcome::Eof) => {
+                            let _ = slot_tx.try_send(slot);
+                            break;
+                        }
+                        Err(e) => {
+                            let _ = slot_tx.try_send(slot);
+                            if !stop_clone.load(Ordering::Relaxed) {
+                                if let Ok(mut g) = error_clone.lock() {
+                                    *g = Some(e);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
+                let mut buf = match free_rx.try_recv() {
+                    Ok(recycled) if recycled.len() == frame_bytes => recycled,
+                    _ => vec![0u8; frame_bytes],
+                };
+                match ctx.read_cpu_frame(&mut buf, 0.0) {
+                    Ok(Some((pts, color))) => {
+                        let frame = VideoFrame {
+                            width,
+                            height,
+                            data: VideoFrameData::Nv12 {
+                                buf,
+                                recycle: Some(free_tx.clone()),
+                            },
+                            color,
+                            pts_secs: pts,
+                        };
+                        if tx.send(frame).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        if !stop_clone.load(Ordering::Relaxed) {
+                            if let Ok(mut g) = error_clone.lock() {
+                                *g = Some(e);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            rx: Some(rx),
+            stop_flag,
+            exact_frames,
+            has_frame_skip: false,
+            error,
+            worker: Some(worker),
+        })
     }
 
     fn spawn_worker(
@@ -185,6 +553,7 @@ impl VideoDecoder {
         out_h: u32,
         start_secs: f64,
         speed: f64,
+        exact_only: bool,
     ) -> Result<Self, String> {
         let width = out_w as usize;
         let height = out_h as usize;
@@ -195,11 +564,12 @@ impl VideoDecoder {
             .map(|n| if want_10bit_buf { n } else { n / 2 })
             .ok_or_else(|| "Video frame dimensions overflow buffer size.".to_string())?;
         let media_fps = effective_media_fps(info.fps, speed);
-        let step_secs = if media_fps + 0.01 < info.fps {
+        let step_secs = if !exact_only && media_fps + 0.01 < info.fps {
             1.0 / media_fps
         } else {
             0.0
         };
+        let has_frame_skip = step_secs > 0.0;
 
         let gpu_pool = ctx.gpu_pool();
         let (tx, rx) = mpsc::sync_channel::<VideoFrame>(if gpu_pool.is_some() { 2 } else { 1 });
@@ -211,6 +581,8 @@ impl VideoDecoder {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
+        let exact_frames = Arc::new(AtomicBool::new(exact_only));
+        let exact_clone = Arc::clone(&exact_frames);
         let error = Arc::new(Mutex::new(None));
         let error_clone = Arc::clone(&error);
 
@@ -246,9 +618,14 @@ impl VideoDecoder {
                         continue;
                     };
 
-                    match ctx.read_gpu(slot, next_min_pts) {
+                    let min_pts = if exact_clone.load(Ordering::Acquire) {
+                        0.0
+                    } else {
+                        next_min_pts
+                    };
+                    match ctx.read_gpu(slot, min_pts) {
                         Ok(VideoReadOutcome::GpuFrame(pts, color)) => {
-                            if step_secs > 0.0 {
+                            if step_secs > 0.0 && !exact_clone.load(Ordering::Acquire) {
                                 next_min_pts = pts + step_secs;
                             }
                             let frame = VideoFrame {
@@ -270,7 +647,7 @@ impl VideoDecoder {
                             let _ = slot_tx.try_send(slot);
                             use_gpu = false;
                         }
-                        Ok(VideoReadOutcome::Eof) => {
+                        Ok(VideoReadOutcome::NeedEarlierSeek | VideoReadOutcome::Eof) => {
                             let _ = slot_tx.try_send(slot);
                             break;
                         }
@@ -292,9 +669,14 @@ impl VideoDecoder {
                     _ => vec![0u8; frame_bytes],
                 };
 
-                match ctx.read_cpu_frame(&mut buf, next_min_pts) {
+                let min_pts = if exact_clone.load(Ordering::Acquire) {
+                    0.0
+                } else {
+                    next_min_pts
+                };
+                match ctx.read_cpu_frame(&mut buf, min_pts) {
                     Ok(Some((pts, color))) => {
-                        if step_secs > 0.0 {
+                        if step_secs > 0.0 && !exact_clone.load(Ordering::Acquire) {
                             next_min_pts = pts + step_secs;
                         }
                         let frame = VideoFrame {
@@ -327,9 +709,19 @@ impl VideoDecoder {
         Ok(Self {
             rx: Some(rx),
             stop_flag,
+            exact_frames,
+            has_frame_skip,
             error,
             worker: Some(worker),
         })
+    }
+
+    pub fn has_frame_skip(&self) -> bool {
+        self.has_frame_skip
+    }
+
+    pub fn enable_exact_frames(&self) {
+        self.exact_frames.store(true, Ordering::Release);
     }
 
     pub fn try_recv(&self) -> Result<VideoFrame, TryRecvError> {
