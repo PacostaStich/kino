@@ -222,4 +222,4 @@ Want to contribute? Read [CONTRIBUTING.md](CONTRIBUTING.md), open an [issue](htt
 
 ## License
 
-Released under the [MIT License](LICENSE), © 2026 [PacostaStich](https://github.com/PacostaStich).
+Released under the [MIT License](LICENSE), © 2027 [PacostaStich](https://github.com/PacostaStich).
